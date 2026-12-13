@@ -10,3 +10,10 @@
 
 # Jembatan JNI ke libembengtun.so (hev-socks5-tunnel).
 -keep class com.embengdns.v3.Tun2socks { *; }
+
+# Dependensi QUIC/IO mereferensikan kelas JDK desktop yang tidak ada di
+# Android. Referensi itu opsional saat runtime, jadi cukup redam peringatan
+# missing class R8 untuk tiga kelas persis ini; R8 tetap aktif.
+-dontwarn sun.misc.Unsafe
+-dontwarn sun.nio.ch.FileChannelImpl
+-dontwarn java.lang.ClassValue
