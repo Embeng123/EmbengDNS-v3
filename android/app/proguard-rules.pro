@@ -17,3 +17,5 @@
 -dontwarn sun.misc.Unsafe
 -dontwarn sun.nio.ch.FileChannelImpl
 -dontwarn java.lang.ClassValue
+-dontwarn javax.crypto.spec.ChaCha20ParameterSpec
+-dontwarn javax.naming.**
