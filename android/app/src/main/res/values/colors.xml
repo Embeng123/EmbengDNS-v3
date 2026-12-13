@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Palet v2 mode TERANG: krem hangat + aksen oranye tua.
+         Pasangan gelapnya ada di values-night/colors.xml dengan nama
+         yang sama persis, supaya layout/drawable tidak perlu berubah. -->
+    <color name="embeng_background">#FFF8EF</color>
+    <color name="embeng_surface">#FFFDF8</color>
+    <color name="embeng_surface_variant">#F7E8D7</color>
+    <color name="embeng_surface_inset">#FFF3E4</color>
+    <color name="embeng_outline">#D8BFA3</color>
+    <color name="embeng_outline_variant">#EAD9C4</color>
+
+    <color name="embeng_text_primary">#2B1B0E</color>
+    <color name="embeng_text_secondary">#6B5138</color>
+    <color name="embeng_text_muted">#7C6650</color>
+    <color name="embeng_icon_muted">#7A6752</color>
+
+    <color name="embeng_accent">#A65300</color>
+    <color name="embeng_accent_bright">#C25E00</color>
+    <color name="embeng_on_accent">#FFFFFF</color>
+    <color name="embeng_accent_container">#FDE8C8</color>
+    <color name="embeng_on_accent_container">#5C2E00</color>
+
+    <color name="embeng_secondary">#8A5A2B</color>
+    <color name="embeng_on_secondary">#FFFFFF</color>
+    <color name="embeng_secondary_container">#F3E2CC</color>
+    <color name="embeng_on_secondary_container">#4A2E14</color>
+
+    <color name="embeng_error">#B3261E</color>
+    <color name="embeng_on_error">#FFFFFF</color>
+    <color name="embeng_error_container">#F9DEDC</color>
+    <color name="embeng_on_error_container">#410E0B</color>
+
+    <color name="embeng_status_off">#C62828</color>
+    <color name="embeng_status_wait">#B45309</color>
+    <color name="embeng_status_on">#16803C</color>
+</resources>

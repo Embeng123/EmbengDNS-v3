@@ -1,0 +1,1495 @@
+package com.embengdns.v3
+
+import android.content.ClipData
+import android.content.res.ColorStateList
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.net.VpnService
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.telephony.TelephonyManager
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
+import java.net.URL
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.AutoCompleteTextView
+import android.widget.Button
+import android.widget.EditText
+import android.widget.Filter
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
+
+/**
+ * Layar utama — sengaja dibuat sangat sederhana (untuk pengguna awam):
+ * tempel LINK AKUN sekali (format embeng://..., gaya link vless tapi
+ * isinya akun SlowDNS + proxy), lalu tinggal pencet tombol SAMBUNGKAN.
+ * Isian teknis tetap ada di panel Profiles yang dibuka lewat ikon
+ * garis (☰) di kiri atas, gaya menu HC; layar utama tinggal log.
+ * v2: TANPA SSH dan TANPA login proxy — inner protocol diganti proxy
+ * SOCKS5 tanpa auth; akun v2 tidak pakai username/password (proxy di
+ * VPS hanya listen di 127.0.0.1, gerbangnya kunci Noise terowongan).
+ */
+class MainActivity : AppCompatActivity() {
+    private lateinit var tvStatus: TextView
+    private lateinit var tvStatusDot: TextView
+    private lateinit var btnConnect: Button
+    private lateinit var ringConnect: View
+    private lateinit var btnAddAccount: Button
+    private lateinit var btnSaveProfile: Button
+    private lateinit var etAccountName: EditText
+    private lateinit var etDns: EditText
+    private lateinit var etResolver: EditText
+    private lateinit var etResolverManual: EditText
+    private lateinit var layoutResolverManual: View
+    private lateinit var etDomain: EditText
+    private lateinit var etPubkey: EditText
+    private lateinit var etMode: EditText
+    private lateinit var etEdns: EditText
+    private lateinit var etJalur: EditText
+    private lateinit var etJendela: EditText
+    private lateinit var etOperator: EditText
+    private lateinit var swPendamping: MaterialSwitch
+    private lateinit var etDnsInternet: EditText
+    private lateinit var tvPing: TextView
+    private lateinit var tvLog: TextView
+    private lateinit var scrollContent: ScrollView
+    private lateinit var btnLogToggle: ImageButton
+    private lateinit var btnClearLog: ImageButton
+    private lateinit var layoutProfiles: LinearLayout
+    private lateinit var btnMenu: Button
+    private lateinit var btnCloseProfiles: Button
+    private lateinit var panelProfiles: View
+    private lateinit var scrimProfiles: View
+    private var profilesOpen = false
+    private var accounts = mutableListOf<Acct>()
+    private val pingHandler = Handler(Looper.getMainLooper())
+    private var pingRunnable: Runnable? = null
+    private var pingFailures = 0
+    private var lastDiag = ""
+    // Sudahkah episode "ping gagal 9x" ini meminta sambung ulang?
+    // Dicegah kirim flag berulang tiap 10 detik selama internet mati;
+    // direset begitu ping berhasil lagi (episode baru).
+    private var pingReconnectSent = false
+    private var running = false
+    private var pendingStart = false
+    // Obat balapan onResume vs start service (fresh install): kapan
+    // startTunnel terakhir dipanggil. onResume yang mendapati service
+    // belum jalan TIDAK langsung me-reset tampilan bila start baru saja
+    // diminta (<3 dtk) — service mungkin belum selesai onStartCommand.
+    private var lastStartTunnelMs = 0L
+    // Kapan STOP terakhir diminta (tombol PUTUSKAN / "Coba lagi"):
+    // rekonsiliasi berkala jangan menempel lagi ke service yang baru
+    // saja diminta berhenti (isRunning masih true sesaat).
+    private var lastStopRequestMs = 0L
+    // Rekonsiliasi berulang (tiap ~2 dtk selama resumed) — menutup
+    // seluruh kelas desync "onResume kelewatan jendela", bukan cuma
+    // balapan dialog izin.
+    private val reconcileHandler = Handler(Looper.getMainLooper())
+    private var reconcileRunnable: Runnable? = null
+    private var accountName = ""
+    // EDNS tampil sebagai pilihan dropdown di Profiles dan juga bisa
+    // datang dari link akun (&edns=1232). "" = bawaan mesin 4096.
+    // Nilai ini cerminan pilihan/akun aktif; disimpan di profil +
+    // pref datar saat menyambung, mengikuti pola isian Profiles lain.
+    private var ednsValue = ""
+    // Mode jalur tampil di Profiles sebagai pilihan netral
+    // Standar/Sedang/Agresif dan juga bisa datang dari link akun.
+    // ""/1 = Standar (bawaan), 2 = Sedang, 4 = Agresif.
+    // Disimpan di profil + pref datar, mengikuti pola ednsValue.
+    private var usocksValue = ""
+    // Jendela kirim tampil di Profiles sebagai pilihan sederhana
+    // Standar/Cepat/Ngegas dan juga bisa datang dari link akun.
+    // "" = Standar (bawaan, perilaku sekarang), "cepat" dan
+    // "ngegas" pilihan di atasnya. Disimpan per akun + pref datar,
+    // mengikuti pola usocksValue. Angka tampil di label pilihan,
+    // tapi tidak ikut nilai tersimpan/link/log.
+    private var windowValue = ""
+    // Pilihan Operator di Profiles: "" = Otomatis (deteksi nama
+    // operator SIM/jaringan saat menyambung), nilai lain = pilihan
+    // manual yang menimpa deteksi. Saklar Query pendamping terpisah
+    // dari dropdown: mati berarti query pendamping tidak dikirim,
+    // apa pun pilihan operatornya. Keduanya disimpan per akun +
+    // pref datar, mengikuti pola ednsValue/usocksValue. Tanpa
+    // parameter link. Saklar bawaannya MATI; hanya pilihan eksplisit
+    // yang sudah tersimpan yang dapat membuatnya nyala.
+    private var operatorValue = ""
+    private var pendampingValue = false
+
+    // QTYPE (record) ditampilkan sebagai nama DNS asli; yang disimpan
+    // & dikirim ke mesin tetap kode teksnya. Dropdown hanya memajang
+    // yang berguna (keputusan Paulina 2026-12-12): Otomatis, AAAA,
+    // TXT, NULL, CAA, URI, SPF, A. TXT/NULL di sini ASLI (kode "txt"/
+    // "null") — label warisan HC lama dibuang karena menipu: "TXT"
+    // lama berkode "1" sebenarnya QTYPE A (duplikat "A"), "NULL" lama
+    // berkode "2" sebenarnya NS, ST/FT/RX/VX itu MD/MF/CNAME/SOA
+    // jadul, HTTPS turun dari dropdown (tetap cadangan auto-trial).
+    // "" = Otomatis: mesin trial otomatis (TXT -> SPF -> NULL -> CAA ->
+    // URI -> DNSKEY -> HTTPS, 7 detik/tipe, yang berhasil diingat).
+    // "SPF" (kode "spf", type 99) formatnya sama persis TXT.
+    // Pemetaan profil/link lama TIDAK berubah arti: kode "1" tampil
+    // "A" (QTYPE sama, tersimpan ulang jadi "a"), "2"/"ns" tampil "NS"
+    // (bukan diam-diam jadi NULL asli), "3".."6" tampil MD/MF/CNAME/
+    // SOA, "https"/"atxt"/mode generik lain tampil nama aslinya huruf
+    // besar — semuanya tidak dipajang di dropdown tapi tetap terbaca
+    // mesin dan tersimpan ulang sebagai kode nama yang sama artinya.
+    // Kode "txt" lama kini tampil "TXT" apa adanya (dulu ditampilkan
+    // "Otomatis" lalu tersimpan jadi "" — itu mengubah arti diam-diam).
+    private val modeNames = arrayOf("Otomatis", "AAAA", "TXT", "NULL", "CAA", "URI", "SPF", "A")
+    private val modeCodes = arrayOf("", "aaaa", "txt", "null", "caa", "uri", "spf", "a")
+
+    // Nama tampilan kode lama di luar dropdown (arti QTYPE tetap sama).
+    private val legacyModeNames = mapOf(
+        "1" to "A", "2" to "NS", "ns" to "NS",
+        "3" to "MD", "md" to "MD", "4" to "MF", "mf" to "MF",
+        "5" to "CNAME", "cname" to "CNAME", "6" to "SOA", "soa" to "SOA"
+    )
+
+    private fun modeCodeToDisplay(code: String): String {
+        val c = code.trim().lowercase()
+        if (c.isEmpty() || c == "auto") return modeNames[0]
+        val i = modeCodes.indexOf(c)
+        if (i >= 0) return modeNames[i]
+        legacyModeNames[c]?.let { return it }
+        return c.uppercase()
+    }
+
+    private fun modeDisplayToCode(text: String): String {
+        val t = text.trim()
+        val i = modeNames.indexOfFirst { it.equals(t, ignoreCase = true) }
+        return if (i >= 0) modeCodes[i] else t.lowercase()
+    }
+
+    private fun setModeField(code: String) {
+        val disp = modeCodeToDisplay(code)
+        (etMode as? AutoCompleteTextView)?.setText(disp, false) ?: etMode.setText(disp)
+    }
+
+    // Pilihan DNS resolver — 4, supaya pemula tidak bingung
+    // (keputusan Paulina 04:55 WIB, membatalkan desain 1 kolom):
+    // "Auto (DNS operator)" = pakai DNS operator dari jaringan HP saat ini
+    // (nilai tersimpan "auto"), "1.1.1.1" = DNS Cloudflare langsung,
+    // "8.8.8.8" = DNS Google langsung (tes DNS 22:49 WIB — UDP ke
+    // Google jalan di by.U), "Manual" = isi sendiri (IP/hostname) di
+    // kolom yang baru muncul di bawah. Yang disimpan tetap string polos
+    // ("auto" / "1.1.1.1" / "8.8.8.8" / teks custom) supaya link akun
+    // &resolver= lama tetap terbaca. Kosong/tidak ada = DNS operator (auto).
+    // Label "Auto (DNS operator)" dipilih supaya cocok dengan link akun
+    // (resolver=auto).
+    private val resolverNames = arrayOf("Auto (DNS operator)", "1.1.1.1", "8.8.8.8", "DoQ", "Manual")
+
+    /** Tampilkan pilihan resolver sesuai nilai tersimpan ("auto"/"1.1.1.1"/"8.8.8.8"/custom/kosong).
+     *  Nilai custom -> dropdown "Manual" + kolom ketik diisi + ditampilkan. */
+    private fun setResolverField(value: String) {
+        val v = value.trim()
+        when {
+            v.isEmpty() || v.equals("auto", ignoreCase = true) -> {
+                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[0], false)
+                    ?: etResolver.setText(resolverNames[0])
+                layoutResolverManual.visibility = View.GONE
+            }
+            v == "1.1.1.1" -> {
+                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[1], false)
+                    ?: etResolver.setText(resolverNames[1])
+                layoutResolverManual.visibility = View.GONE
+            }
+            v == "8.8.8.8" -> {
+                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[2], false)
+                    ?: etResolver.setText(resolverNames[2])
+                layoutResolverManual.visibility = View.GONE
+            }
+            v.equals("doq", ignoreCase = true) -> {
+                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[3], false)
+                    ?: etResolver.setText(resolverNames[3])
+                layoutResolverManual.visibility = View.GONE
+            }
+            else -> {
+                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[4], false)
+                    ?: etResolver.setText(resolverNames[4])
+                etResolverManual.setText(v)
+                layoutResolverManual.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    /** Nilai resolver yang disimpan/dikirim: "auto", "1.1.1.1", "8.8.8.8", atau teks custom.
+     *  Kosong (mis. Manual dipilih tapi kolomnya kosong) jatuh ke "auto"
+     *  supaya tidak diam-diam jadi server langsung. */
+    private fun resolverFieldValue(): String {
+        val sel = etResolver.text.toString().trim()
+        return when (sel) {
+            resolverNames[0] -> "auto"
+            resolverNames[1] -> "1.1.1.1"
+            resolverNames[2] -> "8.8.8.8"
+            resolverNames[3] -> "doq"
+            resolverNames[4] -> etResolverManual.text.toString().trim().ifEmpty { "auto" }
+            else -> if (sel.isEmpty()) "auto" else sel
+        }
+    }
+
+    // Pilihan Mode jalur — label netral saja, tanpa penjelasan
+    // mekanisme. Yang disimpan tetap slot nilai akun yang sudah ada:
+    // Standar = "1", Sedang = "2", Agresif = "4". Nilai kosong atau
+    // tidak dikenal tampil sebagai Standar.
+    private val jalurNames = arrayOf("Standar", "Sedang", "Agresif")
+    private val jalurValues = arrayOf("1", "2", "4")
+
+    private fun setJalurField(value: String) {
+        val idx = jalurValues.indexOf(value.trim())
+        val disp = if (idx >= 0) jalurNames[idx] else jalurNames[0]
+        (etJalur as? AutoCompleteTextView)?.setText(disp, false) ?: etJalur.setText(disp)
+    }
+
+    private fun jalurFieldValue(): String {
+        val idx = jalurNames.indexOf(etJalur.text.toString().trim())
+        return if (idx >= 0) jalurValues[idx] else "1"
+    }
+
+    // Pilihan Jendela kirim — label sederhana untuk pemula, angka
+    // jendelanya ditampilkan di pilihan. Yang disimpan tetap
+    // netral: Standar = "" (bawaan), Cepat = "cepat", Ngegas =
+    // "ngegas". Nilai kosong atau tidak dikenal tampil sebagai
+    // Standar.
+    private val jendelaNames = arrayOf("Standar (512)", "Cepat (1024)", "Ngegas (2048)")
+    private val jendelaValues = arrayOf("", "cepat", "ngegas")
+
+    private fun setJendelaField(value: String) {
+        val idx = jendelaValues.indexOf(normalizeWindow(value))
+        val disp = if (idx >= 0) jendelaNames[idx] else jendelaNames[0]
+        (etJendela as? AutoCompleteTextView)?.setText(disp, false) ?: etJendela.setText(disp)
+    }
+
+    private fun jendelaFieldValue(): String {
+        val idx = jendelaNames.indexOf(etJendela.text.toString().trim())
+        return if (idx >= 0) jendelaValues[idx] else ""
+    }
+
+    // Pilihan ukuran paket DNS (EDNS) — dropdown, bukan isian manual.
+    // Yang disimpan tetap slot nilai akun yang sudah ada: bawaan =
+    // "" (4096, tanpa flag ke mesin), lalu "1400", "1232", "512".
+    // Nilai "4096" dari link lama tampil sebagai Bawaan; nilai lain
+    // di luar pilihan (mis. 514) juga tampil Bawaan dan menjadi
+    // bawaan pada simpan berikutnya.
+    private val ednsNames = arrayOf("Bawaan (4096)", "1400", "1232", "512")
+    private val ednsValues = arrayOf("", "1400", "1232", "512")
+
+    private fun setEdnsField(value: String) {
+        val v = value.trim()
+        val idx = if (v == "4096") 0 else ednsValues.indexOf(v)
+        val disp = if (idx >= 0) ednsNames[idx] else ednsNames[0]
+        (etEdns as? AutoCompleteTextView)?.setText(disp, false) ?: etEdns.setText(disp)
+    }
+
+    private fun ednsFieldValue(): String {
+        val idx = ednsNames.indexOf(etEdns.text.toString().trim())
+        return if (idx >= 0) ednsValues[idx] else ""
+    }
+
+    /** Normalkan nilai EDNS dari link/profil lama ke pilihan yang
+     *  ada: hanya "1400"/"1232"/"512" yang dipertahankan; "4096"
+     *  dan nilai di luar pilihan (mis. 514) menjadi "" (Bawaan).
+     *  Dipakai saat impor, muat profil/pref, dan bagikan link —
+     *  nilai mentah di luar pilihan tidak pernah tersimpan ulang
+     *  atau ikut link hasil bagikan. */
+    private fun normalizeEdns(value: String): String =
+        value.trim().takeIf { it in ednsValues && it.isNotEmpty() } ?: ""
+
+    /** Normalkan nilai Mode jalur dari link/profil lama: hanya
+     *  "1"/"2"/"4" yang dipertahankan; nilai lain menjadi ""
+     *  (Standar). Nilai ini tidak pernah ikut link hasil bagikan. */
+    private fun normalizeUsocks(value: String): String =
+        value.trim().takeIf { it in jalurValues } ?: ""
+
+    /** Normalkan nilai Jendela kirim dari link/profil lama: hanya
+     *  "cepat"/"ngegas" yang dipertahankan; "standar", kosong, dan
+     *  nilai lain menjadi "" (Standar). Nilai ini tidak pernah
+     *  ikut link hasil bagikan. */
+    private fun normalizeWindow(value: String): String =
+        value.trim().lowercase().takeIf { it == "cepat" || it == "ngegas" } ?: ""
+
+
+    // Pilihan Operator — label apa adanya di Profiles. Yang disimpan
+    // kode singkatnya; "" (Otomatis) adalah bawaan. Pilihan manual
+    // menimpa deteksi otomatis nama operator SIM/jaringan.
+    private val operatorNames = arrayOf(
+        "Otomatis", "by.U", "Telkomsel", "XL", "Indosat", "Tri", "Smartfren"
+    )
+    private val operatorValues = arrayOf("", "byu", "tsel", "xl", "isat", "tri", "sf")
+
+    private fun setOperatorField(value: String) {
+        val idx = operatorValues.indexOf(value.trim())
+        val disp = if (idx >= 0) operatorNames[idx] else operatorNames[0]
+        (etOperator as? AutoCompleteTextView)?.setText(disp, false) ?: etOperator.setText(disp)
+    }
+
+    private fun operatorFieldValue(): String {
+        val idx = operatorNames.indexOf(etOperator.text.toString().trim())
+        return if (idx >= 0) operatorValues[idx] else ""
+    }
+
+    // Susun teks dari char array supaya domain hasil pemetaan tidak
+    // tampil sebagai string utuh di DEX.
+    private fun cs(vararg c: Char): String = String(c)
+
+    private fun operatorDomainFor(code: String): String = when (code) {
+        "byu" -> cs('b', 'y', 'u', '.', 'i', 'd')
+        "tsel" -> cs('t', 'e', 'l', 'k', 'o', 'm', 's', 'e', 'l', '.', 'c', 'o', 'm')
+        "xl" -> cs('x', 'l', '.', 'c', 'o', '.', 'i', 'd')
+        "isat" -> cs('i', 'n', 'd', 'o', 's', 'a', 't', 'o', 'o', 'r', 'e', 'd', 'o', 'o', '.', 'c', 'o', 'm')
+        "tri" -> cs('t', 'r', 'i', '.', 'c', 'o', '.', 'i', 'd')
+        "sf" -> cs('s', 'm', 'a', 'r', 't', 'f', 'r', 'e', 'n', '.', 'c', 'o', 'm')
+        else -> cs('g', 'o', 'o', 'g', 'l', 'e', '.', 'c', 'o', 'm')
+    }
+
+    /**
+     * Deteksi operator dari nama jaringan + nama SIM (keduanya bisa
+     * dibaca tanpa izin runtime; tidak ada izin baru). by.U dicek
+     * paling dulu karena ia sub-merek Telkomsel — nama jaringan bisa
+     * berbunyi Telkomsel sementara nama SIM-nya by.U. AXIS adalah
+     * sub-merek XL, jadi dipetakan ke domain XL. Tidak dikenal
+     * (WiFi/emulator/nama kosong) jatuh ke domain netral populer:
+     * tetap dijawab resolver dan tampak seperti penjelajahan biasa,
+     * lebih baik daripada mematikan query pendamping sama sekali.
+     */
+    private fun detectedOperatorDomain(): String {
+        val names = try {
+            val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            listOf(tm?.networkOperatorName, tm?.simOperatorName)
+                .filterNotNull().joinToString(" ").lowercase()
+        } catch (_: Exception) {
+            ""
+        }
+        // Cocokkan KATA UTUH saja: nama dipecah jadi kata-kata,
+        // bukan substring longgar — potongan pendek seperti "by",
+        // "tri", atau "xl" di dalam kata lain tidak boleh salah
+        // memetakan operator. Nama bertitik seperti merek by.U
+        // terpecah jadi dua kata, jadi dicek sebagai pasangan.
+        val words = names.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }.toSet()
+        val code = when {
+            (cs('b', 'y') in words && "u" in words) || cs('b', 'y', 'u') in words -> "byu"
+            cs('a', 'x', 'i', 's') in words -> "xl"
+            cs('i', 'n', 'd', 'o', 's', 'a', 't') in words ||
+                cs('i', 'm', '3') in words ||
+                cs('o', 'o', 'r', 'e', 'd', 'o', 'o') in words -> "isat"
+            cs('s', 'm', 'a', 'r', 't', 'f', 'r', 'e', 'n') in words -> "sf"
+            cs('t', 'r', 'i') in words ||
+                cs('h', 'u', 't', 'c', 'h', 'i', 's', 'o', 'n') in words ||
+                "3" in words -> "tri"
+            cs('t', 'e', 'l', 'k', 'o', 'm', 's', 'e', 'l') in words ||
+                cs('t', 's', 'e', 'l') in words -> "tsel"
+            cs('x', 'l') in words -> "xl"
+            else -> ""
+        }
+        return operatorDomainFor(code)
+    }
+
+    /**
+     * Domain query pendamping: manual menimpa deteksi otomatis.
+     * Saklar mati mengembalikan "" — service meneruskannya ke mesin
+     * sebagai flag -x (query pendamping mati, seperti v1), apa pun
+     * pilihan operatornya.
+     */
+    private fun operatorDomain(): String = when {
+        !pendampingValue -> ""
+        operatorValue.isEmpty() -> detectedOperatorDomain()
+        else -> operatorDomainFor(operatorValue)
+    }
+
+    /** Warna dari resource aktif (values terang / values-night gelap). */
+    private fun themeColor(colorRes: Int): Int = resources.getColor(colorRes, theme)
+
+    /**
+     * Adapter dropdown TANPA penyaringan. ArrayAdapter bawaan menyaring
+     * daftar memakai teks yang sedang tampil, jadi pilihan yang sudah
+     * terpilih (mis. "Auto (DNS operator)" / "AAAA") hanya cocok dengan
+     * dirinya sendiri dan dropdown cuma menampilkan 1 item. Di sini
+     * filter selalu mengembalikan seluruh item, dan getCount/getItem
+     * selalu membaca daftar penuh — semua pilihan tampil setiap kali
+     * dropdown dibuka, urutan dan indeks klik tidak berubah.
+     * Warna teks item diambil dari resource tema aktif supaya terbaca
+     * di mode terang maupun gelap.
+     */
+    private inner class NoFilterAdapter(items: Array<String>) :
+        ArrayAdapter<String>(
+            this@MainActivity,
+            android.R.layout.simple_dropdown_item_1line,
+            items
+        ) {
+        private val allItems = items.toList()
+
+        private val noFilter = object : Filter() {
+            override fun performFiltering(constraint: CharSequence?): FilterResults =
+                FilterResults().apply {
+                    values = allItems
+                    count = allItems.size
+                }
+
+            override fun publishResults(constraint: CharSequence?, results: FilterResults?) {
+                this@NoFilterAdapter.notifyDataSetChanged()
+            }
+        }
+
+        override fun getCount(): Int = allItems.size
+
+        override fun getItem(position: Int): String = allItems[position]
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+            (super.getView(position, convertView, parent) as TextView).apply {
+                setTextColor(themeColor(R.color.embeng_text_primary))
+            }
+
+        override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View =
+            (super.getDropDownView(position, convertView, parent) as TextView).apply {
+                setTextColor(themeColor(R.color.embeng_text_primary))
+            }
+
+        override fun getFilter(): Filter = noFilter
+    }
+
+    /** Satu akun tersimpan (maks 5). Disimpan sebagai JSON di SharedPreferences.
+     *  v2: akun TIDAK pakai user/pass — proxy tanpa login (lihat hapus-auth
+     *  2026-12-09). Profil lama yang masih menyimpan "user"/"pass" tetap
+     *  terbaca (kunci itu diabaikan, tidak dibaca lagi). */
+    private data class Acct(
+        val name: String, val dns: String, val domain: String, val pubkey: String,
+        val mode: String, val dnsInternet: String,
+        val resolver: String = "",
+        val edns: String = "",
+        val usocks: String = "",
+        val operator: String = "",
+        val pendamping: Boolean = false,
+        val window: String = ""
+    )
+
+    private fun loadAccounts(): MutableList<Acct> {
+        val out = mutableListOf<Acct>()
+        try {
+            val arr = org.json.JSONArray(
+                getSharedPreferences("embengdns", MODE_PRIVATE).getString("accounts_json", "[]")
+            )
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val operatorRaw = o.optString("operator")
+                // Migrasi nilai lama: "off" dulu berarti query
+                // pendamping mati di dropdown Operator. Sekarang itu
+                // saklar terpisah, jadi operator kembali Otomatis dan
+                // saklar tampil mati. Akun lama tanpa kunci saklar
+                // memakai bawaan mati; kunci yang sudah tersimpan
+                // dihormati apa adanya.
+                val pendamping = when {
+                    operatorRaw == "off" -> false
+                    o.has("pendamping") -> o.optBoolean("pendamping", false)
+                    else -> false
+                }
+                out.add(Acct(
+                    o.optString("name"), o.optString("dns"), o.optString("domain"),
+                    o.optString("pubkey"), o.optString("mode"), o.optString("dns_internet"),
+                    o.optString("resolver"), normalizeEdns(o.optString("edns")),
+                    normalizeUsocks(o.optString("usocks")),
+                    if (operatorRaw == "off") "" else operatorRaw,
+                    pendamping,
+                    normalizeWindow(o.optString("window"))
+                ))
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    private fun saveAccounts() {
+        val arr = org.json.JSONArray()
+        for (a in accounts) {
+            arr.put(org.json.JSONObject().apply {
+                put("name", a.name); put("dns", a.dns); put("domain", a.domain)
+                put("pubkey", a.pubkey); put("mode", a.mode)
+                put("dns_internet", a.dnsInternet)
+                put("resolver", a.resolver)
+                put("edns", normalizeEdns(a.edns))
+                put("usocks", normalizeUsocks(a.usocks))
+                put("operator", a.operator)
+                put("pendamping", a.pendamping)
+                put("window", normalizeWindow(a.window))
+            })
+        }
+        getSharedPreferences("embengdns", MODE_PRIVATE).edit()
+            .putString("accounts_json", arr.toString()).apply()
+    }
+
+    /** Isi semua isian dari akun yang dipilih; simpan sebagai akun aktif. */
+    private fun fillFromAccount(a: Acct) {
+        etAccountName.setText(a.name)
+        etDns.setText(a.dns)
+        setResolverField(a.resolver)
+        etDomain.setText(a.domain)
+        etPubkey.setText(a.pubkey)
+        setModeField(a.mode)
+        ednsValue = normalizeEdns(a.edns)
+        setEdnsField(ednsValue)
+        usocksValue = normalizeUsocks(a.usocks)
+        setJalurField(usocksValue)
+        windowValue = normalizeWindow(a.window)
+        setJendelaField(windowValue)
+        operatorValue = if (a.operator == "off") "" else a.operator
+        setOperatorField(operatorValue)
+        pendampingValue = a.pendamping && a.operator != "off"
+        swPendamping.isChecked = pendampingValue
+        etDnsInternet.setText(a.dnsInternet)
+        accountName = a.name
+        getSharedPreferences("embengdns", MODE_PRIVATE).edit()
+            .putString("active_account", a.name).apply()
+    }
+
+    /** Gambar ulang daftar profil ala v2rayNG: ketuk baris = pilih & pakai,
+     *  logo bagikan di ujung = salin link, logo sampah = hapus.
+     *  Yang aktif ditandai ✓ dan kartu cokelat-oranye (mengikuti tema HP).
+     *  Perubahan di sini visual saja; listener dan urutan aksi sama. */
+    private fun refreshProfiles() {
+        layoutProfiles.removeAllViews()
+        val active = getSharedPreferences("embengdns", MODE_PRIVATE)
+            .getString("active_account", "") ?: ""
+        fun dp(value: Int): Int =
+            (value * resources.displayMetrics.density).toInt()
+        for (a in accounts) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+                setPadding(dp(16), dp(14), dp(12), dp(14))
+                isClickable = true
+                isFocusable = true
+                setBackgroundResource(
+                    if (a.name == active) R.drawable.bg_profile_row_active
+                    else R.drawable.bg_profile_row
+                )
+            }
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                )
+            }
+            val nameView = TextView(this).apply {
+                text = if (a.name == active) "${a.name} ✓" else a.name
+                textSize = 17f
+                setTextColor(themeColor(R.color.embeng_text_primary))
+                setTypeface(null, android.graphics.Typeface.BOLD)
+            }
+            val sumView = TextView(this).apply {
+                text = "${a.dns} • ${modeCodeToDisplay(a.mode)}"
+                textSize = 13f
+                setPadding(0, dp(3), 0, 0)
+                setTextColor(themeColor(R.color.embeng_text_secondary))
+            }
+            texts.addView(nameView)
+            texts.addView(sumView)
+            val share = ImageButton(this).apply {
+                setImageResource(android.R.drawable.ic_menu_share)
+                setBackgroundResource(R.drawable.bg_icon_button)
+                setColorFilter(themeColor(R.color.embeng_accent))
+                setPadding(dp(11), dp(11), dp(11), dp(11))
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                    leftMargin = dp(8)
+                }
+                contentDescription = "Bagikan akun ${a.name}"
+            }
+            val trash = ImageButton(this).apply {
+                setImageResource(android.R.drawable.ic_menu_delete)
+                setBackgroundResource(R.drawable.bg_icon_button)
+                setColorFilter(themeColor(R.color.embeng_icon_muted))
+                setPadding(dp(11), dp(11), dp(11), dp(11))
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                    leftMargin = dp(8)
+                }
+                contentDescription = "Hapus akun ${a.name}"
+            }
+            row.addView(texts)
+            row.addView(share)
+            row.addView(trash)
+            row.setOnClickListener { fillFromAccount(a); refreshProfiles() }
+            share.setOnClickListener { shareAccount(a) }
+            trash.setOnClickListener {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Hapus akun ${a.name}?")
+                    .setPositiveButton("Ya") { _, _ ->
+                        accounts.remove(a)
+                        saveAccounts()
+                        refreshProfiles()
+                        accounts.firstOrNull()?.let { fillFromAccount(it) }
+                    }
+                    .setNegativeButton("Batal", null)
+                    .show()
+            }
+            layoutProfiles.addView(row)
+        }
+    }
+
+    /**
+     * Perbarui log dan ikuti baris terbaru hanya bila pengguna sedang
+     * berada di dekat bagian bawah area gulir. Dengan begitu log tetap
+     * mengikuti saat ditonton, tetapi halaman tidak melompat ketika
+     * pengguna sedang membaca log lama di bagian atas area.
+     */
+    private fun setLogText(full: String) {
+        val child = scrollContent.getChildAt(0)
+        val threshold = (48 * resources.displayMetrics.density).toInt()
+        val nearBottom = child == null ||
+            scrollContent.scrollY + scrollContent.height >= child.height - threshold
+        tvLog.text = full
+        if (nearBottom) {
+            scrollContent.post { scrollContent.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Pulihkan state sambung bila activity dibuat ulang (mis. rotasi /
+        // dimatikan Android) saat dialog izin VPN tampil — tanpa ini
+        // pendingStart hilang dan onActivityResult tidak pernah memanggil
+        // startTunnel (service tidak pernah start).
+        savedInstanceState?.let {
+            pendingStart = it.getBoolean("pendingStart", false)
+            running = it.getBoolean("running", false)
+            lastStartTunnelMs = it.getLong("lastStartTunnelMs", 0L)
+        }
+        setContentView(R.layout.activity_main)
+        tvStatus = findViewById(R.id.tvStatus)
+        tvStatusDot = findViewById(R.id.tvStatusDot)
+        btnConnect = findViewById(R.id.btnConnect)
+        ringConnect = findViewById(R.id.ringConnect)
+        btnAddAccount = findViewById(R.id.btnAddAccount)
+        btnSaveProfile = findViewById(R.id.btnSaveProfile)
+        etAccountName = findViewById(R.id.etAccountName)
+        etDns = findViewById(R.id.etDns)
+        etResolver = findViewById(R.id.etResolver)
+        etResolverManual = findViewById(R.id.etResolverManual)
+        layoutResolverManual = findViewById(R.id.layoutResolverManual)
+        etDomain = findViewById(R.id.etDomain)
+        etPubkey = findViewById(R.id.etPubkey)
+        etMode = findViewById(R.id.etMode)
+        etEdns = findViewById(R.id.etEdns)
+        etJalur = findViewById(R.id.etJalur)
+        etJendela = findViewById(R.id.etJendela)
+        etOperator = findViewById(R.id.etOperator)
+        swPendamping = findViewById(R.id.swPendamping)
+        etDnsInternet = findViewById(R.id.etDnsInternet)
+        (etMode as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(modeNames))
+        (etResolver as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(resolverNames))
+        (etJalur as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(jalurNames))
+        (etJendela as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(jendelaNames))
+        (etEdns as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(ednsNames))
+        (etOperator as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(operatorNames))
+        // Kolom ketik IP DNS hanya muncul kalau "Manual" dipilih (indeks 3).
+        (etResolver as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
+            layoutResolverManual.visibility = if (pos == 4) View.VISIBLE else View.GONE
+        }
+        tvPing = findViewById(R.id.tvPing)
+        // Samakan warna lingkaran + cincin dengan keadaan awal.
+        setStatus("Belum terhubung", COLOR_OFF)
+        tvLog = findViewById(R.id.tvLog)
+        scrollContent = findViewById(R.id.scrollContent)
+        btnLogToggle = findViewById(R.id.btnLogToggle)
+        btnClearLog = findViewById(R.id.btnClearLog)
+        btnMenu = findViewById(R.id.btnMenu)
+        btnCloseProfiles = findViewById(R.id.btnCloseProfiles)
+        panelProfiles = findViewById(R.id.panelProfiles)
+        scrimProfiles = findViewById(R.id.scrimProfiles)
+        btnMenu.setOnClickListener { openProfiles() }
+        btnCloseProfiles.setOnClickListener { closeProfiles() }
+        scrimProfiles.setOnClickListener { closeProfiles() }
+        // Teks copyright di bawah: ketuk untuk membuka Telegram.
+        // Bila tidak ada aplikasi/browser yang bisa membuka, diam saja.
+        findViewById<TextView>(R.id.tvCopyright).setOnClickListener {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/embengx")))
+            } catch (e: Exception) {
+                // Tidak ada penangan link; abaikan tanpa crash.
+            }
+        }
+        // Kartu log kecil di bawah (sepertiga layar): tinggi minimum
+        // teks log sama dengan tinggi area gulir internalnya, supaya
+        // latar log memenuhi kartu. Log yang lebih panjang tergulir
+        // di dalam areanya sendiri; baris ikon jeda/hapus tetap.
+        scrollContent.post {
+            tvLog.minHeight = scrollContent.height
+        }
+
+        val prefs = getSharedPreferences("embengdns", MODE_PRIVATE)
+        etDns.setText(prefs.getString("dns", ""))
+        setResolverField(prefs.getString("resolver", "") ?: "")
+        etDomain.setText(prefs.getString("domain", ""))
+        etPubkey.setText(prefs.getString("pubkey", ""))
+        setModeField(prefs.getString("mode", "") ?: "")
+        etDnsInternet.setText(prefs.getString("dns_internet", "1.1.1.1"))
+        accountName = prefs.getString("account_name", "") ?: ""
+        etAccountName.setText(accountName)
+        ednsValue = normalizeEdns(prefs.getString("edns", "") ?: "")
+        setEdnsField(ednsValue)
+        usocksValue = normalizeUsocks(prefs.getString("usocks", "") ?: "")
+        setJalurField(usocksValue)
+        windowValue = normalizeWindow(prefs.getString("window", "") ?: "")
+        setJendelaField(windowValue)
+        val operatorRaw = prefs.getString("operator", "") ?: ""
+        operatorValue = if (operatorRaw == "off") "" else operatorRaw
+        setOperatorField(operatorValue)
+        pendampingValue = when {
+            operatorRaw == "off" -> false
+            prefs.contains("pendamping") -> prefs.getBoolean("pendamping", false)
+            else -> false
+        }
+        swPendamping.isChecked = pendampingValue
+
+        tvLog.text = TunnelLog.text()
+        TunnelLog.listener = { full -> runOnUiThread { if (!isFinishing) setLogText(full) } }
+        // Ikon jeda/jalankan mengikuti keadaan log saat ini juga,
+        // supaya benar bila layar dibuat ulang saat log sedang jeda.
+        fun syncLogToggleIcon() {
+            val on = TunnelLog.enabled
+            btnLogToggle.setImageResource(if (on) R.drawable.ic_pause else R.drawable.ic_play)
+            btnLogToggle.contentDescription = if (on) "Jeda log" else "Jalankan log"
+        }
+        syncLogToggleIcon()
+        btnLogToggle.setOnClickListener {
+            TunnelLog.enabled = !TunnelLog.enabled
+            syncLogToggleIcon()
+        }
+        btnClearLog.setOnClickListener {
+            TunnelLog.clear()
+            tvLog.text = ""
+        }
+
+        layoutProfiles = findViewById(R.id.layoutProfiles)
+        // Migrasi sekali: akun lama yang tersimpan di isian pindah jadi akun #1.
+        accounts = loadAccounts()
+        if (accounts.isEmpty() && etDns.text.toString().isNotEmpty()) {
+            accounts.add(Acct(
+                accountName.ifEmpty { "Akun 1" },
+                etDns.text.toString().trim(), etDomain.text.toString().trim(),
+                etPubkey.text.toString().trim().lowercase(),
+                modeDisplayToCode(etMode.text.toString()),
+                etDnsInternet.text.toString().trim(),
+                resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
+                windowValue
+            ))
+            saveAccounts()
+        }
+        refreshProfiles()
+        val active0 = accounts.firstOrNull {
+            it.name == (getSharedPreferences("embengdns", MODE_PRIVATE).getString("active_account", "") ?: "")
+        } ?: accounts.firstOrNull()
+        if (active0 != null) fillFromAccount(active0)
+
+        btnAddAccount.setOnClickListener { showAddAccountDialog() }
+        btnSaveProfile.setOnClickListener { saveProfileFromFields() }
+
+        btnConnect.setOnClickListener {
+            if (running) {
+                // PUTUSKAN selalu berarti berhenti — terhubung maupun
+                // masih menyambung/sambung ulang. Dulu ketukan saat
+                // menyambung diabaikan selama mesin menunjukkan
+                // kemajuan <30 dtk (cek77 #3c): di jalur berat yang
+                // baris mesinnya terus mengalir, tombol tidak pernah
+                // bisa mematikan VPN, hanya force close yang bisa
+                // (laporan XL CAA 2026-12-12). Menyambung lagi cukup
+                // ketuk SAMBUNGKAN sesudah berhenti.
+                lastStopRequestMs = System.currentTimeMillis()
+                startService(Intent(this, EmbengVpnService::class.java).setAction(EmbengVpnService.ACTION_STOP))
+                running = false
+                stopPingLoop()
+                btnConnect.text = "SAMBUNGKAN"
+                setStatus("Belum terhubung", COLOR_OFF)
+                return@setOnClickListener
+            }
+            val dns = etDns.text.toString().trim()
+            val resolver = resolverFieldValue()
+            val domain = cleanDomainInput(etDomain.text.toString())
+            val pubkey = etPubkey.text.toString().trim().lowercase()
+            val mode = modeDisplayToCode(etMode.text.toString())
+            val dnsInternet = etDnsInternet.text.toString().trim()
+            ednsValue = ednsFieldValue()
+            usocksValue = jalurFieldValue()
+            windowValue = jendelaFieldValue()
+            operatorValue = operatorFieldValue()
+            pendampingValue = swPendamping.isChecked
+            if (dns.isEmpty() || domain.isEmpty() || pubkey.length != 64) {
+                TunnelLog.add("Akun belum lengkap. Tempel link akun dulu.")
+                setStatus("Akun belum lengkap", COLOR_OFF)
+                return@setOnClickListener
+            }
+            val pidx = applyAccountNameFromField()
+            saveFields(dns, domain, pubkey, mode, dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue, windowValue)
+            // Tulis balik isian (termasuk nama + resolver + DNS
+            // internet yang diedit manual) ke profil aktif, supaya
+            // tidak hilang saat buka aplikasi lagi / ketuk profil.
+            // Dulu cuma kesimpen di SharedPreferences datar, lalu
+            // ditimpa profil lama.
+            if (pidx >= 0) {
+                accounts[pidx] = Acct(
+                    accountName, dns, domain, pubkey, mode,
+                    dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue,
+                    windowValue
+                )
+                saveAccounts()
+            }
+            setStatus("Menghubungkan…", COLOR_WAIT)
+            val prepare = VpnService.prepare(this)
+            if (prepare != null) {
+                @Suppress("DEPRECATION")
+                startActivityForResult(prepare, 100)
+                pendingStart = true
+                btnConnect.isEnabled = false
+                return@setOnClickListener
+            }
+            startTunnel(dns, domain, pubkey, mode, dnsInternet, resolver, ednsValue, usocksValue, windowValue)
+        }
+    }
+
+    /** Buka panel Profiles: geser masuk dari kiri + latar gelap. */
+    private fun openProfiles() {
+        if (profilesOpen) return
+        profilesOpen = true
+        scrimProfiles.alpha = 0f
+        scrimProfiles.visibility = View.VISIBLE
+        scrimProfiles.animate().alpha(1f).setDuration(200).start()
+        panelProfiles.visibility = View.VISIBLE
+        panelProfiles.post {
+            panelProfiles.translationX = -panelProfiles.width.toFloat()
+            panelProfiles.animate().translationX(0f).setDuration(220).start()
+        }
+    }
+
+    /** Tutup panel Profiles: geser keluar ke kiri + latar memudar. */
+    private fun closeProfiles() {
+        if (!profilesOpen) return
+        profilesOpen = false
+        scrimProfiles.animate().alpha(0f).setDuration(200)
+            .withEndAction { scrimProfiles.visibility = View.GONE }.start()
+        val w = panelProfiles.width.toFloat()
+        if (w <= 0f) {
+            panelProfiles.visibility = View.GONE
+        } else {
+            panelProfiles.animate().translationX(-w).setDuration(200)
+                .withEndAction { panelProfiles.visibility = View.GONE }.start()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (profilesOpen) closeProfiles() else super.onBackPressed()
+    }
+
+    private fun setStatus(text: String, colorRes: Int) {
+        tvStatus.text = text
+        tvStatusDot.setTextColor(themeColor(colorRes))
+        // Keadaan visual tombol lingkaran + cincinnya mengikuti
+        // status: oranye = siap sambung (SAMBUNGKAN), kuning =
+        // menyambung, hijau = terhubung (keduanya PUTUSKAN).
+        // Perilaku sambung/putus tidak berubah, ini warna saja.
+        val btnColorRes = when (colorRes) {
+            COLOR_ON -> R.color.embeng_status_on
+            COLOR_WAIT -> R.color.embeng_status_wait
+            else -> R.color.embeng_accent
+        }
+        (btnConnect as? MaterialButton)?.backgroundTintList =
+            ColorStateList.valueOf(themeColor(btnColorRes))
+        if (::ringConnect.isInitialized) {
+            ringConnect.backgroundTintList =
+                ColorStateList.valueOf(themeColor(btnColorRes))
+        }
+    }
+
+    /** Bersihkan isian domain: potong sisa tempelan sesudah '&'
+     *  (mis. domain yang nyangkut '&' di ujung dari potongan link),
+     *  buang spasi, kecilkan huruf. */
+    private fun cleanDomainInput(raw: String): String =
+        raw.trim().substringBefore('&').trim().trimEnd('.').lowercase()
+
+    /**
+     * Ambil nama dari kolom Nama akun dan jadikan nama akun aktif.
+     * Kosong = bawaan netral "Embeng" (link hasil bagikan selalu
+     * bernama). Mengembalikan indeks akun terpilih menurut nama
+     * LAMA (sebelum ganti nama), atau -1. Bila nama baru sudah
+     * dipakai akun lain, nama lama dipertahankan dan kolom
+     * dikembalikan — mencegah satu akun menimpa akun lain.
+     */
+    private fun applyAccountNameFromField(): Int {
+        val old = accountName
+        val new = etAccountName.text.toString().trim().ifEmpty { "Embeng" }
+        val pidx = accounts.indexOfFirst { it.name == old }
+        if (new != old && accounts.any { it.name == new }) {
+            etAccountName.setText(old.ifEmpty { "Embeng" })
+            return pidx
+        }
+        accountName = new
+        if (etAccountName.text.toString().trim() != new) etAccountName.setText(new)
+        return pidx
+    }
+
+    /**
+     * Tombol SIMPAN di Profiles: simpan isian manual ke akun
+     * terpilih + pref datar persis jalur SAMBUNGKAN, TANPA
+     * menyambungkan — supaya edit manual langsung ikut saat ikon
+     * bagikan ditekan (share membagikan data tersimpan).
+     * Validasi ringan: DNS format host:port (tanpa port dilengkapi
+     * :53), domain bersih, pubkey 64 hex. Nilai bersih ditulis
+     * balik ke kolomnya supaya yang terlihat = yang tersimpan.
+     */
+    private fun saveProfileFromFields() {
+        var dns = etDns.text.toString().trim().substringBefore('&').trim()
+        val resolver = resolverFieldValue()
+        val domain = cleanDomainInput(etDomain.text.toString())
+        val pubkey = etPubkey.text.toString().trim().lowercase()
+        val mode = modeDisplayToCode(etMode.text.toString())
+        val dnsInternet = etDnsInternet.text.toString().trim()
+        if (dns.isNotEmpty() && ':' !in dns) dns = "$dns:53"
+        val dnsOk = dns.matches(Regex("[A-Za-z0-9.-]+:[0-9]{1,5}")) &&
+            (dns.substringAfter(':').toIntOrNull() ?: 0) in 1..65535
+        val domainOk = domain.matches(
+            Regex("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"))
+        val pubkeyOk = pubkey.matches(Regex("[0-9a-f]{64}"))
+        if (!dnsOk || !domainOk || !pubkeyOk) {
+            TunnelLog.add("Akun belum lengkap. Periksa lagi isiannya.")
+            Toast.makeText(this, "Akun belum lengkap", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val wantedName = etAccountName.text.toString().trim().ifEmpty { "Embeng" }
+        if (wantedName != accountName && accounts.any { it.name == wantedName }) {
+            Toast.makeText(this, "Nama sudah dipakai akun lain", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ednsValue = ednsFieldValue()
+        usocksValue = jalurFieldValue()
+        windowValue = jendelaFieldValue()
+        operatorValue = operatorFieldValue()
+        pendampingValue = swPendamping.isChecked
+        etDns.setText(dns)
+        etDomain.setText(domain)
+        etPubkey.setText(pubkey)
+        val pidx = applyAccountNameFromField()
+        saveFields(dns, domain, pubkey, mode, dnsInternet, resolver,
+            ednsValue, usocksValue, operatorValue, pendampingValue, windowValue)
+        if (pidx >= 0) {
+            accounts[pidx] = Acct(
+                accountName, dns, domain, pubkey, mode,
+                dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue,
+                windowValue
+            )
+            saveAccounts()
+            refreshProfiles()
+        }
+        Toast.makeText(this, "Tersimpan", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveFields(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", operator: String = "", pendamping: Boolean = false, window: String = "") {
+        getSharedPreferences("embengdns", MODE_PRIVATE).edit()
+            .putString("dns", dns).putString("domain", domain).putString("pubkey", pubkey)
+            .putString("mode", mode)
+            .putString("dns_internet", dnsInternet)
+            .putString("resolver", resolver)
+            .putString("edns", normalizeEdns(edns))
+            .putString("usocks", normalizeUsocks(usocks))
+            .putString("operator", operator)
+            .putBoolean("pendamping", pendamping)
+            .putString("window", normalizeWindow(window))
+            .putString("account_name", accountName).apply()
+    }
+
+    /**
+     * Baca akun yang ditempel pengguna. Paling utama: LINK AKUN embeng://
+     * (gaya link vless, isinya SlowDNS + proxy — v2 TANPA user/pass;
+     * link lama yang masih memuat &user=/&pass= tetap diterima, tapi
+     * kedua parameter itu diabaikan).
+     * Cadangan: baris "kunci: nilai" (dns, domain/ns, pubkey, mode)
+     * + tebakan otomatis (pubkey = hex 64, DNS = alamat IP,
+     * domain = kata bertitik bukan IP).
+     */
+    /** Dialog impor ala v2rayNG: tempel link akun, pencet TAMBAH. */
+    private fun showAddAccountDialog() {
+        val input = EditText(this).apply {
+            hint = "Tempel link akun embeng:// di sini…"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 3
+            setPadding(48, 32, 48, 32)
+            setTextColor(themeColor(R.color.embeng_text_primary))
+            setHintTextColor(themeColor(R.color.embeng_text_muted))
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Tambah akun")
+            .setView(input)
+            .setPositiveButton("TAMBAH") { _, _ -> addAccountFromPaste(input.text.toString()) }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    /** Tempel link akun -> tambah ke daftar profil (ala v2rayNG). */
+    private fun addAccountFromPaste(raw: String) {
+        if (raw.isBlank()) {
+            return
+        }
+        val found = parseConfig(raw)
+        if (found.isEmpty()) {
+            TunnelLog.add("Akun tidak terbaca. Periksa lagi link-nya.")
+            return
+        }
+        found["dns"]?.let { etDns.setText(it) }
+        found["resolver"]?.let { setResolverField(it) }
+        found["domain"]?.let { etDomain.setText(it) }
+        found["pubkey"]?.let { etPubkey.setText(it) }
+        found["mode"]?.let { setModeField(it) }
+        // Link adalah sumber kebenaran profil — tanpa &edns= berarti
+        // default 4096 (""), BUKAN mewarisi nilai profil lama (bila
+        // tidak direset, nilai lama akan menempel ke profil baru).
+        ednsValue = normalizeEdns(found["edns"] ?: "")
+        setEdnsField(ednsValue)
+        // Aturan yang sama untuk parameter Mode jalur di link — tanpa
+        // parameter berarti Standar (""), BUKAN mewarisi pilihan lama.
+        // Nilai 1 tampil Standar; 2 tampil Sedang; 4 tampil Agresif.
+        usocksValue = normalizeUsocks(found["usocks"] ?: "")
+        setJalurField(usocksValue)
+        // Aturan yang sama untuk Jendela kirim di link — tanpa
+        // parameter berarti Standar (""), BUKAN mewarisi pilihan
+        // lama. "standar" juga berarti Standar.
+        windowValue = normalizeWindow(found["window"] ?: "")
+        setJendelaField(windowValue)
+        // Pilihan Operator dan saklar Query pendamping tidak punya
+        // parameter link: akun hasil tempel mulai dari Otomatis +
+        // saklar mati, bukan mewarisi pilihan profil sebelumnya.
+        // Pengguna dapat mengubahnya di Profiles.
+        operatorValue = ""
+        setOperatorField(operatorValue)
+        pendampingValue = false
+        swPendamping.isChecked = false
+        // Nama dari link (#Nama) mengisi kolom Nama akun; link
+        // tanpa nama memakai bawaan netral, bukan nama profil lama.
+        accountName = found["name"]?.trim()?.ifEmpty { "Embeng" } ?: "Embeng"
+        etAccountName.setText(accountName)
+        saveFields(
+            etDns.text.toString().trim(), etDomain.text.toString().trim(),
+            etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
+            etDnsInternet.text.toString().trim(), resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
+            windowValue
+        )
+        // Simpan sebagai akun tersimpan (maks 5; nama sama = timpa, baru
+        // ke-6 = buang yang paling lama), lalu jadikan akun aktif.
+        val acct = Acct(
+            accountName.ifEmpty { "Akun 1" },
+            etDns.text.toString().trim(), etDomain.text.toString().trim(),
+            etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
+            etDnsInternet.text.toString().trim(),
+            resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
+            windowValue
+        )
+        val idx = accounts.indexOfFirst { it.name == acct.name }
+        if (idx >= 0) accounts[idx] = acct else {
+            if (accounts.size >= 5) accounts.removeAt(0)
+            accounts.add(acct)
+        }
+        saveAccounts()
+        refreshProfiles()
+        fillFromAccount(acct)
+        Toast.makeText(this, "Akun ${acct.name} ditambahkan", Toast.LENGTH_SHORT).show()
+        TunnelLog.add("Akun ditambahkan.")
+    }
+
+    private fun parseConfig(text: String): Map<String, String> {
+        // 1) Link akun embeng://pubkey@dns:port?domain=..&mode=..#Nama
+        //    (v2 TANPA user/pass — link lama yang masih memuat &user=/&pass=
+        //    tetap diterima, tapi kedua parameter itu diabaikan.)
+        Regex("""embeng://[^\s]+""").find(text)?.let { m ->
+            try {
+                val uri = Uri.parse(m.value)
+                val out = mutableMapOf<String, String>()
+                uri.userInfo?.let { if (it.length == 64) out["pubkey"] = it.lowercase() }
+                uri.host?.let { h ->
+                    out["dns"] = if (uri.port > 0) "$h:${uri.port}" else h
+                }
+                uri.getQueryParameter("domain")?.let { out["domain"] = it }
+                uri.getQueryParameter("ns")?.let { out["domain"] = it }
+                uri.getQueryParameter("mode")?.let { out["mode"] = it }
+                uri.getQueryParameter("resolver")?.let { out["resolver"] = it }
+                uri.getQueryParameter("edns")?.let { out["edns"] = it }
+                uri.getQueryParameter("usocks")?.let { out["usocks"] = it }
+                uri.getQueryParameter("window")?.let { out["window"] = it }
+                uri.fragment?.let { if (it.isNotEmpty()) out["name"] = it }
+                if (out.isNotEmpty()) return out
+            } catch (e: Exception) {
+                // link rusak — jatuh ke parser bebas di bawah
+            }
+        }
+        // 2) Baris kunci: nilai / kunci=nilai
+        val out = mutableMapOf<String, String>()
+        val keyMap = mapOf(
+            "dns" to "dns", "nameserver" to "dns", "server" to "dns",
+            "domain" to "domain", "ns" to "domain", "nameserverdomain" to "domain",
+            "pubkey" to "pubkey", "key" to "pubkey", "publickey" to "pubkey",
+            "mode" to "mode", "record" to "mode", "recordtype" to "mode",
+            "resolver" to "resolver", "dnsresolver" to "resolver",
+            "edns" to "edns", "usocks" to "usocks", "udpsockets" to "usocks",
+            "window" to "window"
+        )
+        val lineRe = Regex("""^\s*([A-Za-z_ ]+?)\s*[:=]\s*(\S+)\s*$""")
+        for (line in text.lines()) {
+            val m = lineRe.find(line.trim()) ?: continue
+            val k = keyMap[m.groupValues[1].lowercase().replace(" ", "")] ?: continue
+            out[k] = m.groupValues[2]
+        }
+        // 3) Tebakan otomatis
+        if ("pubkey" !in out) {
+            Regex("""\b[0-9a-fA-F]{64}\b""").find(text)?.let { out["pubkey"] = it.value.lowercase() }
+        }
+        if ("dns" !in out) {
+            Regex("""\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b""").find(text)?.let { out["dns"] = it.value }
+        }
+        if ("domain" !in out) {
+            Regex("""\b([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b""").findAll(text)
+                .map { it.value }
+                .firstOrNull { it != out["dns"] }
+                ?.let { out["domain"] = it }
+        }
+        return out
+    }
+
+    /** Buat link akun embeng:// dari satu profil, lalu salin ke clipboard.
+     *  Format v2: embeng://<pubkey>@<dns>:<port>?domain=<ns>&mode=<m>#<Nama>
+     *  (+ &resolver= dan &edns= bila ada; edns memang tampil di
+     *  Profiles, jadi menyertakannya menjaga link tetap konsisten.
+     *  Pilihan Mode jalur dan Jendela kirim sengaja TIDAK ditulis ke
+     *  link hasil bagikan: penerima mulai dari Standar dan dapat
+     *  memilih sendiri di Profiles.)
+     *  TANPA user/pass — proxy v2 tanpa login. */
+    private fun shareAccount(a: Acct) {
+        val dns = a.dns.trim()
+        val domain = a.domain.trim()
+        val pubkey = a.pubkey.trim().lowercase()
+        val mode = a.mode
+        val resolver = a.resolver.trim()
+        // Hanya nilai sah non-bawaan yang ikut link; nilai lama di
+        // luar pilihan (mis. 514) dinormalkan hilang, dan Mode
+        // jalur serta Jendela kirim tidak pernah ditulis ke link
+        // hasil bagikan.
+        val edns = normalizeEdns(a.edns)
+        if (dns.isEmpty() || domain.isEmpty() || pubkey.length != 64) {
+            return
+        }
+        val host = dns.substringBefore(":")
+        val port = dns.substringAfter(":", "53")
+        val link = Uri.Builder()
+            .scheme("embeng")
+            .encodedAuthority("$pubkey@$host:$port")
+            .appendQueryParameter("domain", domain)
+            .apply { if (mode.isNotEmpty()) appendQueryParameter("mode", mode) }
+            .apply { if (resolver.isNotEmpty()) appendQueryParameter("resolver", resolver) }
+            .apply { if (edns.isNotEmpty()) appendQueryParameter("edns", edns) }
+            .fragment(a.name.trim().ifEmpty { "Embeng" })
+            .build().toString()
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Akun EmbengDNS", link))
+        TunnelLog.add("Link akun disalin ke clipboard.")
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 100 && resultCode == RESULT_OK && pendingStart) {
+            pendingStart = false
+            btnConnect.isEnabled = true
+            startTunnel(
+                etDns.text.toString().trim(), etDomain.text.toString().trim(),
+                etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
+                etDnsInternet.text.toString().trim(), resolverFieldValue(), ednsValue, usocksValue,
+                windowValue
+            )
+        } else if (requestCode == 100 && pendingStart) {
+            pendingStart = false
+            btnConnect.isEnabled = true
+            setStatus("Belum terhubung", COLOR_OFF)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Tombol terkunci hanya selama menunggu jawaban dialog izin VPN.
+        btnConnect.isEnabled = !pendingStart
+        // Samakan status layar dengan mesin VPN (lihat reconcileUiState),
+        // lalu nyalakan rekonsiliasi berkala selama layar terlihat.
+        reconcileUiState()
+        startReconcileLoop()
+    }
+
+    override fun onPause() {
+        // Berhenti cek berkala saat layar tidak terlihat (mis. dialog
+        // izin VPN tampil) supaya tidak bocor / tidak balapan.
+        stopReconcileLoop()
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("pendingStart", pendingStart)
+        outState.putBoolean("running", running)
+        outState.putLong("lastStartTunnelMs", lastStartTunnelMs)
+    }
+
+    /**
+     * Samakan status layar dengan mesin VPN — SATU logika untuk onResume
+     * dan rekonsiliasi berkala (dipakai juga tiap ~2 dtk selama resumed).
+     * - Service jalan + layar belum: tempel (running=true, "PUTUSKAN",
+     *   loop ping). Jangan tempel bila STOP baru saja diminta (<3 dtk):
+     *   isRunning masih true sesaat sementara service sedang berhenti.
+     * - Service mati + layar jalan: reset — TAPI jangan langsung bila
+     *   startTunnel baru dipanggil (<3 dtk): service mungkin belum
+     *   selesai onStartCommand (balapan fresh install sesudah dialog
+     *   izin VPN). Re-cek berkala yang akan datang yang memutuskan:
+     *   reset hanya bila isRunning MASIH false sesudah masa tenggang.
+     * - Service jalan + layar jalan + loop ping mati: hidupkan loop lagi.
+     */
+    private fun reconcileUiState() {
+        if (EmbengVpnService.isRunning && !running) {
+            if (System.currentTimeMillis() - lastStopRequestMs < 3000) return
+            running = true
+            btnConnect.text = "PUTUSKAN"
+            setStatus("Menghubungkan…", COLOR_WAIT)
+            startPingLoop()
+        } else if (!EmbengVpnService.isRunning && running) {
+            if (System.currentTimeMillis() - lastStartTunnelMs < 3000) {
+                // Baru saja diminta start — jangan reset dulu.
+                return
+            }
+            running = false
+            stopPingLoop()
+            btnConnect.text = "SAMBUNGKAN"
+            setStatus("Belum terhubung", COLOR_OFF)
+        } else if (EmbengVpnService.isRunning && running && pingRunnable == null) {
+            // Loop ping mati tanpa sepengetahuan activity (kill-switch
+            // di Runnable / jalur retry) sementara service masih jalan:
+            // hidupkan lagi supaya status + ping kembali bergerak.
+            // startPingLoop() aman dipanggil ulang: ia memberhentikan
+            // loop lama dulu (yang di sini sudah null).
+            startPingLoop()
+        }
+    }
+
+    private fun startReconcileLoop() {
+        stopReconcileLoop()
+        val r = object : Runnable {
+            override fun run() {
+                reconcileUiState()
+                reconcileHandler.postDelayed(this, 2000)
+            }
+        }
+        reconcileRunnable = r
+        reconcileHandler.postDelayed(r, 2000)
+    }
+
+    private fun stopReconcileLoop() {
+        reconcileRunnable?.let { reconcileHandler.removeCallbacks(it) }
+        reconcileRunnable = null
+    }
+
+    override fun onDestroy() {
+        // Hentikan loop ping supaya handler & thread latarnya tidak bocor
+        // setelah activity ditutup/dibuat ulang.
+        stopPingLoop()
+        stopReconcileLoop()
+        TunnelLog.listener = null
+        super.onDestroy()
+    }
+
+    private fun startTunnel(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", window: String = "") {
+        val intent = Intent(this, EmbengVpnService::class.java).apply {
+            action = EmbengVpnService.ACTION_START
+            putExtra(EmbengVpnService.EXTRA_DNS, dns)
+            putExtra(EmbengVpnService.EXTRA_RESOLVER, resolver)
+            putExtra(EmbengVpnService.EXTRA_DOMAIN, domain)
+            putExtra(EmbengVpnService.EXTRA_PUBKEY, pubkey)
+            putExtra(EmbengVpnService.EXTRA_MODE, mode)
+            putExtra(EmbengVpnService.EXTRA_DNS_INTERNET, dnsInternet)
+            putExtra(EmbengVpnService.EXTRA_EDNS, edns)
+            putExtra(EmbengVpnService.EXTRA_USOCKS, usocks)
+            putExtra(EmbengVpnService.EXTRA_WINDOW, normalizeWindow(window))
+            putExtra(EmbengVpnService.EXTRA_Q, operatorDomain())
+        }
+        lastStartTunnelMs = System.currentTimeMillis()
+        startForegroundService(intent)
+        running = true
+        btnConnect.isEnabled = true
+        btnConnect.text = "PUTUSKAN"
+        // Status BUKAN "Terhubung" di sini: baru jadi "Terhubung" bila
+        // ping lewat tunnel benar-benar dijawab (lihat startPingLoop).
+        setStatus("Menghubungkan…", COLOR_WAIT)
+        startPingLoop()
+    }
+
+    /**
+     * Cek ping berkala LEWAT tunnel (koneksi lokal -> terowongan -> internet):
+     * minta halaman 204 kecil dari Google; kalau dijawab, tampilkan ms-nya.
+     * Status "Terhubung" MENGIKUTI ping: baru terhubung bila ping dijawab;
+     * bila 9x berturut-turut (≈90 detik) tak ada respons, status jadi
+     * "Tidak ada internet" — jadi status tidak pernah berbohong lagi.
+     * Kalau tunnel pulih, ping yang dijawab mengembalikan "Terhubung".
+     */
+    private fun startPingLoop() {
+        stopPingLoop()
+        pingFailures = 0
+        pingReconnectSent = false
+        lastDiag = ""
+        tvPing.text = "Ping: mengecek…"
+        val r = object : Runnable {
+            override fun run() {
+                if (!running) return
+                Thread {
+                    val ms = measurePingMs()
+                    // Kalau ping gagal, cek terpisah: port terowongan (18080) buka?
+                    // Port lokal (11080) buka? Biar ketahuan rusaknya di mana.
+                    var diag = ""
+                    if (ms < 0) {
+                        val dnsOk = isPortOpen(EmbengVpnService.EMBENG_LOCAL_PORT)
+                        val socksOk = isPortOpen(EmbengVpnService.SOCKS_PORT)
+                        diag = when {
+                            !dnsOk -> "DNS mati"
+                            !socksOk -> "DNS ok, koneksi lokal mati"
+                            else -> "DNS ok, koneksi lokal ok, internet mati"
+                        }
+                    }
+                    runOnUiThread {
+                        if (running) {
+                            if (ms >= 0) {
+                                pingFailures = 0
+                                pingReconnectSent = false
+                                lastDiag = ""
+                                tvPing.text = "Ping: $ms ms"
+                                setStatus("Terhubung", COLOR_ON)
+                            } else {
+                                pingFailures++
+                                tvPing.text = "Ping: tidak ada respons"
+                                // Tulis ke log hanya kalau diagnosanya berubah,
+                                // biar log tidak penuh dengan baris yang sama.
+                                // Perbaikan cek80 #1 (bonus): jangan catat
+                                // "Diagnosa: …" selama status masih
+                                // "Menghubungkan…" — 11080 memang belum naik
+                                // (baru naik di Cek 3/3), jadi baris itu
+                                // hanya membingungkan saat Cek belum selesai
+                                // (diagnosa #80 §3: "DNS ok, koneksi lokal
+                                // mati" itu WAJAR selama Cek 2/3, bukan
+                                // gejala rusak). Diagnosa baru dicatat
+                                // sesudah terhubung, saat ia benar-benar
+                                // berarti (internet mati padahal tunnel
+                                // sudah naik). lastDiag hanya diperbarui
+                                // saat benar-benar dicatat, supaya diagnosa
+                                // yang muncul saat menyambung tetap tercatat
+                                // sekali sesudah terhubung.
+                                if (diag.isNotEmpty() && diag != lastDiag && EmbengVpnService.isConnected) {
+                                    TunnelLog.add("Internet tidak ada respons.")
+                                    lastDiag = diag
+                                }
+                                if (pingFailures >= 9) setStatus("Tidak ada internet", COLOR_OFF)
+                                else if (!EmbengVpnService.isConnected) {
+                                    // Fase connect (cek77 #3b): selama
+                                    // masih menyambung, tampilkan fase
+                                    // terakhir dari service ("Cek 1/3
+                                    // DNS", "menunggu port 18080", ...)
+                                    // supaya layar tidak diam di
+                                    // "Menghubungkan…" tanpa kemajuan.
+                                    val phase = EmbengVpnService.connectPhase
+                                    setStatus(
+                                        if (phase.isEmpty()) "Menghubungkan…"
+                                        else "Menghubungkan… $phase",
+                                        COLOR_WAIT
+                                    )
+                                } else {
+                                    // Terowongan sudah naik (Cek 1-3 lolos,
+                                    // isConnected true) tapi ping HTTP belum
+                                    // dijawab. Di by.U ping sering gagal
+                                    // walau internet jalan, jadi status
+                                    // ngikutin terowongan, bukan ping —
+                                    // angka ping di tvPing tetap jujur
+                                    // ("tidak ada respons") kalau gagal.
+                                    setStatus("Terhubung", COLOR_ON)
+                                }
+                                if (pingFailures >= 9 && !pingReconnectSent) {
+                                    // Internet sudah mati ~90 detik — jangan
+                                    // cuma ganti status: minta service sambung
+                                    // ulang otomatis lewat flag (dibaca loop
+                                    // runTunnel; menghormati backoff 1–30 dtk).
+                                    // Hanya sekali per episode; flag dibersihkan
+                                    // service saat koneksi baru berhasil /
+                                    // saat bertindak.
+                                    pingReconnectSent = true
+                                    EmbengVpnService.reconnectRequested = true
+                                    TunnelLog.add("Internet tidak ada respons — sambung ulang otomatis.")
+                                }
+                            }
+                        }
+                    }
+                }.start()
+                pingHandler.postDelayed(this, 10_000)
+            }
+        }
+        pingRunnable = r
+        // Ping pertama LANGSUNG dicek (dulu nunggu 3 detik): koneksi lokal sudah
+        // naik saat loop ini mulai, jadi GET pertama bisa jalan sekarang —
+        // status "Terhubung" + angka ping muncul ~3 detik lebih cepat.
+        pingHandler.post(r)
+    }
+
+    /** Cek cepat (maks 0,5 detik) apakah satu port lokal sedang buka. */
+    private fun isPortOpen(port: Int): Boolean {
+        return try {
+            Socket().use { s ->
+                s.connect(InetSocketAddress("127.0.0.1", port), 500)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun stopPingLoop() {
+        pingRunnable?.let { pingHandler.removeCallbacks(it) }
+        pingRunnable = null
+        if (::tvPing.isInitialized) tvPing.text = "Ping: —"
+    }
+
+    private fun measurePingMs(): Long {
+        val t0 = System.currentTimeMillis()
+        return try {
+            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", EmbengVpnService.SOCKS_PORT))
+            val conn = URL("http://connectivitycheck.gstatic.com/generate_204")
+                .openConnection(proxy) as HttpURLConnection
+            // Tunnel SlowDNS lambat (tiap paket bisa ~1-2 detik), jadi
+            // timeout harus longgar — kalau tidak, ping selalu gagal
+            // dan status tidak pernah jadi "Terhubung" walau terowongan sudah masuk.
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 15_000
+            conn.useCaches = false
+            val code = conn.responseCode
+            conn.disconnect()
+            if (code in 200..399) System.currentTimeMillis() - t0 else -1
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
+    companion object {
+        // Resource warna titik status; nilainya berpasangan di
+        // values (terang) dan values-night (gelap). Makna warnanya
+        // sama: mati / menunggu / terhubung.
+        private val COLOR_OFF = R.color.embeng_status_off
+        private val COLOR_WAIT = R.color.embeng_status_wait
+        private val COLOR_ON = R.color.embeng_status_on
+    }
+}

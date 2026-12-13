@@ -1,0 +1,30 @@
+# Build binary embengdns-server (server SlowDNS/DNSTT dalam C) untuk VPS.
+# Hasilnya artifact "embengdns-server" berisi binary x86-64 Linux siap jalan:
+# download dari tab Actions, salin ke VPS, jalankan dengan -gen-key / -udp.
+name: Build embengdns-server
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build embengdns-server (release, stripped)
+        run: |
+          make release-server
+          file embengdns-server
+          ls -lh embengdns-server
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: embengdns-server
+          path: embengdns-server
+          if-no-files-found: error

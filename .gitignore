@@ -1,0 +1,7 @@
+/embengdns
+/embengdns-server
+/libembengdns.so
+/libnoise.a
+*.o
+/tmp/
+android/app/src/main/jniLibs/

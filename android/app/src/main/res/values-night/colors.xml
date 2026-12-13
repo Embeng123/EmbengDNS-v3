@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Palet v2 mode GELAP: sama seperti UI #97 (gelap hangat +
+         aksen oranye/kuning). Nama warna sama persis dengan
+         values/colors.xml; Android memilih folder ini saat HP
+         memakai tema gelap. -->
+    <color name="embeng_background">#14100D</color>
+    <color name="embeng_surface">#201913</color>
+    <color name="embeng_surface_variant">#2A2119</color>
+    <color name="embeng_surface_inset">#17120E</color>
+    <color name="embeng_outline">#3D3024</color>
+    <color name="embeng_outline_variant">#2E251C</color>
+
+    <color name="embeng_text_primary">#FFF6EA</color>
+    <color name="embeng_text_secondary">#CDBBA6</color>
+    <color name="embeng_text_muted">#A9957E</color>
+    <color name="embeng_icon_muted">#D8C7B2</color>
+
+    <color name="embeng_accent">#F5A83D</color>
+    <color name="embeng_accent_bright">#FFB954</color>
+    <color name="embeng_on_accent">#2A1703</color>
+    <color name="embeng_accent_container">#3D2A12</color>
+    <color name="embeng_on_accent_container">#FFD9A3</color>
+
+    <color name="embeng_secondary">#E8C39A</color>
+    <color name="embeng_on_secondary">#2A1703</color>
+    <color name="embeng_secondary_container">#33261A</color>
+    <color name="embeng_on_secondary_container">#F3DFC8</color>
+
+    <color name="embeng_error">#FF8A7A</color>
+    <color name="embeng_on_error">#2A0E08</color>
+    <color name="embeng_error_container">#4A211B</color>
+    <color name="embeng_on_error_container">#FFDAD2</color>
+
+    <color name="embeng_status_off">#FF7A6B</color>
+    <color name="embeng_status_wait">#F5A83D</color>
+    <color name="embeng_status_on">#7BD88A</color>
+</resources>

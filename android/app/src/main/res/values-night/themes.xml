@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Pasangan gelap Theme.EmbengDNS. Isinya sama dengan
+         values/themes.xml kecuali ikon status/navigation bar tetap
+         terang di latar gelap. Warna gelapnya sendiri berasal dari
+         values-night/colors.xml. -->
+    <style name="Theme.EmbengDNS" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/embeng_accent</item>
+        <item name="colorOnPrimary">@color/embeng_on_accent</item>
+        <item name="colorPrimaryContainer">@color/embeng_accent_container</item>
+        <item name="colorOnPrimaryContainer">@color/embeng_on_accent_container</item>
+
+        <item name="colorSecondary">@color/embeng_secondary</item>
+        <item name="colorOnSecondary">@color/embeng_on_secondary</item>
+        <item name="colorSecondaryContainer">@color/embeng_secondary_container</item>
+        <item name="colorOnSecondaryContainer">@color/embeng_on_secondary_container</item>
+
+        <item name="colorTertiary">@color/embeng_accent_bright</item>
+        <item name="colorOnTertiary">@color/embeng_on_accent</item>
+
+        <item name="android:colorBackground">@color/embeng_background</item>
+        <item name="colorOnBackground">@color/embeng_text_primary</item>
+        <item name="colorSurface">@color/embeng_surface</item>
+        <item name="colorOnSurface">@color/embeng_text_primary</item>
+        <item name="colorSurfaceVariant">@color/embeng_surface_variant</item>
+        <item name="colorOnSurfaceVariant">@color/embeng_text_secondary</item>
+        <item name="colorOutline">@color/embeng_outline</item>
+        <item name="colorOutlineVariant">@color/embeng_outline_variant</item>
+
+        <item name="colorError">@color/embeng_error</item>
+        <item name="colorOnError">@color/embeng_on_error</item>
+        <item name="colorErrorContainer">@color/embeng_error_container</item>
+        <item name="colorOnErrorContainer">@color/embeng_on_error_container</item>
+
+        <item name="android:windowBackground">@color/embeng_background</item>
+        <item name="android:statusBarColor">@color/embeng_background</item>
+        <item name="android:navigationBarColor">@color/embeng_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:textColorPrimary">@color/embeng_text_primary</item>
+        <item name="android:textColorSecondary">@color/embeng_text_secondary</item>
+        <item name="android:textColorHint">@color/embeng_text_muted</item>
+    </style>
+</resources>

@@ -1,0 +1,87 @@
+# Build APK EmbengDNS di GitHub Actions (repo WAJIB private).
+# Alur: compile libembengdns.so (C, NDK arm64) -> build APK Kotlin -> artifact.
+# File ini draf Tahap 6: aktif penuh setelah proyek Android ada di android/.
+name: Build APK EmbengDNS
+
+on:
+  workflow_dispatch: {}   # jalan manual dari tab Actions / aplikasi GitHub
+  push:
+    paths:
+      - "android/**"
+      - "src/**"
+      - "third_party/**"
+      - "Makefile"
+      - ".github/workflows/build-apk.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Runner GitHub punya SDK+NDK bawaan; sdkmanager TIDAK ada di PATH,
+      # jadi panggil pakai alamat lengkapnya. NDK bawaan dipakai kalau ada.
+      - name: Siapkan SDK + NDK
+        run: |
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"; fi
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+          if [ -n "$ANDROID_NDK_LATEST_HOME" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+            echo "Pakai NDK bawaan runner: $ANDROID_NDK_LATEST_HOME"
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          else
+            "$SDKMANAGER" "ndk;26.3.11579264"
+            echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          fi
+
+      - name: Compile libembengdns.so (arm64-v8a + armeabi-v7a)
+        run: |
+          echo "NDK: $ANDROID_NDK_HOME"
+          make android-all
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/ android/app/src/main/jniLibs/armeabi-v7a/
+
+      # Tahap 6b: libembengtun.so (hev-socks5-tunnel 2.11.0 + bridge JNI kita).
+      # Tanpa continue-on-error: kalau build hev gagal, run harus merah —
+      # lib kedua sekarang fitur inti, bukan pelengkap.
+      - name: Build libembengtun.so (hev-socks5-tunnel)
+        run: |
+          git clone --recursive --depth 1 --branch 2.11.0 \
+            https://github.com/heiher/hev-socks5-tunnel.git "$RUNNER_TEMP/hev-socks5-tunnel"
+          "$ANDROID_NDK_HOME/ndk-build" \
+            NDK_PROJECT_PATH="$GITHUB_WORKSPACE/android/tun2socks" \
+            NDK_APPLICATION_MK="$GITHUB_WORKSPACE/android/tun2socks/jni/Application.mk" \
+            APP_BUILD_SCRIPT="$GITHUB_WORKSPACE/android/tun2socks/jni/Android.mk" \
+            HEV_DIR="$RUNNER_TEMP/hev-socks5-tunnel"
+          for abi in arm64-v8a armeabi-v7a; do
+            cp "android/tun2socks/libs/$abi/libembengtun.so" \
+               "android/app/src/main/jniLibs/$abi/libembengtun.so"
+          done
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libembengtun.so \
+                 android/app/src/main/jniLibs/armeabi-v7a/libembengtun.so
+          file android/app/src/main/jniLibs/arm64-v8a/libembengtun.so \
+               android/app/src/main/jniLibs/armeabi-v7a/libembengtun.so
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build APK (release, unsigned/debug-signed dulu)
+        working-directory: android
+        run: gradle assembleRelease --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: embengdns-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

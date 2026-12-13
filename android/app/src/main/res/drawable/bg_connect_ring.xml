@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cincin di belakang tombol lingkaran sambung: pita warna keadaan
+     (oranye = siap sambung, kuning = menyambung, hijau = terhubung).
+     Warnanya diganti dari MainActivity lewat backgroundTintList;
+     warna dasar di sini hanya tampilan awal sebelum status diset. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <solid android:color="@color/embeng_accent_container" />
+    <stroke
+        android:width="2dp"
+        android:color="@color/embeng_outline" />
+</shape>

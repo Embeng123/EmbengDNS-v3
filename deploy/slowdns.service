@@ -1,0 +1,17 @@
+[Unit]
+Description=SlowDNS server (EmbengDNS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/root/slowdns
+EnvironmentFile=/root/slowdns/slowdns.env
+ExecStart=/root/slowdns/slowdns -udp ${SLOWDNS_UDP_ADDR} -privkey-file ${SLOWDNS_PRIVKEY_FILE} $SLOWDNS_EXTRA_ARGS ${SLOWDNS_DOMAIN} ${SLOWDNS_UPSTREAM_ADDR}
+ExecStartPre=+/bin/bash /root/slowdns/notrack.sh start ${SLOWDNS_DIRECT_BINDINGS}
+ExecStopPost=+/bin/bash /root/slowdns/notrack.sh stop ${SLOWDNS_DIRECT_BINDINGS}
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

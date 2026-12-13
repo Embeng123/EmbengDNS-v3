@@ -1,0 +1,408 @@
+/* Test Tahap 7: decoder downstream multi-mode (A/NS/CNAME/SOA) memakai
+ * response DNS sintetis yang dibangun persis seperti server modif
+ * seharusnya menjawab. Ini menguji implementasi KITA terhadap
+ * pemahaman protokol saat ini — bukan interop dengan server HC asli. */
+#include <stdio.h>
+#include <string.h>
+#include "dnstt_dns.h"
+#include "base32.h"
+
+static int failures = 0;
+#define CHECK(cond, msg) do { if (cond) printf("  OK  %s\n", msg); else { printf("  GAGAL %s\n", msg); failures++; } } while (0)
+
+static uint8_t wire[4096];
+static size_t wo;
+static void w8(uint8_t v) { wire[wo++] = v; }
+static void w16(uint16_t v) { w8(v >> 8); w8(v & 255); }
+static void wname(const char *dotted) {
+    const char *p = dotted;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t l = dot ? (size_t)(dot - p) : strlen(p);
+        w8((uint8_t)l); memcpy(wire + wo, p, l); wo += l;
+        if (!dot) break;
+        p = dot + 1;
+    }
+    w8(0);
+}
+static void header(int an, uint16_t qtype) {
+    wo = 0;
+    w16(0x1234); w8(0x81); w8(0x80);       /* QR+RD, RA, RCODE 0 */
+    w16(1); w16((uint16_t)an); w16(0); w16(0);
+    wname("x.t.example.com");              /* offset 12; domain mulai offset 14 */
+    w16(qtype); w16(1);
+}
+static void w32(uint32_t v) { w8(v >> 24); w8(v >> 16); w8(v >> 8); w8(v & 255); }
+
+/* kumpulkan paket hasil decode */
+static char got[8][256]; static int ngot;
+static void collect(const uint8_t *pkt, size_t n, void *ctx) {
+    (void)ctx; if (ngot < 8 && n < 256) { memcpy(got[ngot], pkt, n); got[ngot][n] = 0; ngot++; }
+}
+static int extract_and_decode(dnstt_mode mode, const char *domain) {
+    uint8_t payload[4096];
+    int plen = dnstt_extract_downstream(wire, wo, domain, mode, payload, sizeof payload);
+    if (plen < 0) return -1;
+    ngot = 0;
+    return dnstt_decode_downstream_mode(payload, (size_t)plen, mode, collect, NULL);
+}
+
+static void test_a_mode(void) {
+    printf("Mode 1 (A, potongan bernomor ala Tomato):\n");
+    header(4, 1);
+    /* stream: {00 02 'a' 'b'} {00 02 'c' 'd'} = 8 byte.
+     * Potongan 3 byte: [0]=00 02 61, [1]=62 00 02, [2]=63 64 00(bantal).
+     * Record dikirim acak + ada duplikat seq 1: client harus menyusun
+     * ulang menurut nomor dan membuang duplikat. */
+    const uint8_t recs[4][4] = {
+        {2, 'c', 'd', 0}, {0, 0, 2, 'a'}, {1, 'b', 0, 2}, {1, 'b', 0, 2},
+    };
+    for (int i = 0; i < 4; i++) {
+        w8(0xC0); w8(0x0C); w16(1); w16(1); w32(60); w16(4);
+        memcpy(wire + wo, recs[i], 4); wo += 4;
+    }
+    int rc = extract_and_decode(DNSTT_MODE_A, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "ab") && !strcmp(got[1], "cd"), "2 paket dari potongan acak + duplikat");
+}
+
+static void test_aaaa_mode(void) {
+    printf("Mode 28 (AAAA asli, potongan bernomor):\n");
+    header(2, 28);
+    /* stream 20 byte: {00 08 '0'..'7'} {00 08 'a'..'h'}.
+     * Potongan 15 byte: [0]=15 byte pertama, [1]=5 byte + bantalan nol.
+     * Dikirim terbalik (seq 1 dulu). */
+    uint8_t stream[20] = { 0, 8, '0', '1', '2', '3', '4', '5', '6', '7',
+                            0, 8, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' };
+    uint8_t r0[16] = {0}, r1[16] = {1};
+    memcpy(r0 + 1, stream, 15);
+    memcpy(r1 + 1, stream + 15, 5);
+    const uint8_t *recs[2] = { r1, r0 };
+    for (int i = 0; i < 2; i++) {
+        w8(0xC0); w8(0x0C); w16(28); w16(1); w32(60); w16(16);
+        memcpy(wire + wo, recs[i], 16); wo += 16;
+    }
+    int rc = extract_and_decode(DNSTT_MODE_AAAA, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "01234567") && !strcmp(got[1], "abcdefgh"), "2 paket dari potongan AAAA terbalik");
+}
+
+static void test_aaaa_dns64(void) {
+    printf("Mode 28 (AAAA, sintesis DNS64 dibongkar jadi A):\n");
+    header(2, 28);
+    /* stream {00 02 'x' 'y'}: potongan A [0]=00 02 78, [1]=79 00 00.
+     * Operator NAT64 mensintesis AAAA: prefix 0064:ff9b::/96 + 4 byte. */
+    static const uint8_t pre[12] = {0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t r0[16], r1[16];
+    memcpy(r0, pre, 12); r0[12] = 0; r0[13] = 0; r0[14] = 2; r0[15] = 'x';
+    memcpy(r1, pre, 12); r1[12] = 1; r1[13] = 'y'; r1[14] = 0; r1[15] = 0;
+    const uint8_t *recs[2] = { r0, r1 };
+    for (int i = 0; i < 2; i++) {
+        w8(0xC0); w8(0x0C); w16(28); w16(1); w32(60); w16(16);
+        memcpy(wire + wo, recs[i], 16); wo += 16;
+    }
+    int rc = extract_and_decode(DNSTT_MODE_AAAA, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "xy"), "1 paket 'xy' dari AAAA DNS64");
+}
+
+static void test_null_mode(void) {
+    printf("Mode 10 (NULL, byte mentah):\n");
+    uint8_t stream[8] = { 0, 2, 'n', 'u', 0, 2, 'l', 'l' };
+    header(1, 10);
+    w8(0xC0); w8(0x0C); w16(10); w16(1); w32(60); w16(8);
+    memcpy(wire + wo, stream, 8); wo += 8;
+    int rc = extract_and_decode(DNSTT_MODE_NULL, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "nu") && !strcmp(got[1], "ll"), "2 paket dari RDATA NULL mentah");
+}
+
+static void test_dnskey_mode(void) {
+    printf("Mode 48 (DNSKEY, header 4 byte + byte mentah):\n");
+    uint8_t stream[8] = { 0, 2, 'd', 'k', 0, 2, 'e', 'y' };
+    header(1, 48);
+    w8(0xC0); w8(0x0C); w16(48); w16(1); w32(60); w16(12);
+    for (int i = 0; i < 4; i++) w8(0);
+    memcpy(wire + wo, stream, 8); wo += 8;
+    int rc = extract_and_decode(DNSTT_MODE_DNSKEY, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "dk") && !strcmp(got[1], "ey"), "2 paket dari DNSKEY");
+}
+
+static void test_svcb_https_mode(void) {
+    printf("Mode 64/65 (SVCB/HTTPS, priority + nama base32):\n");
+    for (int m = 0; m < 2; m++) {
+        uint16_t qt = m == 0 ? 64 : 65;
+        dnstt_mode mode = m == 0 ? DNSTT_MODE_SVCB : DNSTT_MODE_HTTPS;
+        uint8_t stream[4] = { 0, 2, 's', 'v' };
+        char enc[64]; base32_encode(stream, 4, enc, sizeof enc);
+        header(1, qt);
+        w8(0xC0); w8(0x0C); w16(qt); w16(1); w32(60);
+        size_t rdlen_at = wo; w16(0);
+        size_t start = wo;
+        w8(0); w8(0);   /* priority 0 */
+        w8((uint8_t)strlen(enc)); memcpy(wire + wo, enc, strlen(enc)); wo += strlen(enc);
+        w8(0xC0); w8(0x0E);
+        wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+        int rc = extract_and_decode(mode, "t.example.com");
+        CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "sv"), m == 0 ? "paket 'sv' dari SVCB" : "paket 'sv' dari HTTPS");
+    }
+}
+
+static void test_ns_mode(void) {
+    printf("Mode 2 (NS, TANPA framing):\n");
+    const char *data = "HELLO-NS!";
+    char enc[64]; base32_encode((const uint8_t *)data, strlen(data), enc, sizeof enc);
+    header(1, 2);
+    w8(0xC0); w8(0x0C); w16(2); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0);          /* diisi belakangan */
+    size_t start = wo;
+    w8((uint8_t)strlen(enc)); memcpy(wire + wo, enc, strlen(enc)); wo += strlen(enc);
+    w8(0xC0); w8(0x0E);                    /* suffix = pointer ke domain (offset 14) */
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_NS, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], data), "1 potongan mentah utuh dari nama NS");
+}
+
+static void test_cname_mode(void) {
+    printf("Mode 5 (CNAME, framed setelah base32):\n");
+    uint8_t stream[4] = { 0, 2, 'x', 'y' };
+    char enc[64]; base32_encode(stream, 4, enc, sizeof enc);
+    header(1, 5);
+    w8(0xC0); w8(0x0C); w16(5); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0);
+    size_t start = wo;
+    w8((uint8_t)strlen(enc)); memcpy(wire + wo, enc, strlen(enc)); wo += strlen(enc);
+    w8(0xC0); w8(0x0E);
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_CNAME, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "xy"), "paket 'xy' dari nama CNAME");
+}
+
+static void test_soa_mode(void) {
+    printf("Mode 6 (SOA, MNAME+RNAME):\n");
+    uint8_t s1[4] = { 0, 2, 's', 'o' }, s2[4] = { 0, 2, 'o', 'k' };
+    char e1[64], e2[64];
+    base32_encode(s1, 4, e1, sizeof e1); base32_encode(s2, 4, e2, sizeof e2);
+    header(1, 6);
+    w8(0xC0); w8(0x0C); w16(6); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0);
+    size_t start = wo;
+    w8((uint8_t)strlen(e1)); memcpy(wire + wo, e1, strlen(e1)); wo += strlen(e1);
+    w8(0xC0); w8(0x0E);
+    w8((uint8_t)strlen(e2)); memcpy(wire + wo, e2, strlen(e2)); wo += strlen(e2);
+    w8(0xC0); w8(0x0E);
+    for (int i = 0; i < 5; i++) w32(0);    /* serial, refresh, retry, expire, minimum */
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_SOA, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "so") && !strcmp(got[1], "ok"), "2 paket dari MNAME+RNAME");
+}
+
+static void test_uri_mode(void) {
+    printf("Mode 256 (URI, target https://x/<base32>):\n");
+    uint8_t stream[4] = { 0, 2, 'u', 'r' };
+    char enc[64]; base32_encode(stream, 4, enc, sizeof enc);
+    /* resolver mengubah kasus skema/host/path: tetap terdekode */
+    for (char *c = enc; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;
+    header(1, 256);
+    w8(0xC0); w8(0x0C); w16(256); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0); size_t start = wo;
+    w16(10); w16(1);                     /* priority + weight */
+    const char *pre = "HTTPS://X/";
+    memcpy(wire + wo, pre, strlen(pre)); wo += strlen(pre);
+    memcpy(wire + wo, enc, strlen(enc)); wo += strlen(enc);
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_URI, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "ur"), "paket 'ur' dari URI (kasus diubah resolver)");
+    /* target bukan bentuk baru dan bukan bentuk lama: ditolak */
+    header(1, 256);
+    w8(0xC0); w8(0x0C); w16(256); w16(1); w32(60); w16(4 + 11);
+    w16(10); w16(1); memcpy(wire + wo, "ftp://x/abc", 11); wo += 11;
+    CHECK(extract_and_decode(DNSTT_MODE_URI, "t.example.com") < 0, "target URI asing ditolak");
+    /* bentuk lama server belum diperbarui (mentah) tetap diterima */
+    header(1, 256);
+    w8(0xC0); w8(0x0C); w16(256); w16(1); w32(60); w16(8);
+    for (int i = 0; i < 4; i++) w8(0);
+    memcpy(wire + wo, stream, 4); wo += 4;
+    rc = extract_and_decode(DNSTT_MODE_URI, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "ur"), "paket 'ur' dari URI bentuk lama");
+}
+
+static void test_caa_mode(void) {
+    printf("Mode 257 (CAA, value issue <label base32>.x):\n");
+    uint8_t stream[4] = { 0, 2, 'c', 'a' };
+    char enc[64]; base32_encode(stream, 4, enc, sizeof enc);
+    for (char *c = enc; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;
+    header(1, 257);
+    w8(0xC0); w8(0x0C); w16(257); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0); size_t start = wo;
+    w8(0); w8(5); memcpy(wire + wo, "ISSUE", 5); wo += 5;   /* flags + tag */
+    memcpy(wire + wo, enc, strlen(enc)); wo += strlen(enc);
+    memcpy(wire + wo, ".X", 2); wo += 2;
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_CAA, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "ca"), "paket 'ca' dari CAA (kasus diubah resolver)");
+    /* value kosong sah ";" = tidak ada data */
+    header(1, 257);
+    w8(0xC0); w8(0x0C); w16(257); w16(1); w32(60); w16(8);
+    w8(0); w8(5); memcpy(wire + wo, "issue", 5); wo += 5; w8(';');
+    uint8_t payload[64];
+    CHECK(dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_CAA, payload, sizeof payload) == 0,
+          "value CAA ';' = 0 byte");
+    /* value bentuk domain tapi label rusak: ditolak, bukan ditebak */
+    header(1, 257);
+    w8(0xC0); w8(0x0C); w16(257); w16(1); w32(60); w16(7 + 8);
+    w8(0); w8(5); memcpy(wire + wo, "issue", 5); wo += 5;
+    memcpy(wire + wo, "ab..cd.x", 8); wo += 8;
+    CHECK(extract_and_decode(DNSTT_MODE_CAA, "t.example.com") < 0, "value CAA label kosong ditolak");
+    /* bentuk lama server belum diperbarui (mentah) tetap diterima */
+    header(1, 257);
+    w8(0xC0); w8(0x0C); w16(257); w16(1); w32(60); w16(11);
+    w8(0); w8(5); memcpy(wire + wo, "issue", 5); wo += 5;
+    memcpy(wire + wo, stream, 4); wo += 4;
+    rc = extract_and_decode(DNSTT_MODE_CAA, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "ca"), "paket 'ca' dari CAA bentuk lama");
+}
+
+static void test_mx_mode(void) {
+    printf("Mode 15 (MX, preference + nama base32):\n");
+    uint8_t stream[4] = { 0, 2, 'm', 'x' };
+    char enc[64]; base32_encode(stream, 4, enc, sizeof enc);
+    header(1, 15);
+    w8(0xC0); w8(0x0C); w16(15); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0);
+    size_t start = wo;
+    w8(0); w8(0);   /* preference 0 */
+    w8((uint8_t)strlen(enc)); memcpy(wire + wo, enc, strlen(enc)); wo += strlen(enc);
+    w8(0xC0); w8(0x0E);
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_MX, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "mx"), "paket 'mx' dari MX");
+}
+
+static void test_ptr_mode(void) {
+    printf("Mode 12 (PTR, nama base32):\n");
+    uint8_t stream[4] = { 0, 2, 'p', 't' };
+    char enc[64]; base32_encode(stream, 4, enc, sizeof enc);
+    header(1, 12);
+    w8(0xC0); w8(0x0C); w16(12); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0);
+    size_t start = wo;
+    w8((uint8_t)strlen(enc)); memcpy(wire + wo, enc, strlen(enc)); wo += strlen(enc);
+    w8(0xC0); w8(0x0E);
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_PTR, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "pt"), "paket 'pt' dari PTR");
+}
+
+static void test_spf_mode(void) {
+    printf("Mode 99 (SPF, character-string ala TXT):\n");
+    /* stream {00 02 's' 'p'} {00 02 'f' '!'} dipecah dua character-string
+     * (3 + 5 byte) supaya batas string tidak sejajar batas paket:
+     * client menggabungkan string dulu, baru deframing. */
+    uint8_t stream[8] = { 0, 2, 's', 'p', 0, 2, 'f', '!' };
+    header(1, 99);
+    w8(0xC0); w8(0x0C); w16(99); w16(1); w32(60); w16(2 + 8);
+    w8(3); memcpy(wire + wo, stream, 3); wo += 3;
+    w8(5); memcpy(wire + wo, stream + 3, 5); wo += 5;
+    int rc = extract_and_decode(DNSTT_MODE_SPF, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "sp") && !strcmp(got[1], "f!"), "2 paket dari character-string SPF");
+    /* string kosong = tidak ada data (jawaban polling kosong server) */
+    header(1, 99);
+    w8(0xC0); w8(0x0C); w16(99); w16(1); w32(60); w16(1); w8(0);
+    uint8_t payload[64];
+    CHECK(dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_SPF, payload, sizeof payload) == 0,
+          "character-string SPF kosong = 0 byte");
+    /* panjang string melampaui RDATA: rusak, ditolak (bukan ditebak) */
+    header(1, 99);
+    w8(0xC0); w8(0x0C); w16(99); w16(1); w32(60); w16(4);
+    w8(9); memcpy(wire + wo, "abc", 3); wo += 3;
+    CHECK(extract_and_decode(DNSTT_MODE_SPF, "t.example.com") < 0, "panjang character-string SPF rusak ditolak");
+    /* kapasitas + MTU SPF sama persis TXT di semua batas EDNS */
+    int cap_ok = 1;
+    const int limits[3] = { 512, 1232, 4096 };
+    for (int i = 0; i < 3; i++)
+        if (dnstt_server_mode_capacity(DNSTT_MODE_SPF, limits[i]) !=
+            dnstt_server_mode_capacity(DNSTT_MODE_TXT, limits[i])) cap_ok = 0;
+    CHECK(cap_ok, "kapasitas SPF = TXT (512/1232/4096)");
+    printf("  kapasitas SPF/TXT @4096 = %d byte, @1232 = %d byte\n",
+           dnstt_server_mode_capacity(DNSTT_MODE_SPF, 4096),
+           dnstt_server_mode_capacity(DNSTT_MODE_SPF, 1232));
+    CHECK(dnstt_server_mode_mtu(DNSTT_MODE_SPF, 1232, 4096) ==
+          dnstt_server_mode_mtu(DNSTT_MODE_TXT, 1232, 4096), "MTU SPF = TXT");
+    /* parse nama/nomor mode */
+    dnstt_mode m;
+    CHECK(dnstt_mode_parse("spf", &m) == 0 && m == DNSTT_MODE_SPF, "parse 'spf'");
+    CHECK(dnstt_mode_parse("99", &m) == 0 && m == DNSTT_MODE_SPF, "parse '99'");
+    CHECK(dnstt_mode_qtype(DNSTT_MODE_SPF) == 99, "qtype SPF = 99");
+}
+
+static void test_minfo_mode(void) {
+    printf("Mode 14 (MINFO, dua nama):\n");
+    uint8_t s1[4] = { 0, 2, 'm', 'i' }, s2[4] = { 0, 2, 'n', 'f' };
+    char e1[64], e2[64];
+    base32_encode(s1, 4, e1, sizeof e1); base32_encode(s2, 4, e2, sizeof e2);
+    header(1, 14);
+    w8(0xC0); w8(0x0C); w16(14); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0);
+    size_t start = wo;
+    w8((uint8_t)strlen(e1)); memcpy(wire + wo, e1, strlen(e1)); wo += strlen(e1);
+    w8(0xC0); w8(0x0E);
+    w8((uint8_t)strlen(e2)); memcpy(wire + wo, e2, strlen(e2)); wo += strlen(e2);
+    w8(0xC0); w8(0x0E);
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_MINFO, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "mi") && !strcmp(got[1], "nf"), "2 paket dari dua nama MINFO");
+}
+
+static void test_srv_mode(void) {
+    printf("Mode 33 (SRV, priority+weight+port + nama base32):\n");
+    uint8_t stream[4] = { 0, 2, 's', 'r' };
+    char enc[64]; base32_encode(stream, 4, enc, sizeof enc);
+    header(1, 33);
+    w8(0xC0); w8(0x0C); w16(33); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0);
+    size_t start = wo;
+    for (int i = 0; i < 6; i++) w8(0);   /* priority + weight + port = 0 */
+    w8((uint8_t)strlen(enc)); memcpy(wire + wo, enc, strlen(enc)); wo += strlen(enc);
+    w8(0xC0); w8(0x0E);
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_SRV, "t.example.com");
+    CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "sr"), "paket 'sr' dari SRV");
+}
+
+static void test_px_mode(void) {
+    printf("Mode 26 (PX, preference + dua nama):\n");
+    uint8_t s1[4] = { 0, 2, 'p', 'x' }, s2[4] = { 0, 2, 'o', 'k' };
+    char e1[64], e2[64];
+    base32_encode(s1, 4, e1, sizeof e1); base32_encode(s2, 4, e2, sizeof e2);
+    header(1, 26);
+    w8(0xC0); w8(0x0C); w16(26); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0);
+    size_t start = wo;
+    w8(0); w8(0);   /* preference 0 */
+    w8((uint8_t)strlen(e1)); memcpy(wire + wo, e1, strlen(e1)); wo += strlen(e1);
+    w8(0xC0); w8(0x0E);
+    w8((uint8_t)strlen(e2)); memcpy(wire + wo, e2, strlen(e2)); wo += strlen(e2);
+    w8(0xC0); w8(0x0E);
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    int rc = extract_and_decode(DNSTT_MODE_PX, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "px") && !strcmp(got[1], "ok"), "2 paket dari PX");
+}
+
+int main(void) {
+    test_a_mode();
+    test_aaaa_mode();
+    test_aaaa_dns64();
+    test_null_mode();
+    test_dnskey_mode();
+    test_svcb_https_mode();
+    test_ns_mode();
+    test_cname_mode();
+    test_soa_mode();
+    test_uri_mode();
+    test_caa_mode();
+    test_mx_mode();
+    test_ptr_mode();
+    test_spf_mode();
+    test_minfo_mode();
+    test_srv_mode();
+    test_px_mode();
+    printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
+    return failures != 0;
+}

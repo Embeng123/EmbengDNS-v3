@@ -1,0 +1,1819 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#include "dnstt_server.h"
+#include "dnstt_dgram.h"
+#include "dnstt_kcp_stream.h"
+#include "dnstt_noise.h"
+#include "dnstt_smux.h"
+#include "dnstt_udp_relay.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <time.h>
+#include <pthread.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+
+#define IDLE_TIMEOUT_MS (2 * 60 * 1000)   /* smux idleTimeout Go */
+#define SESSION_TIMEOUT_MS (2 * IDLE_TIMEOUT_MS) /* QueuePacketConn: idleTimeout*2 */
+#define MAX_RESPONSE_DELAY_MS 150         /* maxResponseDelay Go = 1000.
+                                           * Dipangkas (tuning 2026-12-06): client kita
+                                           * kini polling idle <=1,5 dtk (bukan 10 dtk
+                                           * ala Go), jadi menahan response 1 detik
+                                           * kebanyakan hanya menambah latensi. 400 ms
+                                           * masih menangkap data yang datang sesaat
+                                           * setelah query; trade-off-nya: poll yang
+                                           * kosong lebih cepat dijawab kosong.
+                                           * Dipangkas lagi ke 150 ms (fluktuasi #68,
+                                           * 2026-12-11): RTO minimum build ini
+                                           * 30 ms, RTO efektif ~150-300 ms — menahan
+                                           * 400 ms berarti server rutin memicu
+                                           * kirim-ulang atas segmen yang sudah
+                                           * diterimanya (badai retransmit puluhan
+                                           * ribu). 150 ms berada di batas bawah RTO
+                                           * efektif: balasan (kosong) biasanya tiba
+                                           * sebelum RTO memicu kirim-ulang. */
+#define QUEUE_SIZE 2048                   /* >= jendela kirim KCP terbesar
+                                           * (2048, dnstt_kcp_set_window di
+                                           * server_main + nocwnd). Audit
+                                           * 2026-12-12 menaikkannya 128->512
+                                           * menyamai jendela saat itu: satu
+                                           * respons EDNS 4096 mode AAAA ~19
+                                           * segmen, antrean 128 hanya
+                                           * menampung ~6-7 respons, server
+                                           * membuang segmennya sendiri saat
+                                           * burst lalu retransmit membanjiri
+                                           * antrean yang sama. Kini client
+                                           * berjendela 1024/2048 (mode record
+                                           * besar) butuh antrean sebesar
+                                           * jendelanya, kalau tidak burst
+                                           * downlink dibuang di sini.
+                                           * Memori: node dialokasi hanya saat
+                                           * terisi (queue_push malloc per
+                                           * paket); penuh = 2048 paket
+                                           * <=~950 B =~1,9 MB per CID
+                                           * (+ overhead node/malloc ~64 KB),
+                                           * dan antrean dibebaskan saat sesi
+                                           * terakhir CID itu berakhir
+                                           * (purge_queues_if_last) + sesi per
+                                           * CID dibatasi di bawah, jadi tidak
+                                           * tumbuh tanpa batas. Penuh tetap
+                                           * buang + hitung drop_kcp_queue. */
+#define DGRAM_QUEUE_MAX 256               /* antrean downstream datagram per CID.
+                                           * Satu
+                                           * datagram 1200 byte di mode A butuh 240
+                                           * fragmen (5 byte plaintext/fragmen) —
+                                           * plafon 128 akan membuang separuhnya
+                                           * sebelum sempat terkirim. */
+#define RECORD_QUEUE_MAX 100              /* chan record Go; tetap 100: record
+                                           * adalah query menunggu respons,
+                                           * mengantre lebih banyak hanya
+                                           * menjawab query basi lebih telat —
+                                           * buang + hitung (drop_record_queue)
+                                           * lebih baik, client poll lagi. */
+#define HANDSHAKE_TIMEOUT_MS 15000        /* audit 2026-12-12: sesi yang
+                                           * handshake Noise-nya tidak selesai
+                                           * dalam 15 dtk dibunuh (dulu: tanpa
+                                           * deadline, zombie sampai timeout
+                                           * sesi 240 dtk). 15 dtk = batas atas
+                                           * rentang audit; trial client per
+                                           * tipe record 7 dtk, jadi handshake
+                                           * sah yang akan berhasil praktis
+                                           * selalu selesai jauh sebelum ini. */
+#define MAX_SESSIONS_PER_CID 4            /* audit 2026-12-12: batas sesi per
+                                           * ClientID; conv baru saat batas
+                                           * tercapai membunuh conv tertua CID
+                                           * yang sama. Client sah: tiap
+                                           * terowongan = dnstt_session_new =
+                                           * CID acak + conv acak sendiri
+                                           * (dnstt_session.c sys_rng cid/conv),
+                                           * 2 terowongan paralel = 2 CID beda,
+                                           * reconnect = CID baru — jadi batas
+                                           * 4 per CID tidak pernah menyentuh
+                                           * terowongan sah, hanya menahan
+                                           * tumpukan zombie satu CID. */
+
+static void srv_log(const char *fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    time_t t = time(NULL);
+    struct tm tmv; localtime_r(&t, &tmv);
+    fprintf(stderr, "%04d/%02d/%02d %02d:%02d:%02d %s\n",
+            tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+            tmv.tm_hour, tmv.tm_min, tmv.tm_sec, buf);
+}
+
+/* Cache dnstt_server_mode_capacity (audit 2026-12-12): fungsi itu
+ * binary-search + malloc 64KB + build response belasan kali, dan dulu
+ * dipanggil ulang untuk SETIAP record di send_record (jalur panas).
+ * Hasilnya murni fungsi (mode, limit) yang deterministik, jadi cache
+ * eksak per pasangan itu aman dan tidak mengubah anggaran apa pun.
+ * Cache di sini (bukan di dnstt_dns.c bersama) supaya perubahan murni
+ * sisi server; client/APK tidak tersentuh. */
+static int mode_capacity_cached(dnstt_mode mode, int limit) {
+    static struct { int mode, limit, cap, valid; } cache[64];
+    static pthread_mutex_t cache_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&cache_mu);
+    for (int i = 0; i < 64; i++)
+        if (cache[i].valid && cache[i].mode == (int)mode && cache[i].limit == limit) {
+            int cap = cache[i].cap;
+            pthread_mutex_unlock(&cache_mu);
+            return cap;
+        }
+    pthread_mutex_unlock(&cache_mu);
+    int cap = dnstt_server_mode_capacity(mode, limit);   /* di luar kunci */
+    pthread_mutex_lock(&cache_mu);
+    for (int i = 0; i < 64; i++)
+        if (!cache[i].valid) {
+            cache[i].mode = (int)mode; cache[i].limit = limit;
+            cache[i].cap = cap; cache[i].valid = 1;
+            break;
+        }
+    pthread_mutex_unlock(&cache_mu);
+    return cap;
+}
+
+/* ---------- antrean downstream per ClientID ---------- */
+typedef struct pkt_node { uint8_t *data; size_t len; struct pkt_node *next; } pkt_node;
+typedef struct cid_queue {
+    uint8_t cid[8];
+    pkt_node *head, *tail; int count;
+    uint8_t *stash; size_t stash_len;         /* 1 paket (ala Stash Go) */
+    struct cid_queue *next;
+} cid_queue;
+
+/* ---------- antrean downstream datagram per ClientID ----------
+ * TERPISAH dari antrean KCP di atas (jangan campur: send_record
+ * datagram tidak boleh menarik paket KCP, dan sebaliknya). Hidup di
+ * level server (bukan srv_session) supaya send thread tetap bisa
+ * mengaksesnya sesudah sesi mati — persis alasan cid_queue. Isinya
+ * fragmen-fragmen terenkripsi (siap kirim), bukan datagram utuh. */
+typedef struct dgram_node { uint8_t *data; size_t len; struct dgram_node *next; } dgram_node;
+typedef struct dgram_queue {
+    uint8_t cid[8];
+    dgram_node *head, *tail; int count;
+    uint8_t *stash; size_t stash_len;         /* 1 fragmen */
+    uint32_t stash_ms;   /* kapan fragmen di-stash (kedaluwarsa stash) */
+    uint32_t stash_log_ms; /* log stash terakhir (redam spam poll) */
+    struct dgram_queue *next;
+} dgram_queue;
+
+/* ---------- sesi (ClientID, conv) ---------- */
+/* Penghitung byte per-stream (diagnostik 2026-12-09): "naik" = byte dari
+ * tunnel (client) yang ditulis ke upstream, "turun" = byte dari upstream
+ * yang dikirim ke tunnel. Counter diakses atomik (dua thread relay
+ * menulis, snapshot/final membaca); node-nya hidup di daftar sesi
+ * (di bawah tab_mu) selama stream berjalan, jadi snapshot selalu
+ * melihat node yang valid. */
+typedef struct stream_stats {
+    uint32_t conv, sid;
+    uint64_t up, down;
+    uint64_t rep_up, rep_down;   /* nilai terakhir yang dilog snapshot */
+    struct stream_stats *next;
+} stream_stats;
+typedef struct srv_session {
+    uint8_t cid[8]; uint32_t conv;
+    dnstt_kcp_stream *ks;
+    struct kcp_out_ctx *kc;          /* konteks output KCP; dibebaskan thread sesi */
+    int jobs;                        /* stream_trampoline aktif (di bawah tab_mu) */
+    stream_stats *streams;           /* stream hidup + counter byte (di bawah tab_mu) */
+    dnstt_mode mode;                 /* mode sesi (hasil resolusi auto) */
+    uint32_t last_seen_ms;
+    int dying, in_table, ks_freed;
+    /* --- jalur datagram murni v2 (lazy) ---
+     * Kunci + cipher diturunkan di session_trampoline sesudah handshake
+     * Noise berhasil (dgram_ready=1; tanpa itu semua penanganan datagram
+     * nonaktif, fail-closed, TCP tetap jalan). Soket UDP, thread
+     * penerima, peta peer, dan reassembler DIBUAT MALAS saat query
+     * datagram pertama untuk CID ini tiba (dgram_ensure, dari
+     * dnstt_server_input) — datagram pertama tidak butuh setup /
+     * round-trip tambahan apa pun di level datagram. Cipher up hanya
+     * dipakai thread input (di bawah tab_mu), cipher down hanya thread
+     * penerima; dgram_next_id hanya thread penerima (atomik). */
+    uint8_t dgram_key[32];
+    int dgram_ready;
+    dnstt_dgram_cipher *dgram_up, *dgram_down;
+    dnstt_dgram_reasm *dgram_reasm;  /* NULL sampai query datagram pertama */
+    uint32_t dgram_next_id;          /* counter dgram_id balasan downstream */
+    dnstt_udp_transport *dgram_tp;   /* NULL sampai query datagram pertama */
+    dnstt_dgram_peer_map dgram_peers;
+    /* Penghitung datagram (diagnostik, di bawah tab_mu): kueri .d0.
+     * masuk / fragmen berhasil didekripsi / datagram utuh dikirim ke
+     * tujuan / fragmen downstream yang dibuang karena antrean penuh
+     * (diagnosa #66 — tanpa ini 66% balasan hilang tidak bisa
+     * dibedakan dari antrean penuh). Hanya angka, tanpa isi datagram.
+     * Dibaca snapshot berkala di bawah (satu baris per sesi tiap
+     * ~10 dtk). */
+    uint64_t dgram_q, dgram_frag, dgram_sent, dgram_qfull;
+    uint64_t dgram_rep_q, dgram_rep_frag, dgram_rep_sent, dgram_rep_qfull;
+    /* Mode + batas EDNS query datagram terakhir sesi ini dan budget
+     * plaintext fragmen downstream hasil hitungannya (di bawah
+     * tab_mu; diperbarui tiap query .d0. masuk, dibaca thread
+     * penerima balasan). Budget mengikuti kapasitas respons
+     * mode+EDNS aktual (dulu selalu lantai 512: fragmen AAAA 83
+     * byte, balasan TURN pecah 4), diplafon
+     * DNSTT_DGRAM_DOWN_FRAG_CAP. 0 = belum ada query datagram /
+     * mode tidak bisa bawa datagram. */
+    dnstt_mode dgram_mode;
+    int dgram_limit;     /* EDNS query datagram terakhir */
+    /* Jendela geser 30 dtk EDNS teramati (clamp resolver
+     * 2026-12-12): resolver by.U menulis ulang OPT SEBAGIAN query
+     * ke ~1024 sementara query lain tetap 1232. Fragmen yang
+     * dibuat dari EDNS terakhir (1232: plaintext 458, cost 495)
+     * tidak muat di respons clamp (budget AAAA 390) dan menyumbat
+     * stash. Jadi budget fragmen mengikuti EDNS MINIMUM yang
+     * teramati dalam 30 dtk terakhir, bukan query terakhir:
+     * 30 ember 1-detik, tiap ember menyimpan EDNS terkecil detik
+     * itu. Plafon plaintext 512 tetap. dgram_edns_min/max =
+     * rentang EDNS sepanjang sesi (buat log stash). Di bawah
+     * tab_mu, hanya query datagram yang mengisi. */
+    struct { uint32_t sec; int limit; } dgram_edns_win[30];
+    int dgram_edns_win_min;  /* minimum jendela 30 dtk terakhir */
+    int dgram_edns_min, dgram_edns_max;
+    int dgram_plain_limit;   /* win_min yang dipakai dgram_down_plain */
+    size_t dgram_down_plain;
+    /* Penghitung downstream datagram (diagnostik TURN 2026-12-12,
+     * log server saja, tanpa IP tujuan): balasan diterima transport
+     * / dibuang peer tak dikenal / fragmen diantrekan / fragmen
+     * terkirim ke client / fragmen dibuang lain. Ditulis thread
+     * penerima + send thread (atomik), dibaca snapshot berkala. */
+    uint64_t dgram_down_rx, dgram_down_unknown, dgram_down_queued;
+    uint64_t dgram_down_to_client, dgram_down_dropped;
+    uint64_t dgram_rep_down_rx, dgram_rep_down_unknown, dgram_rep_down_queued;
+    uint64_t dgram_rep_down_to_client, dgram_rep_down_dropped;
+    /* Kebijakan egress UDP tahap 2 (diinisialisasi saat sesi
+     * dibuat): bucket datagram-utuh+byte dipakai BERSAMA jalur
+     * datagram dan relay sesi ini (fallback client tidak
+     * menggandakan jatah / mengalahkan blokir), bucket fragmen
+     * membatasi fragmen terdekripsi (banjir fragmen tak lengkap
+     * tidak lolos lewat celah datagram-utuh). Counter blokir /
+     * rate hanya masuk log server (snapshot). */
+    dnstt_udp_rate egress_rate;
+    dnstt_udp_rate frag_rate;
+    uint64_t dgram_rep_blocked, dgram_rep_rate;
+    uint32_t created_ms;         /* lahir sesi (pilih zombie tertua per CID) */
+    int hs_done;                 /* handshake Noise selesai */
+    struct srv_session *next;
+} srv_session;
+
+typedef struct kcp_out_ctx { struct dnstt_server *sv; uint8_t cid[8]; } kcp_out_ctx;
+
+struct dnstt_server {
+    dnstt_server_transport tp;
+    char domain[256];
+    uint8_t privkey[32];
+    char upstream[256];
+    dnstt_mode mode;                 /* konfigurasi: tetap atau AUTO */
+    int max_udp;
+    dnstt_udp_transport_factory udp_factory;  /* NULL = soket UDP beneran */
+    void *udp_factory_ctx;
+    volatile int dead;
+    /* tabel sesi */
+    pthread_mutex_t tab_mu;
+    srv_session *sessions;
+    /* antrean downstream */
+    pthread_mutex_t dq_mu;
+    cid_queue *queues;
+    /* antrean downstream datagram (terpisah dari antrean KCP) */
+    pthread_mutex_t dg_mu;
+    dgram_queue *dgram_queues;
+    /* antrean record untuk send thread */
+    pthread_mutex_t rq_mu;
+    struct record *rq_head, *rq_tail; int rq_count;
+    pthread_t send_thread, reaper_thread;
+    /* Counter buang antrean (audit 2026-12-12): dulu queue_push dan
+     * antrean record membuang diam-diam. Diakses atomik; dilog berkala
+     * ringkas oleh snapshot_streams hanya bila berubah. */
+    uint64_t drop_kcp_queue, drop_record_queue;
+    uint64_t drop_rep_kcp, drop_rep_record;   /* terakhir dilog (reaper saja) */
+};
+
+typedef struct record {
+    dnstt_query_info qi;
+    uint8_t addr[64]; size_t addr_len;
+    uint8_t cid[8]; int cid_valid;
+    int is_dgram;                    /* query datagram v2 (label "d0") */
+    struct record *next;
+} record;
+
+/* ---------- util antrean downstream ---------- */
+static cid_queue *queue_for(dnstt_server *sv, const uint8_t cid[8], int create) {
+    /* panggil dengan dq_mu terkunci */
+    for (cid_queue *q = sv->queues; q; q = q->next)
+        if (memcmp(q->cid, cid, 8) == 0) return q;
+    if (!create) return NULL;
+    cid_queue *q = calloc(1, sizeof *q);
+    if (!q) return NULL;
+    memcpy(q->cid, cid, 8);
+    q->next = sv->queues; sv->queues = q;
+    return q;
+}
+static int queue_push(dnstt_server *sv, const uint8_t cid[8], const uint8_t *pkt, size_t len) {
+    pthread_mutex_lock(&sv->dq_mu);
+    cid_queue *q = queue_for(sv, cid, 1);
+    int rc = -1;
+    if (q && q->count < QUEUE_SIZE) {
+        pkt_node *n = malloc(sizeof *n);
+        if (n) {
+            n->data = malloc(len ? len : 1);
+            if (n->data) { memcpy(n->data, pkt, len); n->len = len; n->next = NULL;
+                if (q->tail) q->tail->next = n; else q->head = n;
+                q->tail = n; q->count++; rc = 0;
+            } else free(n);
+        }
+    }
+    pthread_mutex_unlock(&sv->dq_mu);
+    if (rc != 0) __atomic_add_fetch(&sv->drop_kcp_queue, 1, __ATOMIC_RELAXED);
+    return rc;   /* penuh = buang (KCP kirim ulang), kini terhitung */
+}
+static pkt_node *queue_pop(dnstt_server *sv, const uint8_t cid[8]) {
+    pthread_mutex_lock(&sv->dq_mu);
+    cid_queue *q = queue_for(sv, cid, 0);
+    pkt_node *n = NULL;
+    if (q && q->head) {
+        n = q->head; q->head = n->next;
+        if (!q->head) q->tail = NULL;
+        q->count--;
+    }
+    pthread_mutex_unlock(&sv->dq_mu);
+    return n;
+}
+static int kcp_output(const uint8_t *pkt, size_t len, void *user) {
+    kcp_out_ctx *kc = user;
+    return queue_push(kc->sv, kc->cid, pkt, len);
+}
+
+/* ---------- util antrean downstream datagram ---------- */
+static dgram_queue *dgram_queue_for(dnstt_server *sv, const uint8_t cid[8], int create) {
+    /* panggil dengan dg_mu terkunci */
+    for (dgram_queue *q = sv->dgram_queues; q; q = q->next)
+        if (memcmp(q->cid, cid, 8) == 0) return q;
+    if (!create) return NULL;
+    dgram_queue *q = calloc(1, sizeof *q);
+    if (!q) return NULL;
+    memcpy(q->cid, cid, 8);
+    q->next = sv->dgram_queues; sv->dgram_queues = q;
+    return q;
+}
+/* Enqueue SATU fragmen terenkripsi. Return 0 ok, 1 bila antrean penuh
+ * (buang — pemanggil menghitungnya ke dgram_qfull), -1 bila malloc
+ * gagal. */
+static int dgram_queue_push(dnstt_server *sv, const uint8_t cid[8], const uint8_t *frag, size_t len) {
+    pthread_mutex_lock(&sv->dg_mu);
+    dgram_queue *q = dgram_queue_for(sv, cid, 1);
+    int rc = -1;
+    if (q && q->count >= DGRAM_QUEUE_MAX) {
+        rc = 1; /* penuh = buang (diagnosa #66: dihitung pemanggil) */
+    } else if (q) {
+        dgram_node *n = malloc(sizeof *n);
+        if (n) {
+            n->data = malloc(len ? len : 1);
+            if (n->data) { memcpy(n->data, frag, len); n->len = len; n->next = NULL;
+                if (q->tail) q->tail->next = n; else q->head = n;
+                q->tail = n; q->count++; rc = 0;
+            } else free(n);
+        }
+    }
+    pthread_mutex_unlock(&sv->dg_mu);
+    return rc;
+}
+static dgram_node *dgram_queue_pop(dnstt_server *sv, const uint8_t cid[8]) {
+    pthread_mutex_lock(&sv->dg_mu);
+    dgram_queue *q = dgram_queue_for(sv, cid, 0);
+    dgram_node *n = NULL;
+    if (q && q->head) {
+        n = q->head; q->head = n->next;
+        if (!q->head) q->tail = NULL;
+        q->count--;
+    }
+    pthread_mutex_unlock(&sv->dg_mu);
+    return n;
+}
+/* Catat EDNS satu query datagram ke jendela geser sesi; return
+ * EDNS minimum 30 dtk terakhir (termasuk query ini). Panggil
+ * dengan tab_mu terkunci. */
+static int dgram_edns_observe(srv_session *ss, int limit, uint32_t now_ms) {
+    if (limit < 512) limit = 512;
+    if (limit > 4096) limit = 4096;
+    uint32_t sec = now_ms / 1000;
+    int idx = (int)(sec % 30);
+    if (ss->dgram_edns_win[idx].sec != sec ||
+        limit < ss->dgram_edns_win[idx].limit) {
+        ss->dgram_edns_win[idx].sec = sec;
+        ss->dgram_edns_win[idx].limit = limit;
+    }
+    if (!ss->dgram_edns_min || limit < ss->dgram_edns_min)
+        ss->dgram_edns_min = limit;
+    if (limit > ss->dgram_edns_max) ss->dgram_edns_max = limit;
+    int mn = limit;
+    for (int i = 0; i < 30; i++) {
+        int l = ss->dgram_edns_win[i].limit;
+        if (l && (int32_t)(sec - ss->dgram_edns_win[i].sec) < 30 &&
+            l < mn)
+            mn = l;
+    }
+    ss->dgram_edns_win_min = mn;
+    return mn;
+}
+/* Kembalikan fragmen yang dilewati send_record (tidak muat, tapi
+ * fragmen lebih kecil di belakangnya dikemas duluan) ke kepala
+ * antrean dengan urutan asal: yang paling awal jadi stash (dengan
+ * stempel asalnya bila ada), sisanya node di depan antrean.
+ * Tanpa ini stash besar jadi head-of-line blocking: balasan kecil
+ * di belakangnya ikut tertunda padahal muat. */
+static void dgram_queue_requeue_front(dnstt_server *sv, const uint8_t cid[8],
+                                      uint8_t **pkts, size_t *lens,
+                                      uint32_t *stash_mss, int n) {
+    if (n <= 0) return;
+    pthread_mutex_lock(&sv->dg_mu);
+    dgram_queue *q = dgram_queue_for(sv, cid, 1);
+    int first = 0;
+    if (q && !q->stash) {
+        q->stash = pkts[0]; q->stash_len = lens[0];
+        q->stash_ms = stash_mss[0] ? stash_mss[0] : dnstt_now_ms();
+        first = 1;
+    }
+    /* Sisa (atau semua bila stash terisi): sisipkan di depan,
+     * urutan asal dipertahankan (jalan mundur). Node yang gagal
+     * malloc = fragmen dibuang (datagram tanpa kirim-ulang). */
+    for (int i = n - 1; i >= first; i--) {
+        dgram_node *node = q ? malloc(sizeof *node) : NULL;
+        if (!node) { free(pkts[i]); continue; }
+        node->data = pkts[i]; node->len = lens[i];
+        node->next = q->head; q->head = node;
+        if (!q->tail) q->tail = node;
+        q->count++;
+    }
+    pthread_mutex_unlock(&sv->dg_mu);
+}
+/* Tambah penghitung downstream sesi CID ini (send thread hanya
+ * memegang CID dari record, bukan pointer sesi). Sesi sudah mati =
+ * tidak ada yang dihitung, bukan error. */
+static void dgram_down_count(dnstt_server *sv, const uint8_t cid[8],
+                             uint64_t to_client, uint64_t dropped) {
+    if (!to_client && !dropped) return;
+    pthread_mutex_lock(&sv->tab_mu);
+    for (srv_session *ss = sv->sessions; ss; ss = ss->next) {
+        if (memcmp(ss->cid, cid, 8) == 0 && ss->dgram_ready) {
+            if (to_client)
+                __atomic_add_fetch(&ss->dgram_down_to_client, to_client, __ATOMIC_RELAXED);
+            if (dropped)
+                __atomic_add_fetch(&ss->dgram_down_dropped, dropped, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sv->tab_mu);
+}
+
+/* Bebaskan antrean downstream KCP + datagram CID ini BESERTA struct
+ * antreannya (dulu antrean per-CID hidup sampai server mati — bocor
+ * pelan tiap CID baru, dan sisa paket zombie mencuri slot sesi hidup
+ * berikutnya). Hanya bila TIDAK ada sesi lain CID yang sama masih di
+ * tabel: antrean dipakai bersama per CID, membuangnya di bawah sesi
+ * saudara yang hidup akan membuang paket downstream-nya (KCP memang
+ * kirim ulang, tapi jangan ganggu sesi sah). Panggil dari
+ * session_trampoline sesudah ks dibebaskan (tidak ada lagi output KCP
+ * dari sesi ini). Urutan kunci tab_mu -> dq_mu/dg_mu sama seperti
+ * jalur input (tab_mu -> ks->mu -> dq_mu); tidak ada jalur dq/dg ->
+ * tab, jadi tidak ada inversi. Sesi baru CID sama yang lahir sesudah
+ * purge membuat antrean baru sendiri lewat queue_for(create=1). */
+static void purge_queues_if_last(dnstt_server *sv, const uint8_t cid[8]) {
+    pthread_mutex_lock(&sv->tab_mu);
+    for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
+        if (memcmp(s2->cid, cid, 8) == 0) { pthread_mutex_unlock(&sv->tab_mu); return; }
+    pthread_mutex_lock(&sv->dq_mu);
+    cid_queue **qp = &sv->queues;
+    while (*qp && memcmp((*qp)->cid, cid, 8) != 0) qp = &(*qp)->next;
+    if (*qp) {
+        cid_queue *q = *qp; *qp = q->next;
+        while (q->head) { pkt_node *n = q->head; q->head = n->next; free(n->data); free(n); }
+        free(q->stash); free(q);
+    }
+    pthread_mutex_unlock(&sv->dq_mu);
+    pthread_mutex_lock(&sv->dg_mu);
+    dgram_queue **dp = &sv->dgram_queues;
+    while (*dp && memcmp((*dp)->cid, cid, 8) != 0) dp = &(*dp)->next;
+    if (*dp) {
+        dgram_queue *q = *dp; *dp = q->next;
+        while (q->head) { dgram_node *n = q->head; q->head = n->next; free(n->data); free(n); }
+        free(q->stash); free(q);
+    }
+    pthread_mutex_unlock(&sv->dg_mu);
+    pthread_mutex_unlock(&sv->tab_mu);
+}
+
+/* ---------- relay stream <-> upstream ---------- */
+typedef struct relay { dnstt_smux_stream *st; int fd; stream_stats *stats; } relay;
+static void *up_to_stream(void *arg) {
+    relay *r = arg;
+    uint8_t buf[16384];
+    for (;;) {
+        ssize_t n = read(r->fd, buf, sizeof buf);
+        if (n <= 0) break;
+        if (dnstt_smux_write(r->st, buf, (size_t)n) != 0) break;
+        /* smux_write mengembalikan 0 bila SEMUA byte sudah diantrekan
+         * (bukan "sudah sampai di kabel" — thread penulis sesi yang
+         * mengirim antrean ke transport). */
+        if (r->stats) __atomic_add_fetch(&r->stats->down, (uint64_t)n, __ATOMIC_RELAXED);
+    }
+    dnstt_smux_close_stream(r->st);
+    return NULL;
+}
+static void handle_stream(dnstt_server *sv, dnstt_smux_stream *st, uint32_t conv, stream_stats *stats,
+                          const uint8_t *preface, size_t preface_len) {
+    /* preface = byte yang sudah dibaca saat mengintip penanda relay
+     * (stream pertama sesi): bila ternyata stream TCP, byte ini harus
+     * diteruskan ke upstream DULU sebelum loop relay — membuangnya =
+     * merusak awal aliran (mis. "SSH-..." jadi "SH-..."). */
+    /* Log diagnosa: "begin stream" di accept loop hanya membuktikan
+     * stream diterima — dua baris ini membuktikan dial upstream
+     * benar-benar dicoba dan berhasil, supaya tes berikutnya tidak
+     * perlu menebak apakah stream macet di dial atau di aliran data. */
+    /* Log per stream dipangkas (audit 2026-12-12, 122rb baris/24jam):
+     * "mulai/dial/terhubung/begin/end" per stream dihapus; yang tersisa
+     * kegagalan dial di bawah + satu baris "selesai" berisi total byte
+     * di run_stream. Tanpa alamat tujuan di log. */
+    /* pisah upstream host:port */
+    char host[200], port[32];
+    const char *colon = strrchr(sv->upstream, ':');
+    if (!colon) { dnstt_smux_close_stream(st); return; }
+    snprintf(host, sizeof host, "%.*s", (int)(colon - sv->upstream), sv->upstream);
+    snprintf(port, sizeof port, "%s", colon + 1);
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+        srv_log("stream %08x:%u connect upstream: resolve gagal", conv, dnstt_smux_stream_id(st));
+        dnstt_smux_close_stream(st); return;
+    }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0 || connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        srv_log("stream %08x:%u connect upstream: %s", conv, dnstt_smux_stream_id(st), strerror(errno));
+        if (fd >= 0) close(fd);
+        freeaddrinfo(res);
+        dnstt_smux_close_stream(st); return;
+    }
+    freeaddrinfo(res);
+    {   /* Keepalive TCP ke upstream: peer mati diam-diam terdeteksi
+         * kernel (~2 menit) sehingga pompa/join tidak menggantung
+         * selamanya; sesi idle sah tidak diputus timeout aplikasi. */
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    }
+    /* relay di heap: versi lama memakai variabel stack yang dibaca thread
+     * lain, dan mem-join `t` walau pthread_create bisa gagal (UB). */
+    relay *r = malloc(sizeof *r);
+    if (!r) { close(fd); dnstt_smux_close_stream(st); return; }
+    r->st = st; r->fd = fd; r->stats = stats;
+    pthread_t t;
+    if (pthread_create(&t, NULL, up_to_stream, r) != 0) {
+        free(r);
+        close(fd);
+        dnstt_smux_close_stream(st);
+        return;
+    }
+    /* Byte intipan (bila ada) diteruskan dulu, baru aliran biasa. */
+    if (preface_len > 0) {
+        size_t off = 0;
+        while (off < preface_len) {
+            ssize_t w = write(fd, preface + off, preface_len - off);
+            if (w <= 0) goto done;
+            off += (size_t)w;
+        }
+        if (stats) __atomic_add_fetch(&stats->up, (uint64_t)preface_len, __ATOMIC_RELAXED);
+    }
+    uint8_t buf[16384];
+    for (;;) {
+        long n = dnstt_smux_read_some(st, buf, sizeof buf);
+        if (n <= 0) break;
+        size_t off = 0;
+        while (off < (size_t)n) { ssize_t w = write(fd, buf + off, (size_t)n - off); if (w <= 0) goto done; off += (size_t)w; }
+        /* Semua n byte sudah tertulis ke upstream (off == n). */
+        if (stats) __atomic_add_fetch(&stats->up, (uint64_t)n, __ATOMIC_RELAXED);
+    }
+done:
+    shutdown(fd, SHUT_WR);
+    pthread_join(t, NULL);
+    close(fd);
+    free(r);
+}
+
+/* ---------- thread sesi: KCP -> Noise -> smux -> accept ---------- */
+typedef struct noise_wrap { dnstt_noise *n; } noise_wrap;
+static int nw_write(void *ctx, const uint8_t *b, size_t n) { return dnstt_noise_write(((noise_wrap *)ctx)->n, b, n); }
+static int nw_read(void *ctx, uint8_t *b, size_t n) { return dnstt_noise_read(((noise_wrap *)ctx)->n, b, n); }
+
+static void session_kill(dnstt_server *sv, srv_session *ss) {
+    pthread_mutex_lock(&sv->tab_mu);
+    if (ss->in_table) {
+        srv_session **pp = &sv->sessions;
+        while (*pp && *pp != ss) pp = &(*pp)->next;
+        if (*pp) *pp = ss->next;
+        ss->in_table = 0;
+    }
+    ss->dying = 1;
+    /* Bangunkan juga thread penerima balasan datagram (bila sudah dibuat
+     * malas): recv-nya kembali -1 lalu thread keluar dan jobs--.
+     * close() idempotent, jadi memanggil session_kill dua kali aman. */
+    if (ss->dgram_tp) ss->dgram_tp->close(ss->dgram_tp->ctx);
+    pthread_mutex_unlock(&sv->tab_mu);
+    /* HANYA bangunkan pembaca — JANGAN bebaskan ks di sini. Dulu
+     * session_kill langsung memanggil dnstt_kcp_stream_free, padahal
+     * pemanggilnya bisa reaper (thread lain) sementara thread sesi
+     * masih berada di tengah handshake Noise (ks_read) atau pompa
+     * smux masih membaca lewat Noise — membebaskan ks di bawah
+     * mereka = use-after-free (crash SIGSEGV). Yang membebaskan ks
+     * adalah thread sesi sendiri di akhir session_trampoline,
+     * setelah ia keluar dari handshake/accept dan pompa smux sudah
+     * di-join. Memanggil session_kill dua kali aman (idempotent). */
+    dnstt_kcp_stream_kill(ss->ks);
+}
+
+/* ---------- relay UDP v2: klasifikasi stream pertama ---------- */
+/* Penanda stream relay: stream PERTAMA yang dibuka client dalam satu
+ * sesi smux (kontrak: engine membuka stream relay segera sesudah
+ * handshake, SEBELUM listener TCP lokal menerima koneksi apa pun).
+ * Stream pertama itu diawali magic 5 byte "EMBU\x01".
+ *
+ * Kenapa bukan magic di SEMUA stream: stream TCP biasa (SSH, SOCKS5)
+ * juga bisa diawali byte apa saja — mengintip tiap stream menambah
+ * latensi dial + risiko salah sangka. Kenapa bukan "stream pertama
+ * = relay" mentah-mentah: client v1 (tanpa relay) membuka stream TCP
+ * sebagai stream pertama, dan itu HARUS tetap jalan — jadi stream
+ * pertama DIINTIP magic-nya: cocok -> relay, tidak cocok -> TCP
+ * dengan byte intipan diteruskan ke upstream (tidak ada byte hilang).
+ * Timeout intip 1000 ms: client yang bicara dulu (SSH/SOCKS5/magic)
+ * mengirim dalam hitungan ms; protokol yang server-nya bicara dulu
+ * (client diam menunggu banner) tetap didial setelah 1 detik.
+ * Harga: dial stream TCP pertama sesi tertunda sampai byte pertama
+ * datang (SSH/SOCKS5: langsung) atau 1 detik (server-bicara-dulu).
+ * Stream kedua dst. TIDAK diintip — langsung TCP, tanpa penundaan. */
+#define FIRST_STREAM_PEEK_MS 1000
+static int classify_first_stream(dnstt_smux_stream *st, uint8_t *preface, size_t *preface_len) {
+    size_t got = 0;
+    while (got < DNSTT_UDP_RELAY_MAGIC_LEN) {
+        long r = dnstt_smux_read_some_timeout(st, preface + got,
+                                              DNSTT_UDP_RELAY_MAGIC_LEN - got,
+                                              FIRST_STREAM_PEEK_MS);
+        if (r > 0) { got += (size_t)r; continue; }
+        break;   /* 0 = FIN, -1 = error, -2 = timeout: bukan relay */
+    }
+    *preface_len = got;
+    if (got == DNSTT_UDP_RELAY_MAGIC_LEN
+        && dnstt_udp_relay_magic_is(preface, got)) return 1;
+    return 0;
+}
+
+static void handle_stream_udp(dnstt_server *sv, srv_session *ss,
+                              dnstt_smux_stream *st, stream_stats *stats) {
+    srv_log("stream %u relay UDP mulai", dnstt_smux_stream_id(st));
+    dnstt_udp_transport *tp = sv->udp_factory
+        ? sv->udp_factory(sv->udp_factory_ctx)
+        : dnstt_udp_socket_transport_new();
+    if (!tp) {
+        srv_log("stream %u relay UDP: gagal buat transport", dnstt_smux_stream_id(st));
+        dnstt_smux_close_stream(st);
+        return;
+    }
+    /* Bucket egress sesi yang sama dengan jalur datagram. */
+    dnstt_udp_relay_serve_rate(st, tp,
+                               stats ? &stats->up : NULL,
+                               stats ? &stats->down : NULL,
+                               &ss->egress_rate);
+    dnstt_udp_transport_destroy(tp);
+    dnstt_smux_close_stream(st);
+    srv_log("stream %u relay UDP selesai", dnstt_smux_stream_id(st));
+}
+
+/* ---------- jalur datagram murni v2: penerima balasan UDP ----------
+ * Satu thread per sesi (dibuat malas saat query datagram pertama):
+ * recv balasan dari soket transport -> pecah jadi fragmen-fragmen
+ * (potongan <= budget fragmen sesi: kapasitas mode+EDNS aktual,
+ * diplafon 512 byte) -> enkripsi tiap
+ * fragmen (cipher down, hanya thread ini yang memakainya) -> enqueue
+ * SEMUA fragmen sekaligus ke antrean downstream CID itu, tanpa jeda
+ * antar fragmen (fragmen satu datagram mengalir serentak, bukan
+ * satu-per-satu tunggu giliran). Thread ini dihitung sebagai job sesi
+ * (jobs++/--), jadi session_trampoline menunggu ia keluar sebelum
+ * membebaskan sesi; session_kill membangunkan recv-nya lewat
+ * transport close. Balasan dari peer yang tidak dikenal (tidak ada di
+ * peta peer) dibuang — balasan tak diminta. */
+struct dgram_rx { dnstt_server *sv; srv_session *ss; };
+static void *dgram_recv_main(void *arg) {
+    struct dgram_rx *rx = arg;
+    dnstt_server *sv = rx->sv; srv_session *ss = rx->ss;
+    free(rx);
+    uint8_t *buf = malloc(DNSTT_DGRAM_MAX_PLAINTEXT);
+    uint8_t *frag = malloc(DNSTT_DGRAM_HDR_LEN + DNSTT_DGRAM_MAX_PLAINTEXT + DNSTT_DGRAM_TAG_LEN);
+    if (!buf || !frag) { free(buf); free(frag); goto done; }
+    for (;;) {
+        uint8_t src_ip[4]; uint16_t src_port = 0; size_t n = 0;
+        int rc = ss->dgram_tp->recv(ss->dgram_tp->ctx, src_ip, &src_port,
+                                    buf, DNSTT_DGRAM_MAX_PLAINTEXT, &n, 200);
+        if (rc < 0) break;    /* transport ditutup / error: berhenti */
+        if (rc == 0) {        /* timeout: sweep peta peer berkala */
+            pthread_mutex_lock(&sv->tab_mu);
+            dnstt_dgram_peer_map_sweep(&ss->dgram_peers, dnstt_now_ms());
+            pthread_mutex_unlock(&sv->tab_mu);
+            continue;
+        }
+        __atomic_add_fetch(&ss->dgram_down_rx, 1, __ATOMIC_RELAXED);
+        /* Cari app_port balasan ini di peta peer (cocok ip+port; bila
+         * beberapa app_port mengirim ke tujuan sama, yang last_seen
+         * terbaru yang menang — sama seperti relay lama) + budget
+         * fragmen sesi (mode+EDNS query datagram terakhir). */
+        uint16_t app_port = 0; int found = 0; size_t max_plain = 0;
+        pthread_mutex_lock(&sv->tab_mu);
+        max_plain = ss->dgram_down_plain;
+        uint32_t best = 0;
+        for (int i = 0; i < DNSTT_DGRAM_PEER_MAP_SIZE; i++) {
+            dnstt_dgram_peer_entry *e = &ss->dgram_peers.e[i];
+            if (e->used && memcmp(e->ip, src_ip, 4) == 0 && e->port == src_port) {
+                if (!found || e->last_seen_ms >= best) { best = e->last_seen_ms; app_port = e->app_port; found = 1; }
+            }
+        }
+        dnstt_dgram_peer_map_sweep(&ss->dgram_peers, dnstt_now_ms());
+        pthread_mutex_unlock(&sv->tab_mu);
+        if (!found) {
+            /* Balasan tak diminta / IP-port sumber tidak cocok peta
+             * peer: buang, tapi DIHITUNG (dulu diam-diam — balasan
+             * TURN dari IP anycast berbeda tidak meninggalkan jejak).
+             * Pelonggaran pencocokan peer sengaja TIDAK dikerjakan
+             * sebelum counter ini membuktikannya di lapangan. */
+            __atomic_add_fetch(&ss->dgram_down_unknown, 1, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (max_plain == 0) {
+            __atomic_add_fetch(&ss->dgram_down_dropped, 1, __ATOMIC_RELAXED);
+            continue;   /* mode tidak bisa bawa datagram */
+        }
+        size_t total = (n + max_plain - 1) / max_plain;
+        if (total == 0) total = 1;      /* datagram kosong = 1 fragmen */
+        if (total > DNSTT_DGRAM_MAX_FRAGS) {
+            __atomic_add_fetch(&ss->dgram_down_dropped, 1, __ATOMIC_RELAXED);
+            continue;   /* kebesaran: buang utuh */
+        }
+        uint32_t did = __atomic_add_fetch(&ss->dgram_next_id, 1, __ATOMIC_RELAXED) - 1;
+        for (size_t idx = 0; idx < total; idx++) {
+            size_t off = idx * max_plain;
+            size_t chunk = n - off > max_plain ? max_plain : n - off;
+            long flen = dnstt_dgram_encrypt(ss->dgram_down, did, (uint8_t)idx, (uint8_t)total,
+                                            src_ip, src_port, app_port,
+                                            buf + off, chunk, frag,
+                                            DNSTT_DGRAM_HDR_LEN + DNSTT_DGRAM_MAX_PLAINTEXT + DNSTT_DGRAM_TAG_LEN);
+            if (flen < 0) break;   /* tak mungkin (ukuran sudah diperiksa) */
+            int qrc = dgram_queue_push(sv, ss->cid, frag, (size_t)flen);
+            if (qrc == 0)
+                __atomic_add_fetch(&ss->dgram_down_queued, 1, __ATOMIC_RELAXED);
+            else if (qrc == 1)
+                __atomic_add_fetch(&ss->dgram_qfull, 1, __ATOMIC_RELAXED); /* antrean penuh: buang, dihitung */
+            else
+                __atomic_add_fetch(&ss->dgram_down_dropped, 1, __ATOMIC_RELAXED);
+        }
+    }
+    free(buf);
+    free(frag);
+done:
+    pthread_mutex_lock(&sv->tab_mu);
+    ss->jobs--;
+    pthread_mutex_unlock(&sv->tab_mu);
+    return NULL;
+}
+
+/* Buat (malas) state datagram per sesi: soket transport UDP, thread
+ * penerima balasan, peta peer, reassembler. Panggil dengan tab_mu
+ * terkunci dan ss->dgram_ready == 1. Return 0 ok, -1 bila gagal
+ * (fail-closed: query dijawab kosong, TCP tetap jalan). */
+static int dgram_ensure(dnstt_server *sv, srv_session *ss) {
+    if (ss->dgram_tp) return 0;
+    dnstt_udp_transport *tp = sv->udp_factory
+        ? sv->udp_factory(sv->udp_factory_ctx)
+        : dnstt_udp_socket_transport_new();
+    if (!tp) return -1;
+    if (!ss->dgram_reasm) {
+        ss->dgram_reasm = dnstt_dgram_reasm_new();
+        if (!ss->dgram_reasm) { dnstt_udp_transport_destroy(tp); return -1; }
+    }
+    dnstt_dgram_peer_map_init(&ss->dgram_peers);
+    ss->dgram_tp = tp;
+    /* jobs++ SEBELUM pthread_create (pola stream): thread yang langsung
+     * keluar tidak boleh membuat jobs negatif. */
+    ss->jobs++;
+    struct dgram_rx *rx = malloc(sizeof *rx);
+    if (!rx) { ss->jobs--; dnstt_udp_transport_destroy(tp); ss->dgram_tp = NULL; return -1; }
+    rx->sv = sv; rx->ss = ss;
+    pthread_t th;
+    if (pthread_create(&th, NULL, dgram_recv_main, rx) != 0) {
+        free(rx);
+        ss->jobs--;
+        dnstt_udp_transport_destroy(tp); ss->dgram_tp = NULL;
+        return -1;
+    }
+    pthread_detach(th);
+    /* Satu baris per sesi, saat state datagram pertama dibuat — bukti
+     * kueri .d0. pertama untuk CID ini sudah sampai ke server. */
+    srv_log("datagram sesi %08x: state dibuat (kueri .d0. pertama)", ss->conv);
+    return 0;
+}
+
+/* Tangani satu query datagram (qi.is_dgram): JANGAN PERNAH memberi makan
+ * byte fragmen ke KCP. Lookup sesi HANYA lewat CID (conv tidak ada di
+ * query datagram); bila sesi tidak ada / belum ready -> jawab kosong
+ * (record tetap diantrekan, send_record menjawab kosong). Panggil dari
+ * dnstt_server_input, tanpa kunci (mengunci tab_mu sendiri). */
+static void dgram_handle_input(dnstt_server *sv, record *rec) {
+    uint32_t now = dnstt_now_ms();
+    /* Mode+EDNS+budget query ini dihitung SEBELUM tab_mu (kapasitas
+     * bisa binary-search pada pasangan mode/limit pertama). */
+    dnstt_mode qmode = sv->mode;
+    int qmode_known = 1;
+    if (qmode == DNSTT_MODE_AUTO &&
+        dnstt_mode_from_qtype(rec->qi.qtype, &qmode) != 0)
+        qmode_known = 0;   /* fallback mode sesi, di dalam kunci */
+    int qlimit = rec->qi.requester_payload < 4096
+               ? rec->qi.requester_payload : 4096;
+    pthread_mutex_lock(&sv->tab_mu);
+    srv_session *ss = NULL;
+    for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
+        if (memcmp(s2->cid, rec->cid, 8) == 0 && s2->dgram_ready) { ss = s2; break; }
+    if (!ss) { pthread_mutex_unlock(&sv->tab_mu); return; }
+    ss->last_seen_ms = now;
+    ss->dgram_q++;  /* satu kueri .d0. (record) masuk untuk sesi ini */
+    /* Budget fragmen downstream mengikuti EDNS MINIMUM jendela
+     * geser 30 dtk sesi ini (clamp resolver sebagian query),
+     * diplafon plaintext 512: pada clamp 1024 mode AAAA budget
+     * respons 390 -> plaintext maks 353, balasan 300 byte tetap
+     * SATU fragmen dan muat di respons clamp maupun 1232.
+     * Hitung ulang hanya bila mode/minimum berubah (kapasitas
+     * dari cache; pasangan mode+limit baru dihitung sekali). */
+    {
+        if (!qmode_known) qmode = ss->mode;
+        int win_min = dgram_edns_observe(ss, qlimit, now);
+        if (qmode != ss->dgram_mode || win_min != ss->dgram_plain_limit) {
+            ss->dgram_mode = qmode;
+            ss->dgram_limit = qlimit;
+            ss->dgram_plain_limit = win_min;
+            ss->dgram_down_plain =
+                dnstt_dgram_max_plaintext_down_for_capacity(
+                    qmode, mode_capacity_cached(qmode, win_min));
+        }
+    }
+    /* State datagram dibuat malas di sini (query pertama untuk CID ini):
+     * tanpa ini tidak ada soket/thread/reassembler — datagram pertama
+     * tetap diproses langsung, tanpa round-trip setup tambahan. */
+    if (dgram_ensure(sv, ss) != 0) { pthread_mutex_unlock(&sv->tab_mu); return; }
+    /* Buang reassembly tak lengkap yang berumur > 5 dtk (expire bersih,
+     * tanpa macet — lihat tes reassembly 1350 byte). */
+    dnstt_dgram_reasm_sweep(ss->dgram_reasm, now);
+    /* Jalan payload: CID(8) + padding + [len, fragmen]* — cermin loop
+     * paket KCP, tapi tiap unit adalah SATU fragmen datagram (bukan
+     * paket KCP). Bila payload berisi lebih dari satu fragmen, proses
+     * semuanya berurutan. */
+    size_t p = 8;
+    uint8_t plain[DNSTT_DGRAM_MAX_PLAINTEXT];
+    uint8_t dg[DNSTT_DGRAM_MAX_PLAINTEXT];
+    while (p < rec->qi.payload_len) {
+        uint8_t b = rec->qi.payload[p++];
+        if (b >= 224) { p += b - 224; continue; }
+        if (p + b > rec->qi.payload_len) break;
+        const uint8_t *frag = rec->qi.payload + p; size_t flen = b; p += b;
+        if (flen < DNSTT_DGRAM_HDR_LEN + DNSTT_DGRAM_TAG_LEN) continue;
+        uint32_t did = 0; uint8_t fi = 0, ft = 0;
+        uint8_t pip[4] = {0, 0, 0, 0}; uint16_t pp = 0, ap = 0;
+        long plen = dnstt_dgram_decrypt(ss->dgram_up, frag, flen, &did, &fi, &ft,
+                                        pip, &pp, &ap, plain, sizeof plain);
+        if (plen < 0) continue;   /* tag salah: buang diam-diam */
+        if (ft == 0) continue;    /* poll: tidak masuk reassembly */
+        /* Rate-limit fragmen terdekripsi per sesi: banjir fragmen
+         * yang tidak pernah lengkap tetap terpotong di sini,
+         * sebelum reassembler. Poll tidak dihitung. */
+        if (!dnstt_udp_rate_allow(&ss->frag_rate, 0, now)) continue;
+        ss->dgram_frag++;  /* fragmen data berhasil didekripsi */
+        uint8_t oip[4]; uint16_t opp = 0, oap = 0; size_t olen = 0;
+        int rc = dnstt_dgram_reasm_feed(ss->dgram_reasm, did, fi, ft, pip, pp, ap,
+                                        plain, (size_t)plen, now,
+                                        dg, sizeof dg, oip, &opp, &oap, &olen);
+        if (rc != 1) continue;    /* belum lengkap / dibuang */
+        /* Laporan counter kelas khusus client (tujuan 0.0.0.0:0 +
+         * magic numerik, lihat dnstt_dgram.h): catat ke log server
+         * saja, jangan diteruskan, jangan buat entri peer. Hanya
+         * datagram yang lolos dekripsi sesi Noise yang sampai sini. */
+        if (opp == 0 && oip[0] == 0 && oip[1] == 0 && oip[2] == 0 &&
+            oip[3] == 0 && olen == DNSTT_DGRAM_COUNTER_LEN &&
+            dg[0] == DNSTT_DGRAM_COUNTER_MAGIC0 &&
+            dg[1] == DNSTT_DGRAM_COUNTER_MAGIC1 &&
+            dg[2] == DNSTT_DGRAM_COUNTER_MAGIC2 &&
+            dg[3] == DNSTT_DGRAM_COUNTER_MAGIC3) {
+            uint64_t v[3];
+            for (int i = 0; i < 3; i++) {
+                v[i] = 0;
+                for (int j = 0; j < 8; j++)
+                    v[i] = (v[i] << 8) | dg[4 + i * 8 + j];
+            }
+            srv_log("counter kelas-1 sesi %08x: terima %llu gugur-burst %llu belum-siap %llu",
+                    ss->conv, (unsigned long long)v[0],
+                    (unsigned long long)v[1], (unsigned long long)v[2]);
+            continue;
+        }
+        /* Keamanan egress (tahap 2): tujuan bukan unicast publik
+         * / port 0 dibuang + dihitung, TIDAK dibuatkan entri peer
+         * dan TIDAK memakan token rate. Laporan counter kelas
+         * khusus 0.0.0.0:0 sudah dicegat di atas sebelum cek ini.
+         * Sesudah itu token bucket sesi (datagram utuh + byte,
+         * bersama jalur relay). */
+        if (dnstt_udp_dst_blocked(oip, opp)) {
+            dnstt_udp_rate_blocked_inc(&ss->egress_rate);
+            continue;
+        }
+        if (!dnstt_udp_rate_allow(&ss->egress_rate, olen, now))
+            continue;
+        /* Lengkap: kirim datagram utuh via transport UDP + catat peer
+         * (balasan dari peer ini nanti dicari app_port-nya di sini). */
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof dst);
+        dst.sin_family = AF_INET;
+        memcpy(&dst.sin_addr, oip, 4);
+        dst.sin_port = htons(opp);
+        dnstt_dgram_peer_map_put(&ss->dgram_peers, oip, opp, oap, &dst, now);
+        if (ss->dgram_tp) ss->dgram_tp->send(ss->dgram_tp->ctx, oip, opp, dg, olen);
+        ss->dgram_sent++;  /* datagram utuh dirakit + dikirim ke tujuan */
+    }
+    pthread_mutex_unlock(&sv->tab_mu);
+}
+
+struct session_start { dnstt_server *sv; srv_session *ss; };
+struct stream_job { dnstt_server *sv; srv_session *ss; dnstt_smux_stream *st; uint32_t conv; int first; };
+/* Satu stream penuh: daftarkan penghitung byte, relay ke upstream,
+ * lalu catat total byte saat stream berakhir. Dipakai thread stream
+ * (stream_trampoline) maupun thread sesi (bila pthread_create gagal):
+ * jobs-- + cabut dari daftar dilakukan di sini, di kedua jalur. */
+static void run_stream(struct stream_job *job) {
+    uint32_t sid = dnstt_smux_stream_id(job->st);
+    stream_stats *stats = calloc(1, sizeof *stats);
+    if (stats) {
+        stats->conv = job->conv; stats->sid = sid;
+        pthread_mutex_lock(&job->sv->tab_mu);
+        stats->next = job->ss->streams;
+        job->ss->streams = stats;
+        pthread_mutex_unlock(&job->sv->tab_mu);
+    }
+    if (job->first) {
+        /* Stream pertama sesi: intip magic relay UDP. Cocok -> pompa
+         * relay; tidak cocok -> TCP biasa (byte intipan diteruskan). */
+        uint8_t preface[DNSTT_UDP_RELAY_MAGIC_LEN];
+        size_t preface_len = 0;
+        if (classify_first_stream(job->st, preface, &preface_len))
+            handle_stream_udp(job->sv, job->ss, job->st, stats);
+        else
+            handle_stream(job->sv, job->st, job->conv, stats, preface, preface_len);
+    } else {
+        handle_stream(job->sv, job->st, job->conv, stats, NULL, 0);
+    }
+    /* Relay sudah di-join di dalam handle_stream, jadi counter final. */
+    uint64_t up = stats ? __atomic_load_n(&stats->up, __ATOMIC_RELAXED) : 0;
+    uint64_t down = stats ? __atomic_load_n(&stats->down, __ATOMIC_RELAXED) : 0;
+    srv_log("stream %08x:%u selesai: naik %llu B, turun %llu B",
+            job->conv, sid, (unsigned long long)up, (unsigned long long)down);
+    pthread_mutex_lock(&job->sv->tab_mu);
+    if (stats) {
+        stream_stats **pp = &job->ss->streams;
+        while (*pp && *pp != stats) pp = &(*pp)->next;
+        if (*pp) *pp = stats->next;
+    }
+    /* Sinyal selesai SEBELUM job dibebaskan: thread sesi menunggu hitungan
+     * ini nol sebelum membebaskan sesi smux (yang memiliki stream ini). */
+    job->ss->jobs--;
+    pthread_mutex_unlock(&job->sv->tab_mu);
+    free(stats);
+}
+static void *stream_trampoline(void *arg) {
+    struct stream_job *job = arg;
+    run_stream(job);
+    free(job);
+    return NULL;
+}
+
+static void *session_trampoline(void *arg) {
+    struct session_start *st = arg;
+    dnstt_server *sv = st->sv; srv_session *ss = st->ss;
+    free(st);
+    /* --- handshake Noise responder di atas stream KCP --- */
+    srv_log("begin session %08x", ss->conv);
+    dnstt_io kio = dnstt_kcp_stream_io(ss->ks);
+    /* Deadline baca handshake (audit 2026-12-12): mekanisme yang sama
+     * dengan trial client (dnstt_kcp_stream_set_read_deadline).
+     * Handshake yang macet -> ks_read gagal -> noise NULL -> sesi
+     * dibersihkan di bawah, bukan zombie 240 dtk. Deadline DICABUT
+     * begitu handshake selesai: baca smux sesudahnya tanpa batas. */
+    dnstt_kcp_stream_set_read_deadline(ss->ks, dnstt_now_ms() + HANDSHAKE_TIMEOUT_MS);
+    dnstt_noise *noise = dnstt_noise_server_new(&kio, sv->privkey);
+    dnstt_kcp_stream_set_read_deadline(ss->ks, 0);
+    if (noise) {
+        pthread_mutex_lock(&sv->tab_mu);
+        ss->hs_done = 1;
+        pthread_mutex_unlock(&sv->tab_mu);
+    }
+    dnstt_smux_session *smux = NULL;
+    noise_wrap *wrap = NULL;
+    if (noise) {
+        /* Turunkan kunci datagram dari handshake hash sesi (tanpa
+         * round-trip tambahan — kuncinya sudah ada di tangan sesudah
+         * handshake). Cipher dibuat di sini; soket/thread/reassembler
+         * dibuat MALAS saat query datagram pertama tiba. */
+        uint8_t dk[32];
+        if (dnstt_noise_dgram_key(noise, dk) == 0) {
+            dnstt_dgram_cipher *up = dnstt_dgram_cipher_new(dk, 0);
+            dnstt_dgram_cipher *down = dnstt_dgram_cipher_new(dk, 1);
+            if (up && down) {
+                pthread_mutex_lock(&sv->tab_mu);
+                memcpy(ss->dgram_key, dk, 32);
+                ss->dgram_up = up; ss->dgram_down = down; ss->dgram_ready = 1;
+                /* Counter balasan downstream mulai acak (nonce down
+                 * = dir+dgram_id+frag_idx; kunci beda tiap sesi, jadi
+                 * nilai awalnya tidak perlu istimewa). */
+                ss->dgram_next_id = (uint32_t)(dnstt_now_ms() ^ (ss->conv * 2654435761u) ^ 0x9e3779b9u);
+                pthread_mutex_unlock(&sv->tab_mu);
+            } else {
+                dnstt_dgram_cipher_free(up);
+                dnstt_dgram_cipher_free(down);
+            }
+        }
+        memset(dk, 0, sizeof dk);
+        wrap = malloc(sizeof *wrap);
+        if (wrap) {
+            wrap->n = noise;
+            dnstt_io nio = { wrap, nw_write, nw_read };
+            smux = dnstt_smux_server_new(&nio);
+        }
+    }
+    if (!smux) {
+        srv_log("session %08x acceptStreams: handshake/smux gagal", ss->conv);
+    } else {
+        int first = 1;   /* stream pertama sesi = kandidat relay UDP */
+        for (;;) {
+            dnstt_smux_stream *stream = dnstt_smux_accept_stream(smux);
+            if (!stream) break;
+            struct stream_job *job = malloc(sizeof *job);
+            if (!job) { dnstt_smux_close_stream(stream); continue; }
+            job->sv = sv; job->ss = ss; job->st = stream; job->conv = ss->conv;
+            job->first = first; first = 0;
+            pthread_mutex_lock(&sv->tab_mu); ss->jobs++; pthread_mutex_unlock(&sv->tab_mu);
+            pthread_t th;
+            if (pthread_create(&th, NULL, stream_trampoline, job) == 0) pthread_detach(th);
+            else {
+                srv_log("stream %08x:%u pthread_create gagal, tangani di thread sesi", ss->conv, dnstt_smux_stream_id(stream));
+                run_stream(job);   /* jobs-- + cabut stats dilakukan di dalam */
+                free(job);
+            }
+        }
+    }
+    session_kill(sv, ss);
+    /* Tunggu thread stream selesai TANPA batas waktu: mereka masih
+     * memegang pointer stream milik sesi smux (relay + log "end
+     * stream"). Membebaskan smux di bawah thread yang masih jalan =
+     * use-after-free (crash). Dulu ada jalan pintas 2 detik — bila
+     * thread stream belum selesai, sesi tetap dibebaskan di bawahnya.
+     * Setelah kill, read stream gagal & upstream menerima EOF, jadi
+     * thread stream selesai dengan sendirinya; menunggu tanpa batas
+     * adalah yang benar (thread yang macet hanya menahan thread sesi
+     * ini, bukan server). */
+    for (;;) {
+        pthread_mutex_lock(&sv->tab_mu);
+        int j = ss->jobs;
+        pthread_mutex_unlock(&sv->tab_mu);
+        if (j <= 0) break;
+        struct timespec ts = { 0, 5 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (smux) dnstt_smux_session_free(smux);
+    if (noise) dnstt_noise_free(noise);
+    free(wrap);
+    /* Purge antrean downstream datagram CID ini + bebaskan state
+     * datagram. Thread penerima sudah keluar (jobs==0 mencakupnya,
+     * dan session_kill sudah menutup transport) — jadi aman membebaskan
+     * cipher/reassembler/transport di sini. */
+    /* Antrean KCP+datagram CID dibebaskan di purge_queues_if_last di
+     * bawah (sesudah ks bebas), bukan di sini. */
+    if (ss->dgram_tp) { dnstt_udp_transport_destroy(ss->dgram_tp); ss->dgram_tp = NULL; }
+    if (ss->dgram_up) dnstt_dgram_cipher_free(ss->dgram_up);
+    if (ss->dgram_down) dnstt_dgram_cipher_free(ss->dgram_down);
+    if (ss->dgram_reasm) dnstt_dgram_reasm_free(ss->dgram_reasm);
+    memset(ss->dgram_key, 0, sizeof ss->dgram_key);
+    /* Baru SEKARANG bebaskan KCP: tidak ada lagi pembaca — thread sesi
+     * sudah keluar dari handshake/accept, pompa smux sudah di-join
+     * (di dalam session_free di atas), dan paket baru tidak bisa
+     * masuk (sesi sudah dicabut dari tabel oleh session_kill).
+     * Membebaskan ks lebih awal (dari reaper) adalah race C2. */
+    if (!ss->ks_freed) { ss->ks_freed = 1; dnstt_kcp_stream_free(ss->ks); }
+    purge_queues_if_last(sv, ss->cid);
+    srv_log("end session %08x", ss->conv);
+    pthread_mutex_lock(&sv->tab_mu);
+    free(ss->kc);   /* konteks output KCP; mati bersama ks di session_kill */
+    /* Bucket tidak lagi dipakai: jobs==0 (relay + penerima
+     * datagram selesai) dan sesi sudah keluar tabel, jadi input
+     * datagram baru tidak bisa menjangkaunya. */
+    dnstt_udp_rate_destroy(&ss->egress_rate);
+    dnstt_udp_rate_destroy(&ss->frag_rate);
+    free(ss);
+    pthread_mutex_unlock(&sv->tab_mu);
+    return NULL;
+}
+
+/* ---------- beri makan paket (recvLoop Go) ---------- */
+
+void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
+                        const uint8_t *wire, size_t len) {
+    if (sv->dead) return;
+    uint16_t want = 0;
+    if (sv->mode != DNSTT_MODE_AUTO) want = dnstt_mode_qtype(sv->mode);
+    dnstt_query_info qi;
+    int pr = dnstt_server_parse_query(wire, len, sv->domain, sv->max_udp, want, &qi);
+    if (pr != 0) {
+        if (pr == -1) srv_log("cannot parse DNS query");
+        return;   /* -2: bukan query, abaikan */
+    }
+    record *rec = calloc(1, sizeof *rec);
+    if (!rec) return;
+    rec->qi = qi;
+    if (addr_len > sizeof rec->addr) addr_len = sizeof rec->addr;
+    memcpy(rec->addr, addr, addr_len); rec->addr_len = addr_len;
+    if (qi.rcode == 0) {
+        if (qi.is_dgram) {
+            /* Query datagram v2 (label "d0"): LEWATI SELURUH loop paket
+             * KCP — byte fragmen tidak boleh masuk ke KCP (akan membuat
+             * sesi KCP palsu dengan conv sampah). */
+            if (qi.payload_len >= 8) {
+                memcpy(rec->cid, qi.payload, 8); rec->cid_valid = 1;
+                rec->is_dgram = 1;
+                dgram_handle_input(sv, rec);
+            } else {
+                qi.rcode = 3;   /* terlalu pendek untuk ClientID: NXDOMAIN ala Go */
+                rec->qi.rcode = 3;
+            }
+        } else if (qi.payload_len >= 8) {
+            memcpy(rec->cid, qi.payload, 8); rec->cid_valid = 1;
+            /* nextPacket Go: byte >=224 = padding, selainnya panjang paket */
+            size_t p = 8;
+            while (p < qi.payload_len) {
+                uint8_t b = qi.payload[p++];
+                if (b >= 224) { p += b - 224; continue; }
+                if (p + b > qi.payload_len) break;
+                const uint8_t *pkt = qi.payload + p; size_t plen = b; p += b;
+                if (plen < 4) continue;
+                uint32_t conv = (uint32_t)pkt[0] | ((uint32_t)pkt[1] << 8) | ((uint32_t)pkt[2] << 16) | ((uint32_t)pkt[3] << 24);
+                srv_session *cid_victim = NULL;
+                pthread_mutex_lock(&sv->tab_mu);
+                srv_session *ss = NULL;
+                for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
+                    if (s2->conv == conv && memcmp(s2->cid, rec->cid, 8) == 0) { ss = s2; break; }
+                if (!ss && !sv->dead) {
+                    ss = calloc(1, sizeof *ss);
+                    if (ss) {
+                        memcpy(ss->cid, rec->cid, 8); ss->conv = conv;
+                        dnstt_udp_rate_init(&ss->egress_rate,
+                                            DNSTT_UDP_RATE_PKT_PER_SEC,
+                                            DNSTT_UDP_RATE_PKT_BURST,
+                                            DNSTT_UDP_RATE_BYTE_PER_SEC,
+                                            DNSTT_UDP_RATE_BYTE_BURST);
+                        dnstt_udp_rate_init(&ss->frag_rate,
+                                            DNSTT_UDP_RATE_FRAG_PER_SEC,
+                                            DNSTT_UDP_RATE_FRAG_BURST, 0, 0);
+                        dnstt_mode smode = sv->mode;
+                        if (smode == DNSTT_MODE_AUTO && dnstt_mode_from_qtype(qi.qtype, &smode) != 0) smode = DNSTT_MODE_TXT;
+                        ss->mode = smode;
+                        int mtu = dnstt_server_mode_mtu(smode, sv->max_udp, qi.requester_payload);
+                        /* Jangan biarkan satu segmen KCP melebihi anggaran
+                         * satu response — BERLAKU SEMUA MODE kecuali
+                         * TXT/ATXT (MTU-nya memang = kapasitas-2).
+                         * ikcp_input membuang segmen yang terpotong antar
+                         * response (tanpa reassembly), jadi segmen HARUS
+                         * utuh dalam satu response. Angka MTU mode 1/2/4/5/6
+                         * dari log HC (936/932/912/928) berasumsi requester
+                         * 4096; lewat resolver operator yang mengiklankan
+                         * EDNS 1400, kapasitas mode A cuma ~200 byte dan
+                         * mode NS ~461 byte — segmen besar akan membuat
+                         * response melebihi batas. Room = kapasitas
+                         * dikurangi prefix framing (2 byte, mode framed)
+                         * dan bantalan potong chunked (A: 2, AAAA: 14);
+                         * lantai 50 = minimum ikcp_setmtu.
+                         * PENTING: room dihitung dari EDNS LANTAI 512,
+                         * bukan EDNS query pertama. Anggaran response di
+                         * send_record dihitung dari EDNS query yang sedang
+                         * dijawab — dan resolver boleh menulis ulang OPT
+                         * menjadi lebih kecil di tengah sesi (mis. 1400
+                         * -> 512). Bila MTU sesi dikunci dari 1400 tapi
+                         * anggaran kemudian jatuh ke 512, segmen > anggaran
+                         * di-stash selamanya (deadlock tanpa log, stream
+                         * diam terbuka). Dengan lantai 512, segmen selalu
+                         * muat dalam anggaran berapa pun yang akan datang
+                         * (requester_payload dijamin >= 512 oleh parser).
+                         * Harga: segmen lebih kecil (NS 95, AAAA ~104),
+                         * tapi tidak pernah macet. */
+                        if (smode != DNSTT_MODE_TXT && smode != DNSTT_MODE_ATXT) {
+                            int slimit = 512;
+                            int cap = mode_capacity_cached(smode, slimit);
+                            int room = cap - (dnstt_mode_framed(smode) ? 2 : 0) - dnstt_mode_chunk_pad(smode);
+                            if (room > 0 && mtu > room) mtu = room;
+                            if (mtu < 50) mtu = 50;
+                        }
+                        kcp_out_ctx *kc = malloc(sizeof *kc);
+                        if (kc) { kc->sv = sv; memcpy(kc->cid, rec->cid, 8); }
+                        ss->kc = kc;
+                        ss->ks = kc ? dnstt_kcp_stream_new(conv, mtu, kcp_output, kc) : NULL;
+                        if (ss->ks) {
+                            ss->in_table = 1; ss->last_seen_ms = dnstt_now_ms();
+                            ss->created_ms = ss->last_seen_ms;
+                            /* Batas sesi per CID: hitung sesi CID sama
+                             * yang sudah ada (sebelum ss masuk tabel);
+                             * bila sudah mencapai batas, conv tertua
+                             * CID itu dibunuh sesudah kunci dilepas
+                             * (session_kill mengunci tab_mu sendiri).
+                             * Sesi baru tetap diterima — reconnect sah
+                             * tidak pernah ditolak, zombie lama yang
+                             * dikorbankan. */
+                            {
+                                int same = 0; srv_session *oldest = NULL;
+                                for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
+                                    if (memcmp(s2->cid, rec->cid, 8) == 0) {
+                                        same++;
+                                        if (!oldest || (int32_t)(s2->created_ms - oldest->created_ms) < 0) oldest = s2;
+                                    }
+                                if (same >= MAX_SESSIONS_PER_CID) cid_victim = oldest;
+                            }
+                            ss->next = sv->sessions; sv->sessions = ss;
+                            struct session_start *st = malloc(sizeof *st);
+                            int started = 0;
+                            if (st) {
+                                st->sv = sv; st->ss = ss;
+                                pthread_t th;
+                                if (pthread_create(&th, NULL, session_trampoline, st) == 0) { pthread_detach(th); started = 1; }
+                                else free(st);
+                            }
+                            if (!started) {
+                                /* Thread sesi tak jalan: cabut dari tabel &
+                                 * bebaskan sekarang. Versi lama membiarkan
+                                 * sesi zombie di tabel — menelan paket tanpa
+                                 * pernah handshake sampai timeout reaper. */
+                                sv->sessions = ss->next; ss->in_table = 0;
+                                dnstt_kcp_stream_free(ss->ks);
+                                free(ss->kc);
+                                dnstt_udp_rate_destroy(&ss->egress_rate);
+                                dnstt_udp_rate_destroy(&ss->frag_rate);
+                                free(ss); ss = NULL;
+                            }
+                        } else {
+                            free(kc);
+                            dnstt_udp_rate_destroy(&ss->egress_rate);
+                            dnstt_udp_rate_destroy(&ss->frag_rate);
+                            free(ss); ss = NULL;
+                        }
+                    }
+                }
+                if (ss) {
+                    ss->last_seen_ms = dnstt_now_ms();
+                    dnstt_kcp_stream_input(ss->ks, pkt, plen);
+                }
+                pthread_mutex_unlock(&sv->tab_mu);
+                if (cid_victim) {
+                    srv_log("session %08x ditutup: batas sesi per CID", cid_victim->conv);
+                    session_kill(sv, cid_victim);
+                }
+            }
+        } else {
+            qi.rcode = 3;   /* terlalu pendek untuk ClientID: NXDOMAIN ala Go */
+            rec->qi.rcode = 3;
+        }
+    }
+    /* antrekan record (buang bila penuh, persis Go) */
+    pthread_mutex_lock(&sv->rq_mu);
+    if (sv->rq_count < RECORD_QUEUE_MAX) {
+        if (sv->rq_tail) sv->rq_tail->next = rec; else sv->rq_head = rec;
+        sv->rq_tail = rec; sv->rq_count++;
+        rec = NULL;
+    }
+    pthread_mutex_unlock(&sv->rq_mu);
+    if (rec) __atomic_add_fetch(&sv->drop_record_queue, 1, __ATOMIC_RELAXED);
+    free(rec);
+}
+
+/* ---------- send thread (sendLoop Go) ---------- */
+static record *rq_pop(dnstt_server *sv) {
+    pthread_mutex_lock(&sv->rq_mu);
+    record *r = sv->rq_head;
+    if (r) {
+        sv->rq_head = r->next;
+        if (!sv->rq_head) sv->rq_tail = NULL;
+        sv->rq_count--;
+    }
+    pthread_mutex_unlock(&sv->rq_mu);
+    return r;
+}
+static int rq_nonempty(dnstt_server *sv) {
+    pthread_mutex_lock(&sv->rq_mu);
+    int n = sv->rq_count;
+    pthread_mutex_unlock(&sv->rq_mu);
+    return n > 0;
+}
+
+static void send_record(dnstt_server *sv, record *rec) {
+    uint8_t wire[8192];
+    if (rec->qi.rcode != 0 || !rec->cid_valid) {
+        int w = dnstt_server_build_error(&rec->qi, wire, sizeof wire);
+        if (w > 0) sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len, wire, (size_t)w);
+        return;
+    }
+    dnstt_mode mode = sv->mode;
+    if (mode == DNSTT_MODE_AUTO && dnstt_mode_from_qtype(rec->qi.qtype, &mode) != 0) mode = DNSTT_MODE_TXT;
+    /* Anggaran response = yang diiklankan resolver (requester_payload),
+     * dibatasi 4096 — SAMA untuk semua mode termasuk TXT/ATXT (dulu TXT
+     * memakai sv->max_udp = flag -mtu, mentok 1400). Jadi satu response
+     * bisa memuat ~3 segmen KCP saat resolver mengiklankan 4096, bukan
+     * cuma 1 segmen. Bila resolver/client hanya mengiklankan 1400
+     * (fallback), anggaran otomatis turun ke 1400. */
+    int limit = rec->qi.requester_payload < 4096 ? rec->qi.requester_payload : 4096;
+    int budget = mode_capacity_cached(mode, limit);
+    int framed = dnstt_mode_framed(mode);
+    uint8_t *payload = malloc(8192);
+    if (!payload) return;
+    size_t used = 0;
+    uint64_t dgram_packed = 0;   /* fragmen datagram dalam respons ini */
+    if (rec->is_dgram) {
+        /* Respons datagram: ambil fragmen dari antrean downstream
+         * datagram CID itu (stash dulu, lalu antrean — cermin logika
+         * KCP), kemas dengan framing/budget yang SAMA seperti KCP
+         * (prefix uint16 len di mode framed; di mode NS mentah, kemas
+         * fragmen mentah berurutan — fragmen self-delimiting, client
+         * memindai magic+total_len). Kemas fragmen sebanyak mungkin
+         * dalam SATU respons sesuai budget — JANGAN satu fragmen per
+         * respons. Bila antrean kosong, tunggu sampai
+         * MAX_RESPONSE_DELAY_MS lalu jawab kosong. JANGAN PERNAH
+         * menaruh paket KCP di respons datagram, dan sebaliknya. */
+        int first = 1;
+        uint32_t deadline = dnstt_now_ms() + MAX_RESPONSE_DELAY_MS;
+        /* Fragmen yang tidak muat di respons ini DILEWATI (bukan
+         * head-of-line blocking): fragmen lebih kecil di belakangnya
+         * tetap dikemas, yang dilewati dikembalikan ke kepala antrean
+         * sesudahnya dengan urutan asal (stash-skip 2026-12-12 —
+         * fragmen besar era EDNS 1232 tidak boleh menunda balasan
+         * kecil yang muat di budget clamp 1024). Pindai maks 64
+         * fragmen lewatan per respons supaya satu respons tidak
+         * menyapu seluruh antrean. */
+        uint8_t *skip[65]; size_t skip_len[65]; uint32_t skip_ms[65];
+        int nskip = 0, stash_tried = 0;
+        for (;;) {
+            uint8_t *pkt = NULL; size_t pkt_len = 0; uint32_t pkt_stash_ms = 0;
+            if (!stash_tried) {
+                stash_tried = 1;
+                pthread_mutex_lock(&sv->dg_mu);
+                dgram_queue *dq = dgram_queue_for(sv, rec->cid, 0);
+                if (dq && dq->stash) {
+                    pkt = dq->stash; pkt_len = dq->stash_len; pkt_stash_ms = dq->stash_ms;
+                    dq->stash = NULL; dq->stash_len = 0; dq->stash_ms = 0;
+                }
+                pthread_mutex_unlock(&sv->dg_mu);
+            }
+            if (!pkt) {
+                dgram_node *n = dgram_queue_pop(sv, rec->cid);
+                if (n) { pkt = n->data; pkt_len = n->len; free(n); }
+            }
+            if (!pkt) {
+                if (!first) break;
+                if ((int32_t)(dnstt_now_ms() - deadline) >= 0) break;
+                if (rq_nonempty(sv)) break;         /* query baru: kirim yang ada */
+                struct timespec ts = { 0, 2 * 1000 * 1000 };
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            size_t cost = framed ? pkt_len + 2 : pkt_len;
+            if ((int)(used + cost) > budget) {
+                /* Tidak muat di sisa budget. Bila fragmen ini lebih
+                 * besar dari budget PENUH respons ini (EDNS turun /
+                 * clamp) dan sudah >2 dtk di stash, buang + hitung
+                 * supaya tidak menyumbat selamanya (datagram tanpa
+                 * kirim-ulang level tunnel; aplikasi yang mengulang).
+                 * Selain itu lewati: kemas yang lebih kecil di
+                 * belakangnya, kembalikan yang dilewati nanti. */
+                if ((int)cost > budget && pkt_stash_ms &&
+                    (uint32_t)(dnstt_now_ms() - pkt_stash_ms) > 2000) {
+                    free(pkt);
+                    dgram_down_count(sv, rec->cid, 0, 1);
+                    continue;
+                }
+                if ((int)cost > budget) {
+                    /* Log server saja, diredam 5 dtk per antrean:
+                     * limit respons ini + rentang EDNS sesi +
+                     * minimum jendela, supaya clamp terlihat. */
+                    uint32_t now = dnstt_now_ms();
+                    int do_log = 0;
+                    pthread_mutex_lock(&sv->dg_mu);
+                    dgram_queue *dq = dgram_queue_for(sv, rec->cid, 1);
+                    if (dq && (int32_t)(now - dq->stash_log_ms) >= 5000) {
+                        dq->stash_log_ms = now; do_log = 1;
+                    }
+                    pthread_mutex_unlock(&sv->dg_mu);
+                    if (do_log) {
+                        int emin = 0, emax = 0, ewin = 0;
+                        pthread_mutex_lock(&sv->tab_mu);
+                        for (srv_session *ss = sv->sessions; ss; ss = ss->next)
+                            if (memcmp(ss->cid, rec->cid, 8) == 0 &&
+                                ss->dgram_ready) {
+                                emin = ss->dgram_edns_min;
+                                emax = ss->dgram_edns_max;
+                                ewin = ss->dgram_edns_win_min;
+                                break;
+                            }
+                        pthread_mutex_unlock(&sv->tab_mu);
+                        srv_log("stash fragmen datagram: cost %d > budget %d (mode %d limit %d edns sesi min %d maks %d jendela30 %d)",
+                                (int)cost, budget, (int)mode, limit,
+                                emin, emax, ewin);
+                    }
+                }
+                skip[nskip] = pkt; skip_len[nskip] = pkt_len;
+                skip_ms[nskip] = pkt_stash_ms; nskip++;
+                if (nskip >= 65) break;   /* batas pindai respons ini */
+                continue;
+            }
+            if (framed) {
+                payload[used++] = (uint8_t)(pkt_len >> 8);
+                payload[used++] = (uint8_t)pkt_len;
+            }
+            memcpy(payload + used, pkt, pkt_len); used += pkt_len;
+            free(pkt);
+            dgram_packed++;
+            first = 0;
+        }
+        dgram_queue_requeue_front(sv, rec->cid, skip, skip_len, skip_ms, nskip);
+    } else {
+    int first = 1;
+    uint32_t deadline = dnstt_now_ms() + MAX_RESPONSE_DELAY_MS;
+    cid_queue *q = NULL;
+    for (;;) {
+        /* Ambil satu potongan: stash dulu, lalu antrean. Satu paket KCP
+         * TIDAK PERNAH dipotong: ikcp_input membuang potongan segmen
+         * yang tidak utuh (return -2, tanpa buffer reassembly), jadi
+         * memotong stream mentah (dulu: pend mode NS) merusak segmen
+         * dan KCP kirim ulang selamanya. Paket yang tidak muat di sisa
+         * anggaran disimpan utuh (stash) untuk response berikutnya. */
+        uint8_t *pkt = NULL; size_t pkt_len = 0;
+        pthread_mutex_lock(&sv->dq_mu);
+        q = queue_for(sv, rec->cid, 0);
+        if (q && q->stash) { pkt = q->stash; pkt_len = q->stash_len; q->stash = NULL; q->stash_len = 0; }
+        pthread_mutex_unlock(&sv->dq_mu);
+        if (!pkt) {
+            pkt_node *n = queue_pop(sv, rec->cid);
+            if (n) { pkt = n->data; pkt_len = n->len; free(n); }
+        }
+        if (!pkt) {
+            if (!first) break;
+            if ((int32_t)(dnstt_now_ms() - deadline) >= 0) break;
+            if (rq_nonempty(sv)) break;         /* query baru: kirim yang ada */
+            struct timespec ts = { 0, 2 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        size_t cost = framed ? pkt_len + 2 : pkt_len;
+        if ((int)(used + cost) > budget) {
+            /* Tidak muat di sisa anggaran: simpan utuh untuk response
+             * berikutnya (Stash Go). Mengirim response melebihi batas =
+             * dulu dipotong server (TC) dan isinya rusak. Bila ini
+             * paket pertama (used == 0), catat — itu satu-satunya
+             * tanda stall downstream: paket tidak pernah terkirim
+             * bila anggaran query berikutnya tetap lebih kecil
+             * (dulu: deadlock stash tanpa log). */
+            if (used == 0) srv_log("stash paket pertama: cost %d > budget %d (mode %d)", (int)cost, budget, (int)mode);
+            pthread_mutex_lock(&sv->dq_mu);
+            q = queue_for(sv, rec->cid, 1);
+            if (q && !q->stash) { q->stash = pkt; q->stash_len = pkt_len; pkt = NULL; }
+            pthread_mutex_unlock(&sv->dq_mu);
+            free(pkt);
+            break;
+        }
+        if (framed) {
+            payload[used++] = (uint8_t)(pkt_len >> 8);
+            payload[used++] = (uint8_t)pkt_len;
+        }
+        memcpy(payload + used, pkt, pkt_len); used += pkt_len;
+        free(pkt);
+        first = 0;
+    }
+    } /* else: respons KCP */
+    /* Mode A/AAAA chunked: potongan terakhir dibantali nol oleh encoder
+     * (di dalam build_response) — kapasitas sudah menghitungnya secara
+     * persis, jadi tidak ada bantalan frame lagi di sini. Bantalan nol
+     * di ujung stream tidak pernah sampai ke KCP: deframer client hanya
+     * memberi makan frame yang utuh. */
+    int w = dnstt_server_build_response(&rec->qi, mode, payload, used, wire, sizeof wire);
+    free(payload);
+    if (w < 0) { dgram_down_count(sv, rec->cid, 0, dgram_packed); return; }
+    if (w > limit) {
+        /* JANGAN potong: response terpotong (TC) = frame rusak di client,
+         * paket downstream di dalamnya hilang dan KCP harus kirim ulang.
+         * Anggaran di atas sudah menjaga w <= limit; kalau ini masih
+         * terjadi berarti ada bug — buang saja response-nya (client
+         * menganggapnya hilang, KCP kirim ulang) daripada mengirim
+         * data rusak. */
+        srv_log("response %d byte melebihi batas %d (mode %d): dibuang, bukan dipotong", w, limit, (int)mode);
+        dgram_down_count(sv, rec->cid, 0, dgram_packed);
+        return;
+    }
+    sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len, wire, (size_t)w);
+    dgram_down_count(sv, rec->cid, dgram_packed, 0);
+}
+
+static void *send_main(void *arg) {
+    dnstt_server *sv = arg;
+    while (!sv->dead) {
+        record *rec = rq_pop(sv);
+        if (!rec) {
+            struct timespec ts = { 0, 2 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        send_record(sv, rec);
+        free(rec);
+    }
+    return NULL;
+}
+
+/* ---------- reaper sesi idle ---------- */
+/* Snapshot berkala (diagnostik): satu baris per stream yang masih
+ * terbuka, tiap ~10 detik — stream yang macet tetap terbuka
+ * ber menit-menit, jadi log akhir saja telat untuk mendiagnosis.
+ * Dipanggil dari thread reaper (sudah ada).
+ * Urutan kunci tab_mu -> ks->mu sama seperti dnstt_server_input
+ * (tab_mu -> dnstt_kcp_stream_input) dan session_kill, jadi tidak
+ * ada inversi. Sesi yang masih di tabel selalu punya ks yang hidup
+ * (ks baru dibebaskan thread sesi setelah session_kill mencabutnya
+ * dari tabel). Bila tidak ada stream terbuka, tidak ada baris. */
+static void snapshot_streams(dnstt_server *sv) {
+    /* Audit 2026-12-12: dulu srv_log (fprintf+localtime) dipanggil di
+     * bawah tab_mu, memblokir pemrosesan query selama log ditulis, dan
+     * SEMUA stream dilog tiap ~10 dtk walau tidak berubah (penyumbang
+     * 122rb baris/24jam). Sekarang: salin angka di bawah kunci, log
+     * SESUDAH kunci dilepas, dan hanya baris yang angkanya berubah
+     * sejak snapshot terakhir. Counter buang antrean ikut dilog di
+     * sini, hanya bila berubah. */
+    typedef struct { uint32_t conv, sid, unacked, retrans; uint64_t up, down; } snap_stream;
+    typedef struct {
+        uint32_t conv; uint64_t q, frag, sent, qfull;
+        uint64_t down_rx, down_unknown, down_queued, down_to_client, down_dropped;
+        uint64_t blocked, rate;
+    } snap_dgram;
+    snap_stream *streams = NULL; size_t nstreams = 0, capstreams = 0;
+    snap_dgram *dgrams = NULL; size_t ndgrams = 0, capdgrams = 0;
+    pthread_mutex_lock(&sv->tab_mu);
+    for (srv_session *ss = sv->sessions; ss; ss = ss->next) {
+        uint64_t down_rx = __atomic_load_n(&ss->dgram_down_rx, __ATOMIC_RELAXED);
+        uint64_t down_unknown = __atomic_load_n(&ss->dgram_down_unknown, __ATOMIC_RELAXED);
+        uint64_t down_queued = __atomic_load_n(&ss->dgram_down_queued, __ATOMIC_RELAXED);
+        uint64_t down_to_client = __atomic_load_n(&ss->dgram_down_to_client, __ATOMIC_RELAXED);
+        uint64_t down_dropped = __atomic_load_n(&ss->dgram_down_dropped, __ATOMIC_RELAXED);
+        uint64_t blocked = 0, rate_e = 0, rate_f = 0;
+        dnstt_udp_rate_stats(&ss->egress_rate, &blocked, &rate_e);
+        dnstt_udp_rate_stats(&ss->frag_rate, NULL, &rate_f);
+        uint64_t rate = rate_e + rate_f;
+        /* blocked/rate relay saja (tanpa kueri datagram) juga
+         * harus masuk log server. */
+        if ((ss->dgram_q > 0 || blocked > 0 || rate > 0)
+            && (ss->dgram_q != ss->dgram_rep_q || ss->dgram_frag != ss->dgram_rep_frag
+                || ss->dgram_sent != ss->dgram_rep_sent || ss->dgram_qfull != ss->dgram_rep_qfull
+                || down_rx != ss->dgram_rep_down_rx
+                || down_unknown != ss->dgram_rep_down_unknown
+                || down_queued != ss->dgram_rep_down_queued
+                || down_to_client != ss->dgram_rep_down_to_client
+                || down_dropped != ss->dgram_rep_down_dropped
+                || blocked != ss->dgram_rep_blocked
+                || rate != ss->dgram_rep_rate)) {
+            if (ndgrams == capdgrams) {
+                size_t nc = capdgrams ? capdgrams * 2 : 8;
+                snap_dgram *nb = realloc(dgrams, nc * sizeof *nb);
+                if (!nb) break;
+                dgrams = nb; capdgrams = nc;
+            }
+            dgrams[ndgrams].conv = ss->conv;
+            dgrams[ndgrams].q = ss->dgram_q; dgrams[ndgrams].frag = ss->dgram_frag;
+            dgrams[ndgrams].sent = ss->dgram_sent; dgrams[ndgrams].qfull = ss->dgram_qfull;
+            dgrams[ndgrams].down_rx = down_rx;
+            dgrams[ndgrams].down_unknown = down_unknown;
+            dgrams[ndgrams].down_queued = down_queued;
+            dgrams[ndgrams].down_to_client = down_to_client;
+            dgrams[ndgrams].down_dropped = down_dropped;
+            dgrams[ndgrams].blocked = blocked;
+            dgrams[ndgrams].rate = rate;
+            ndgrams++;
+            ss->dgram_rep_q = ss->dgram_q; ss->dgram_rep_frag = ss->dgram_frag;
+            ss->dgram_rep_sent = ss->dgram_sent; ss->dgram_rep_qfull = ss->dgram_qfull;
+            ss->dgram_rep_down_rx = down_rx;
+            ss->dgram_rep_down_unknown = down_unknown;
+            ss->dgram_rep_down_queued = down_queued;
+            ss->dgram_rep_down_to_client = down_to_client;
+            ss->dgram_rep_down_dropped = down_dropped;
+            ss->dgram_rep_blocked = blocked;
+            ss->dgram_rep_rate = rate;
+        }
+        if (!ss->streams) continue;
+        uint32_t unacked = 0, retrans = 0;
+        dnstt_kcp_stream_stats(ss->ks, &unacked, &retrans);
+        for (stream_stats *st = ss->streams; st; st = st->next) {
+            uint64_t up = __atomic_load_n(&st->up, __ATOMIC_RELAXED);
+            uint64_t down = __atomic_load_n(&st->down, __ATOMIC_RELAXED);
+            if (up == st->rep_up && down == st->rep_down) continue;
+            st->rep_up = up; st->rep_down = down;
+            if (nstreams == capstreams) {
+                size_t nc = capstreams ? capstreams * 2 : 16;
+                snap_stream *nb = realloc(streams, nc * sizeof *nb);
+                if (!nb) break;
+                streams = nb; capstreams = nc;
+            }
+            streams[nstreams].conv = st->conv; streams[nstreams].sid = st->sid;
+            streams[nstreams].unacked = unacked; streams[nstreams].retrans = retrans;
+            streams[nstreams].up = up; streams[nstreams].down = down;
+            nstreams++;
+        }
+    }
+    pthread_mutex_unlock(&sv->tab_mu);
+    for (size_t i = 0; i < ndgrams; i++)
+        srv_log("datagram sesi %08x: kueri %llu, fragmen %llu, terkirim %llu, antre-penuh %llu, "
+                "balasan %llu, tak-dikenal %llu, antre %llu, ke-client %llu, buang %llu, "
+                "blokir %llu, batas %llu",
+                dgrams[i].conv, (unsigned long long)dgrams[i].q,
+                (unsigned long long)dgrams[i].frag,
+                (unsigned long long)dgrams[i].sent,
+                (unsigned long long)dgrams[i].qfull,
+                (unsigned long long)dgrams[i].down_rx,
+                (unsigned long long)dgrams[i].down_unknown,
+                (unsigned long long)dgrams[i].down_queued,
+                (unsigned long long)dgrams[i].down_to_client,
+                (unsigned long long)dgrams[i].down_dropped,
+                (unsigned long long)dgrams[i].blocked,
+                (unsigned long long)dgrams[i].rate);
+    for (size_t i = 0; i < nstreams; i++)
+        srv_log("stream %08x:%u hidup: naik %llu B, turun %llu B (kcp unacked %u, retrans %u)",
+                streams[i].conv, streams[i].sid,
+                (unsigned long long)streams[i].up, (unsigned long long)streams[i].down,
+                streams[i].unacked, streams[i].retrans);
+    free(dgrams); free(streams);
+    uint64_t dk = __atomic_load_n(&sv->drop_kcp_queue, __ATOMIC_RELAXED);
+    uint64_t dr = __atomic_load_n(&sv->drop_record_queue, __ATOMIC_RELAXED);
+    if (dk != sv->drop_rep_kcp || dr != sv->drop_rep_record) {
+        sv->drop_rep_kcp = dk; sv->drop_rep_record = dr;
+        srv_log("antrean buang: kcp %llu, record %llu (total sejak start)",
+                (unsigned long long)dk, (unsigned long long)dr);
+    }
+}
+static void *reaper_main(void *arg) {
+    dnstt_server *sv = arg;
+    uint32_t last_snap_ms = dnstt_now_ms();
+    while (!sv->dead) {
+        for (int i = 0; i < 100 && !sv->dead; i++) {
+            struct timespec ts = { 0, 200 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+            uint32_t now = dnstt_now_ms();
+            if ((int32_t)(now - last_snap_ms) >= 10000) {
+                last_snap_ms = now;
+                snapshot_streams(sv);
+            }
+        }
+        uint32_t now = dnstt_now_ms();
+        pthread_mutex_lock(&sv->tab_mu);
+        srv_session *victims = NULL;
+        srv_session **pp = &sv->sessions;
+        while (*pp) {
+            srv_session *ss = *pp;
+            if (!ss->dying
+                && ((uint32_t)(now - ss->last_seen_ms) > SESSION_TIMEOUT_MS
+                    || (!ss->hs_done && (uint32_t)(now - ss->created_ms) > HANDSHAKE_TIMEOUT_MS + 5000))) {
+                *pp = ss->next; ss->in_table = 0; ss->dying = 1;
+                ss->next = victims; victims = ss;
+            } else pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&sv->tab_mu);
+        while (victims) {
+            srv_session *ss = victims; victims = ss->next;
+            srv_log("session %08x timeout, ditutup", ss->conv);
+            session_kill(sv, ss);   /* membangunkan thread sesi; ia membebaskan ss */
+        }
+    }
+    return NULL;
+}
+
+dnstt_server *dnstt_server_new(const dnstt_server_transport *tp, const char *domain,
+                               const uint8_t privkey[32], const char *upstream,
+                               dnstt_mode mode, int max_udp) {
+    dnstt_server *sv = calloc(1, sizeof *sv);
+    if (!sv) return NULL;
+    sv->tp = *tp;
+    snprintf(sv->domain, sizeof sv->domain, "%s", domain);
+    memcpy(sv->privkey, privkey, 32);
+    snprintf(sv->upstream, sizeof sv->upstream, "%s", upstream);
+    sv->mode = mode;
+    sv->max_udp = max_udp;
+    pthread_mutex_init(&sv->tab_mu, NULL);
+    pthread_mutex_init(&sv->dq_mu, NULL);
+    pthread_mutex_init(&sv->dg_mu, NULL);
+    pthread_mutex_init(&sv->rq_mu, NULL);
+    if (pthread_create(&sv->send_thread, NULL, send_main, sv) != 0) { free(sv); return NULL; }
+    if (pthread_create(&sv->reaper_thread, NULL, reaper_main, sv) != 0) { sv->dead = 1; pthread_join(sv->send_thread, NULL); free(sv); return NULL; }
+    return sv;
+}
+
+void dnstt_server_set_udp_factory(dnstt_server *sv,
+                                  dnstt_udp_transport_factory factory,
+                                  void *factory_ctx) {
+    sv->udp_factory = factory;
+    sv->udp_factory_ctx = factory_ctx;
+}
+
+int dnstt_server_dgram_down_stats(dnstt_server *sv, const uint8_t cid[8],
+                                  uint64_t *rx_out, uint64_t *unknown_out,
+                                  uint64_t *queued_out, uint64_t *to_client_out,
+                                  uint64_t *dropped_out) {
+    if (!sv || !cid) return -1;
+    int found = -1;
+    pthread_mutex_lock(&sv->tab_mu);
+    for (srv_session *ss = sv->sessions; ss; ss = ss->next) {
+        if (memcmp(ss->cid, cid, 8) == 0 && ss->dgram_ready) {
+            if (rx_out) *rx_out = __atomic_load_n(&ss->dgram_down_rx, __ATOMIC_RELAXED);
+            if (unknown_out) *unknown_out = __atomic_load_n(&ss->dgram_down_unknown, __ATOMIC_RELAXED);
+            if (queued_out) *queued_out = __atomic_load_n(&ss->dgram_down_queued, __ATOMIC_RELAXED);
+            if (to_client_out) *to_client_out = __atomic_load_n(&ss->dgram_down_to_client, __ATOMIC_RELAXED);
+            if (dropped_out) *dropped_out = __atomic_load_n(&ss->dgram_down_dropped, __ATOMIC_RELAXED);
+            found = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sv->tab_mu);
+    return found;
+}
+
+/* Penghitung egress datagram satu sesi (log server / tes):
+ * datagram utuh terkirim ke tujuan, tujuan terblokir dibuang
+ * (datagram + relay), dibuang rate-limit (datagram utuh/byte +
+ * fragmen + relay). Pointer keluaran boleh NULL. */
+int dnstt_server_dgram_egress_stats(dnstt_server *sv, const uint8_t cid[8],
+                                    uint64_t *sent_out,
+                                    uint64_t *blocked_out,
+                                    uint64_t *rate_out) {
+    if (!sv || !cid) return -1;
+    int found = -1;
+    pthread_mutex_lock(&sv->tab_mu);
+    for (srv_session *ss = sv->sessions; ss; ss = ss->next) {
+        if (memcmp(ss->cid, cid, 8) == 0 && ss->dgram_ready) {
+            uint64_t blocked = 0, rate_e = 0, rate_f = 0;
+            dnstt_udp_rate_stats(&ss->egress_rate, &blocked, &rate_e);
+            dnstt_udp_rate_stats(&ss->frag_rate, NULL, &rate_f);
+            if (sent_out) *sent_out = ss->dgram_sent;
+            if (blocked_out) *blocked_out = blocked;
+            if (rate_out) *rate_out = rate_e + rate_f;
+            found = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sv->tab_mu);
+    return found;
+}
+
+void dnstt_server_free(dnstt_server *sv) {
+    if (!sv) return;
+    sv->dead = 1;
+    pthread_join(sv->send_thread, NULL);
+    pthread_join(sv->reaper_thread, NULL);
+    /* bunuh semua sesi (thread sesi membebaskan dirinya) */
+    for (;;) {
+        pthread_mutex_lock(&sv->tab_mu);
+        srv_session *ss = sv->sessions;
+        pthread_mutex_unlock(&sv->tab_mu);
+        if (!ss) break;
+        session_kill(sv, ss);
+        struct timespec ts = { 0, 20 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    /* Semua thread server sudah mati & sesi dibunuh: bebaskan antrean
+     * downstream + record sisa (versi lama bocor semuanya di sini). */
+    while (sv->queues) {
+        cid_queue *q = sv->queues; sv->queues = q->next;
+        while (q->head) { pkt_node *n = q->head; q->head = n->next; free(n->data); free(n); }
+        free(q->stash); free(q);
+    }
+    /* Antrean downstream datagram (di bawah dg_mu — thread penerima
+     * sudah mati bersama sesi, tapi purge trampoline bisa saja masih
+     * berjalan; kunci menjaga keduanya tetap serial). */
+    pthread_mutex_lock(&sv->dg_mu);
+    while (sv->dgram_queues) {
+        dgram_queue *q = sv->dgram_queues; sv->dgram_queues = q->next;
+        while (q->head) { dgram_node *n = q->head; q->head = n->next; free(n->data); free(n); }
+        free(q->stash); free(q);
+    }
+    pthread_mutex_unlock(&sv->dg_mu);
+    while (sv->rq_head) { record *r = sv->rq_head; sv->rq_head = r->next; free(r); }
+    pthread_mutex_destroy(&sv->tab_mu);
+    pthread_mutex_destroy(&sv->dq_mu);
+    pthread_mutex_destroy(&sv->dg_mu);
+    pthread_mutex_destroy(&sv->rq_mu);
+    free(sv);
+}
