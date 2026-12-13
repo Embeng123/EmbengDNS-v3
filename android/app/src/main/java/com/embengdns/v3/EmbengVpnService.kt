@@ -399,7 +399,7 @@ class EmbengVpnService : VpnService() {
         if (r.isEmpty()) return dns
         // v3: jalur transport khusus — mesin diarahkan ke proxy
         // lokal; proxy yang meneruskan + fallback UDP 8.8.8.8.
-        if (r.equals("doq", ignoreCase = true)) return "127.0.0.1:18082"
+        if (r.equals("doq", ignoreCase = true) || r.equals("doh3", ignoreCase = true)) return "127.0.0.1:18082"
         if (r.equals("auto", ignoreCase = true)) {
             val list = detectOperatorDnsList()
             if (list.isEmpty()) {
@@ -461,7 +461,7 @@ class EmbengVpnService : VpnService() {
             // tidak kena TUN lama) — bukan sekali di onStartCommand.
             val queryTarget = resolveQueryTarget(resolverRaw, dns, dnsInternet, attempt)
             val connected = try {
-                connectOnce(dns, domain, pubkey, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, q)
+                connectOnce(dns, domain, pubkey, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, q, resolverRaw)
             } catch (_: Exception) {
                 TunnelLog.add("Gagal menyambung.")
                 false
@@ -648,7 +648,7 @@ class EmbengVpnService : VpnService() {
     }
 
     /** Satu kali percobaan menyambung penuh. true = tunnel + terowongan + server lokal naik. */
-    private fun connectOnce(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, queryTarget: String, gen: Int, edns: Int, usocks: Int, window: Int, q: String?): Boolean {
+    private fun connectOnce(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, queryTarget: String, gen: Int, edns: Int, usocks: Int, window: Int, q: String?, resolverRaw: String = ""): Boolean {
             // 1) VPN (TUN) DULUAN — sebelum mesin C / terowongan.
             // Ikon kunci VPN langsung muncul begitu pengguna menekan konek
             // (ala v2rayNG), bukan baru setelah tunnel jadi. Selama server
@@ -721,7 +721,15 @@ class EmbengVpnService : VpnService() {
             // queryTarget menunjuk proxy lokal (pilihan DoQ).
             if (queryTarget == "127.0.0.1:18082") {
                 try { doqByGen.remove(gen)?.stop() } catch (_: Exception) {}
-                val proxy = DoqProxy(KwikDoqClient())
+                // DoH3: utama HTTP/3, gagal per kueri jatuh ke DoQ,
+                // lalu proxy sendiri fallback UDP biasa.
+                val client: DoqClient =
+                    if (resolverRaw.trim().equals("doh3", ignoreCase = true)) {
+                        FallbackDnsClient(Doh3Client(), KwikDoqClient())
+                    } else {
+                        KwikDoqClient()
+                    }
+                val proxy = DoqProxy(client)
                 if (proxy.start()) doqByGen[gen] = proxy
             }
             TunnelLog.add("Memulai EmbengDNS…")

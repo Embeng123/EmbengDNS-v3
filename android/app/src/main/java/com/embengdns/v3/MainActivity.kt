@@ -188,7 +188,7 @@ class MainActivity : AppCompatActivity() {
     // &resolver= lama tetap terbaca. Kosong/tidak ada = DNS operator (auto).
     // Label "Auto (DNS operator)" dipilih supaya cocok dengan link akun
     // (resolver=auto).
-    private val resolverNames = arrayOf("Auto (DNS operator)", "1.1.1.1", "8.8.8.8", "DoQ", "Manual")
+    private val resolverNames = arrayOf("Auto (DNS operator)", "1.1.1.1", "8.8.8.8", "DoQ", "DoH3", "Manual")
 
     /** Tampilkan pilihan resolver sesuai nilai tersimpan ("auto"/"1.1.1.1"/"8.8.8.8"/custom/kosong).
      *  Nilai custom -> dropdown "Manual" + kolom ketik diisi + ditampilkan. */
@@ -215,9 +215,14 @@ class MainActivity : AppCompatActivity() {
                     ?: etResolver.setText(resolverNames[3])
                 layoutResolverManual.visibility = View.GONE
             }
-            else -> {
+            v.equals("doh3", ignoreCase = true) -> {
                 (etResolver as? AutoCompleteTextView)?.setText(resolverNames[4], false)
                     ?: etResolver.setText(resolverNames[4])
+                layoutResolverManual.visibility = View.GONE
+            }
+            else -> {
+                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[5], false)
+                    ?: etResolver.setText(resolverNames[5])
                 etResolverManual.setText(v)
                 layoutResolverManual.visibility = View.VISIBLE
             }
@@ -234,7 +239,8 @@ class MainActivity : AppCompatActivity() {
             resolverNames[1] -> "1.1.1.1"
             resolverNames[2] -> "8.8.8.8"
             resolverNames[3] -> "doq"
-            resolverNames[4] -> etResolverManual.text.toString().trim().ifEmpty { "auto" }
+            resolverNames[4] -> "doh3"
+            resolverNames[5] -> etResolverManual.text.toString().trim().ifEmpty { "auto" }
             else -> if (sel.isEmpty()) "auto" else sel
         }
     }
@@ -694,7 +700,7 @@ class MainActivity : AppCompatActivity() {
         (etOperator as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(operatorNames))
         // Kolom ketik IP DNS hanya muncul kalau "Manual" dipilih (indeks 3).
         (etResolver as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
-            layoutResolverManual.visibility = if (pos == 4) View.VISIBLE else View.GONE
+            layoutResolverManual.visibility = if (pos == 5) View.VISIBLE else View.GONE
         }
         tvPing = findViewById(R.id.tvPing)
         // Samakan warna lingkaran + cincin dengan keadaan awal.
