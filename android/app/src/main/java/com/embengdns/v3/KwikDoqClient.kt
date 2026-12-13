@@ -79,7 +79,7 @@ class KwikDoqClient(
                 val input = stream.inputStream
                 DoqFraming.readFramed { b, off, len -> input.read(b, off, len) }
             } catch (_: Exception) {
-                try { stream.abortReading() } catch (_: Exception) {}
+                try { stream.abortReading(0L) } catch (_: Exception) {}
                 null
             }
         }
