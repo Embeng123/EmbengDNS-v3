@@ -42,6 +42,7 @@ class EmbengVpnService : VpnService() {
         const val EXTRA_EDNS = "edns"
         const val EXTRA_USOCKS = "usocks"
         const val EXTRA_WINDOW = "window"
+        const val EXTRA_MODEJALUR = "modejalur"
         const val EXTRA_DNS_INTERNET = "dns_internet"
         const val EXTRA_Q = "q"
         const val EMBENG_LOCAL_PORT = 18080
@@ -296,6 +297,10 @@ class EmbengVpnService : VpnService() {
                 // Ngegas). Divalidasi sekali di sini — lihat
                 // effectiveWindow.
                 val window = effectiveWindow(intent.getStringExtra(EXTRA_WINDOW) ?: "")
+                // Mode jalur (tunnel paralel) dari pilihan Profiles
+                // (Standar/Sedang/Agresif). Divalidasi sekali di sini
+                // — lihat effectiveTunnels.
+                val tunnels = effectiveTunnels(intent.getStringExtra(EXTRA_MODEJALUR) ?: "")
                 // Query pendamping berkala mesin C: EXTRA_Q berisi
                 // domain hasil pemetaan operator dari MainActivity.
                 // Absen (pemanggil lama) = tanpa flag = bawaan mesin
@@ -315,7 +320,7 @@ class EmbengVpnService : VpnService() {
                     }
                     tunnelThread = Thread.currentThread()
                     try {
-                        runTunnel(dns, domain, pubkey, mode, dnsInternet, resolverRaw, edns, usocks, window, q)
+                        runTunnel(dns, domain, pubkey, mode, dnsInternet, resolverRaw, edns, usocks, window, tunnels, q)
                     } finally {
                         if (tunnelThread === Thread.currentThread()) tunnelThread = null
                     }
@@ -382,6 +387,20 @@ class EmbengVpnService : VpnService() {
         }
 
     /**
+     * Mode jalur efektif dari pilihan Profiles: "sedang" dan
+     * "agresif" diteruskan ke mesin sebagai jumlah tunnel paralel;
+     * "standar", kosong, dan nilai lain berarti bawaan mesin
+     * (tanpa flag). Sekali per START. Angka di balik pilihan
+     * tidak ditulis ke log.
+     */
+    private fun effectiveTunnels(raw: String): Int =
+        when (raw.trim().lowercase()) {
+            "sedang" -> 3
+            "agresif" -> 4
+            else -> 0
+        }
+
+    /**
      * Tujuan query DNS mesin embengdns (ala qtun "resolver"):
      * - kosong -> langsung ke server (perilaku lama);
      * - "auto" -> DNS operator dari jaringan HP saat ini, dirotasi
@@ -439,7 +458,7 @@ class EmbengVpnService : VpnService() {
      * (>= 30 detik sejak benar-benar terhubung), jeda kembali ke
      * lantai.
      */
-    private fun runTunnel(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolverRaw: String, edns: Int, usocks: Int, window: Int, q: String?) {
+    private fun runTunnel(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolverRaw: String, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?) {
         // Generasi thread ini: semua cek loop + teardown memakai myGen —
         // begitu generasi berganti (START baru), thread ini keluar
         // tanpa menyentuh sumber daya generasi baru.
@@ -461,7 +480,7 @@ class EmbengVpnService : VpnService() {
             // tidak kena TUN lama) — bukan sekali di onStartCommand.
             val queryTarget = resolveQueryTarget(resolverRaw, dns, dnsInternet, attempt)
             val connected = try {
-                connectOnce(dns, domain, pubkey, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, q, resolverRaw)
+                connectOnce(dns, domain, pubkey, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, tunnels, q, resolverRaw)
             } catch (_: Exception) {
                 TunnelLog.add("Gagal menyambung.")
                 false
@@ -648,7 +667,7 @@ class EmbengVpnService : VpnService() {
     }
 
     /** Satu kali percobaan menyambung penuh. true = tunnel + terowongan + server lokal naik. */
-    private fun connectOnce(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, queryTarget: String, gen: Int, edns: Int, usocks: Int, window: Int, q: String?, resolverRaw: String = ""): Boolean {
+    private fun connectOnce(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, queryTarget: String, gen: Int, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?, resolverRaw: String = ""): Boolean {
             // 1) VPN (TUN) DULUAN — sebelum mesin C / terowongan.
             // Ikon kunci VPN langsung muncul begitu pengguna menekan konek
             // (ala v2rayNG), bukan baru setelah tunnel jadi. Selama server
@@ -745,6 +764,10 @@ class EmbengVpnService : VpnService() {
             // (bawaan mesin, tanpa flag). Log tetap ringkas: tanpa
             // label atau angka jendela.
             if (window != 0) { cmd.add("-w"); cmd.add(window.toString()) }
+            // Mode jalur — hanya diteruskan bila bukan Standar
+            // (bawaan mesin, tanpa flag). Log tetap ringkas: tanpa
+            // label atau angka tunnel.
+            if (tunnels != 0) { cmd.add("-t"); cmd.add(tunnels.toString()) }
             // Query pendamping berkala: domain datang dari pemetaan
             // operator di MainActivity (disusun dari char array di
             // sana supaya tidak tampil sebagai string utuh di DEX).

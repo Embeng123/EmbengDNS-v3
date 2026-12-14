@@ -59,6 +59,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etMode: EditText
     private lateinit var etEdns: EditText
     private lateinit var etJalur: EditText
+    private lateinit var etModeJalur: EditText
     private lateinit var etJendela: EditText
     private lateinit var etOperator: EditText
     private lateinit var swPendamping: MaterialSwitch
@@ -117,6 +118,12 @@ class MainActivity : AppCompatActivity() {
     // mengikuti pola usocksValue. Angka tampil di label pilihan,
     // tapi tidak ikut nilai tersimpan/link/log.
     private var windowValue = ""
+    // Mode jalur (tunnel paralel) tampil di Profiles sebagai pilihan
+    // netral Standar/Sedang/Agresif, tanpa angka. "" = Standar
+    // (bawaan mesin, perilaku sekarang), "sedang"/"agresif" pilihan
+    // di atasnya. Disimpan per akun + pref datar, mengikuti pola
+    // windowValue. Tidak ikut link hasil bagikan.
+    private var modeJalurValue = ""
     // Pilihan Operator di Profiles: "" = Otomatis (deteksi nama
     // operator SIM/jaringan saat menyambung), nilai lain = pilihan
     // manual yang menimpa deteksi. Saklar Query pendamping terpisah
@@ -263,6 +270,24 @@ class MainActivity : AppCompatActivity() {
         return if (idx >= 0) jalurValues[idx] else "1"
     }
 
+    // Pilihan Mode jalur — tunnel paralel, label netral saja tanpa
+    // angka. Yang disimpan: Standar = "" (bawaan mesin), Sedang =
+    // "sedang", Agresif = "agresif". Nilai kosong atau tidak dikenal
+    // tampil sebagai Standar.
+    private val modeJalurNames = arrayOf("Standar", "Sedang", "Agresif")
+    private val modeJalurValues = arrayOf("", "sedang", "agresif")
+
+    private fun setModeJalurField(value: String) {
+        val idx = modeJalurValues.indexOf(normalizeModeJalur(value))
+        val disp = if (idx >= 0) modeJalurNames[idx] else modeJalurNames[0]
+        (etModeJalur as? AutoCompleteTextView)?.setText(disp, false) ?: etModeJalur.setText(disp)
+    }
+
+    private fun modeJalurFieldValue(): String {
+        val idx = modeJalurNames.indexOf(etModeJalur.text.toString().trim())
+        return if (idx >= 0) modeJalurValues[idx] else ""
+    }
+
     // Pilihan Jendela kirim — label sederhana untuk pemula, angka
     // jendelanya ditampilkan di pilihan. Yang disimpan tetap
     // netral: Standar = "" (bawaan), Cepat = "cepat", Ngegas =
@@ -324,6 +349,13 @@ class MainActivity : AppCompatActivity() {
      *  ikut link hasil bagikan. */
     private fun normalizeWindow(value: String): String =
         value.trim().lowercase().takeIf { it == "cepat" || it == "ngegas" } ?: ""
+
+    /** Normalkan nilai Mode jalur dari profil lama: hanya
+     *  "sedang"/"agresif" yang dipertahankan; kosong dan nilai lain
+     *  menjadi "" (Standar). Nilai ini tidak pernah ikut link hasil
+     *  bagikan. */
+    private fun normalizeModeJalur(value: String): String =
+        value.trim().lowercase().takeIf { it == "sedang" || it == "agresif" } ?: ""
 
 
     // Pilihan Operator — label apa adanya di Profiles. Yang disimpan
@@ -476,7 +508,8 @@ class MainActivity : AppCompatActivity() {
         val usocks: String = "",
         val operator: String = "",
         val pendamping: Boolean = false,
-        val window: String = ""
+        val window: String = "",
+        val modejalur: String = ""
     )
 
     private fun loadAccounts(): MutableList<Acct> {
@@ -506,7 +539,8 @@ class MainActivity : AppCompatActivity() {
                     normalizeUsocks(o.optString("usocks")),
                     if (operatorRaw == "off") "" else operatorRaw,
                     pendamping,
-                    normalizeWindow(o.optString("window"))
+                    normalizeWindow(o.optString("window")),
+                    normalizeModeJalur(o.optString("modejalur"))
                 ))
             }
         } catch (_: Exception) {}
@@ -526,6 +560,7 @@ class MainActivity : AppCompatActivity() {
                 put("operator", a.operator)
                 put("pendamping", a.pendamping)
                 put("window", normalizeWindow(a.window))
+                put("modejalur", normalizeModeJalur(a.modejalur))
             })
         }
         getSharedPreferences("embengdns", MODE_PRIVATE).edit()
@@ -546,6 +581,8 @@ class MainActivity : AppCompatActivity() {
         setJalurField(usocksValue)
         windowValue = normalizeWindow(a.window)
         setJendelaField(windowValue)
+        modeJalurValue = normalizeModeJalur(a.modejalur)
+        setModeJalurField(modeJalurValue)
         operatorValue = if (a.operator == "off") "" else a.operator
         setOperatorField(operatorValue)
         pendampingValue = a.pendamping && a.operator != "off"
@@ -688,6 +725,7 @@ class MainActivity : AppCompatActivity() {
         etMode = findViewById(R.id.etMode)
         etEdns = findViewById(R.id.etEdns)
         etJalur = findViewById(R.id.etJalur)
+        etModeJalur = findViewById(R.id.etModeJalur)
         etJendela = findViewById(R.id.etJendela)
         etOperator = findViewById(R.id.etOperator)
         swPendamping = findViewById(R.id.swPendamping)
@@ -695,6 +733,7 @@ class MainActivity : AppCompatActivity() {
         (etMode as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(modeNames))
         (etResolver as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(resolverNames))
         (etJalur as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(jalurNames))
+        (etModeJalur as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(modeJalurNames))
         (etJendela as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(jendelaNames))
         (etEdns as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(ednsNames))
         (etOperator as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(operatorNames))
@@ -748,6 +787,8 @@ class MainActivity : AppCompatActivity() {
         setJalurField(usocksValue)
         windowValue = normalizeWindow(prefs.getString("window", "") ?: "")
         setJendelaField(windowValue)
+        modeJalurValue = normalizeModeJalur(prefs.getString("modejalur", "") ?: "")
+        setModeJalurField(modeJalurValue)
         val operatorRaw = prefs.getString("operator", "") ?: ""
         operatorValue = if (operatorRaw == "off") "" else operatorRaw
         setOperatorField(operatorValue)
@@ -788,7 +829,7 @@ class MainActivity : AppCompatActivity() {
                 modeDisplayToCode(etMode.text.toString()),
                 etDnsInternet.text.toString().trim(),
                 resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
-                windowValue
+                windowValue, modeJalurValue
             ))
             saveAccounts()
         }
@@ -828,6 +869,7 @@ class MainActivity : AppCompatActivity() {
             ednsValue = ednsFieldValue()
             usocksValue = jalurFieldValue()
             windowValue = jendelaFieldValue()
+            modeJalurValue = modeJalurFieldValue()
             operatorValue = operatorFieldValue()
             pendampingValue = swPendamping.isChecked
             if (dns.isEmpty() || domain.isEmpty() || pubkey.length != 64) {
@@ -836,7 +878,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val pidx = applyAccountNameFromField()
-            saveFields(dns, domain, pubkey, mode, dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue, windowValue)
+            saveFields(dns, domain, pubkey, mode, dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue, windowValue, modeJalurValue)
             // Tulis balik isian (termasuk nama + resolver + DNS
             // internet yang diedit manual) ke profil aktif, supaya
             // tidak hilang saat buka aplikasi lagi / ketuk profil.
@@ -846,7 +888,7 @@ class MainActivity : AppCompatActivity() {
                 accounts[pidx] = Acct(
                     accountName, dns, domain, pubkey, mode,
                     dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue,
-                    windowValue
+                    windowValue, modeJalurValue
                 )
                 saveAccounts()
             }
@@ -859,7 +901,7 @@ class MainActivity : AppCompatActivity() {
                 btnConnect.isEnabled = false
                 return@setOnClickListener
             }
-            startTunnel(dns, domain, pubkey, mode, dnsInternet, resolver, ednsValue, usocksValue, windowValue)
+            startTunnel(dns, domain, pubkey, mode, dnsInternet, resolver, ednsValue, usocksValue, windowValue, modeJalurValue)
         }
     }
 
@@ -979,6 +1021,7 @@ class MainActivity : AppCompatActivity() {
         ednsValue = ednsFieldValue()
         usocksValue = jalurFieldValue()
         windowValue = jendelaFieldValue()
+        modeJalurValue = modeJalurFieldValue()
         operatorValue = operatorFieldValue()
         pendampingValue = swPendamping.isChecked
         etDns.setText(dns)
@@ -986,12 +1029,12 @@ class MainActivity : AppCompatActivity() {
         etPubkey.setText(pubkey)
         val pidx = applyAccountNameFromField()
         saveFields(dns, domain, pubkey, mode, dnsInternet, resolver,
-            ednsValue, usocksValue, operatorValue, pendampingValue, windowValue)
+            ednsValue, usocksValue, operatorValue, pendampingValue, windowValue, modeJalurValue)
         if (pidx >= 0) {
             accounts[pidx] = Acct(
                 accountName, dns, domain, pubkey, mode,
                 dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue,
-                windowValue
+                windowValue, modeJalurValue
             )
             saveAccounts()
             refreshProfiles()
@@ -999,7 +1042,7 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Tersimpan", Toast.LENGTH_SHORT).show()
     }
 
-    private fun saveFields(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", operator: String = "", pendamping: Boolean = false, window: String = "") {
+    private fun saveFields(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", operator: String = "", pendamping: Boolean = false, window: String = "", modejalur: String = "") {
         getSharedPreferences("embengdns", MODE_PRIVATE).edit()
             .putString("dns", dns).putString("domain", domain).putString("pubkey", pubkey)
             .putString("mode", mode)
@@ -1010,6 +1053,7 @@ class MainActivity : AppCompatActivity() {
             .putString("operator", operator)
             .putBoolean("pendamping", pendamping)
             .putString("window", normalizeWindow(window))
+            .putString("modejalur", normalizeModeJalur(modejalur))
             .putString("account_name", accountName).apply()
     }
 
@@ -1079,6 +1123,8 @@ class MainActivity : AppCompatActivity() {
         setOperatorField(operatorValue)
         pendampingValue = false
         swPendamping.isChecked = false
+        modeJalurValue = ""
+        setModeJalurField(modeJalurValue)
         // Nama dari link (#Nama) mengisi kolom Nama akun; link
         // tanpa nama memakai bawaan netral, bukan nama profil lama.
         accountName = found["name"]?.trim()?.ifEmpty { "Embeng" } ?: "Embeng"
@@ -1087,7 +1133,7 @@ class MainActivity : AppCompatActivity() {
             etDns.text.toString().trim(), etDomain.text.toString().trim(),
             etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
             etDnsInternet.text.toString().trim(), resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
-            windowValue
+            windowValue, modeJalurValue
         )
         // Simpan sebagai akun tersimpan (maks 5; nama sama = timpa, baru
         // ke-6 = buang yang paling lama), lalu jadikan akun aktif.
@@ -1097,7 +1143,7 @@ class MainActivity : AppCompatActivity() {
             etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
             etDnsInternet.text.toString().trim(),
             resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
-            windowValue
+            windowValue, modeJalurValue
         )
         val idx = accounts.indexOfFirst { it.name == acct.name }
         if (idx >= 0) accounts[idx] = acct else {
@@ -1217,7 +1263,7 @@ class MainActivity : AppCompatActivity() {
                 etDns.text.toString().trim(), etDomain.text.toString().trim(),
                 etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
                 etDnsInternet.text.toString().trim(), resolverFieldValue(), ednsValue, usocksValue,
-                windowValue
+                windowValue, modeJalurValue
             )
         } else if (requestCode == 100 && pendingStart) {
             pendingStart = false
@@ -1315,7 +1361,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun startTunnel(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", window: String = "") {
+    private fun startTunnel(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", window: String = "", modejalur: String = "") {
         val intent = Intent(this, EmbengVpnService::class.java).apply {
             action = EmbengVpnService.ACTION_START
             putExtra(EmbengVpnService.EXTRA_DNS, dns)
@@ -1327,6 +1373,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(EmbengVpnService.EXTRA_EDNS, edns)
             putExtra(EmbengVpnService.EXTRA_USOCKS, usocks)
             putExtra(EmbengVpnService.EXTRA_WINDOW, normalizeWindow(window))
+            putExtra(EmbengVpnService.EXTRA_MODEJALUR, normalizeModeJalur(modejalur))
             putExtra(EmbengVpnService.EXTRA_Q, operatorDomain())
         }
         lastStartTunnelMs = System.currentTimeMillis()
