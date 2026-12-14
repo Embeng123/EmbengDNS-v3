@@ -589,6 +589,39 @@
                     android:text="Jumlah socket UDP sekaligus. Makin banyak makin ngebut, tapi lebih boros baterai dan kuota. Di jalur ketat bisa gampang putus."
                     android:textColor="@color/embeng_text_muted"
                     android:textSize="13sp" />
+                <com.google.android.material.textfield.TextInputLayout
+                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    app:boxBackgroundColor="@color/embeng_surface_inset"
+                    app:boxCornerRadiusBottomEnd="16dp"
+                    app:boxCornerRadiusBottomStart="16dp"
+                    app:boxCornerRadiusTopEnd="16dp"
+                    app:boxCornerRadiusTopStart="16dp"
+                    app:endIconTint="@color/embeng_accent">
+
+                    <com.google.android.material.textfield.MaterialAutoCompleteTextView
+                        android:id="@+id/etModeJalur"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:hint="Mode jalur"
+                        android:inputType="none"
+                        android:minHeight="56dp"
+                        android:textColor="@color/embeng_text_primary"
+                        android:textColorHint="@color/embeng_text_muted"
+                        android:textSize="16sp" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp"
+                    android:text="Tunnel paralel. Makin agresif makin ngebut di jalur longgar, tapi lebih boros baterai dan kuota. Di jalur ketat bisa gampang putus. Standar paling aman."
+                    android:textColor="@color/embeng_text_muted"
+                    android:textSize="13sp" />
 
                 <com.google.android.material.textfield.TextInputLayout
                     style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
