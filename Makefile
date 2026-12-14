@@ -25,7 +25,7 @@ NOISE_SRCS = \
 	$(NC)/src/crypto/aes/rijndael-alg-fst.c $(NC)/src/crypto/chacha/chacha.c $(NC)/src/crypto/donna/poly1305-donna.c \
 	$(NC)/src/crypto/ghash/ghash.c $(NC)/src/crypto/sha2/sha256.c $(NC)/src/crypto/sha2/sha512.c \
 	$(NC)/src/crypto/ed25519/ed25519.c
-SRC = src/base32.c src/dnstt_dns.c src/dnstt_dgram.c src/dgram_udp_io.c src/dnstt_kcp.c src/dnstt_kcp_stream.c src/dnstt_noise.c src/dnstt_smux.c src/dnstt_session.c src/dnstt_tunnels.c src/dnstt_udp_relay.c third_party/kcp/ikcp.c
+SRC = src/base32.c src/dnstt_dns.c src/dnstt_dgram.c src/dgram_udp_io.c src/dnstt_kcp.c src/dnstt_kcp_stream.c src/dnstt_noise.c src/dnstt_smux.c src/dnstt_session.c src/dnstt_tunnels.c src/dnstt_udp_relay.c src/pacer.c third_party/kcp/ikcp.c
 CLIENT_SRC = $(SRC) src/dnstt_decoy.c
 INC = -Isrc -Ithird_party/kcp -I$(NC)/include
 all: embengdns
