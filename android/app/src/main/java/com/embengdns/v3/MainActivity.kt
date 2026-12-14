@@ -55,7 +55,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etResolverManual: EditText
     private lateinit var layoutResolverManual: View
     private lateinit var etDomain: EditText
-    private lateinit var etPubkey: EditText
+    private lateinit var etPsk: EditText
     private lateinit var etMode: EditText
     private lateinit var etEdns: EditText
     private lateinit var etJalur: EditText
@@ -64,6 +64,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etOperator: EditText
     private lateinit var swPendamping: MaterialSwitch
     private lateinit var etDnsInternet: EditText
+    private lateinit var etAppMode: EditText
+    private lateinit var btnPickApps: Button
+    private lateinit var tvAppSummary: TextView
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
     private lateinit var scrollContent: ScrollView
@@ -75,6 +78,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var panelProfiles: View
     private lateinit var scrimProfiles: View
     private var profilesOpen = false
+    private lateinit var btnSettings: Button
+    private lateinit var btnCloseSettings: Button
+    private lateinit var panelSettings: View
+    private lateinit var scrimSettings: View
+    private var settingsOpen = false
     private var accounts = mutableListOf<Acct>()
     private val pingHandler = Handler(Looper.getMainLooper())
     private var pingRunnable: Runnable? = null
@@ -134,6 +142,14 @@ class MainActivity : AppCompatActivity() {
     // yang sudah tersimpan yang dapat membuatnya nyala.
     private var operatorValue = ""
     private var pendampingValue = false
+    // Whitelist aplikasi VPN (hemat bandwidth tunnel): "all" =
+    // semua aplikasi masuk VPN (bawaan), "selected" = hanya paket
+    // di allowedApps yang masuk VPN, sisanya internet biasa.
+    // Disimpan GLOBAL di HP (bukan per akun, bukan ikut link):
+    // pilihan aplikasi adalah urusan HP ini, ganti akun tidak
+    // boleh mengosongkannya.
+    private var appModeValue = "all"
+    private val allowedApps = mutableSetOf<String>()
 
     // QTYPE (record) ditampilkan sebagai nama DNS asli; yang disimpan
     // & dikirim ke mesin tetap kode teksnya. Dropdown hanya memajang
@@ -358,6 +374,117 @@ class MainActivity : AppCompatActivity() {
         value.trim().lowercase().takeIf { it == "sedang" || it == "agresif" } ?: ""
 
 
+    // Pilihan mode aplikasi — label sederhana. Yang disimpan:
+    // "all" / "selected".
+    private val appModeNames = arrayOf("Semua aplikasi", "Hanya aplikasi dipilih")
+    private val appModeValues = arrayOf("all", "selected")
+
+    private fun setAppModeField(value: String) {
+        val idx = appModeValues.indexOf(value.trim())
+        val disp = if (idx >= 0) appModeNames[idx] else appModeNames[0]
+        (etAppMode as? AutoCompleteTextView)?.setText(disp, false) ?: etAppMode.setText(disp)
+        refreshAppSummary()
+    }
+
+    private fun appModeFieldValue(): String {
+        val idx = appModeNames.indexOf(etAppMode.text.toString().trim())
+        return if (idx >= 0) appModeValues[idx] else "all"
+    }
+
+    private fun refreshAppSummary() {
+        if (!::tvAppSummary.isInitialized) return
+        val selected = (::etAppMode.isInitialized && appModeFieldValue() == "selected") ||
+            (!::etAppMode.isInitialized && appModeValue == "selected")
+        tvAppSummary.text = when {
+            !selected -> "Semua aplikasi memakai VPN."
+            allowedApps.isEmpty() -> "Belum ada aplikasi dipilih."
+            else -> "${allowedApps.size} aplikasi dipilih memakai VPN."
+        }
+        if (::btnPickApps.isInitialized) {
+            btnPickApps.text = if (allowedApps.isEmpty()) "PILIH APLIKASI"
+                else "PILIH APLIKASI (${allowedApps.size})"
+        }
+    }
+
+    /** Simpan whitelist global; dipanggil saat dialog pilihan
+     *  disimpan dan dari saveFields (SIMPAN / SAMBUNGKAN). */
+    private fun saveAppWhitelist() {
+        val arr = org.json.JSONArray()
+        for (pkg in allowedApps.sorted()) arr.put(pkg)
+        getSharedPreferences("embengdns", MODE_PRIVATE).edit()
+            .putString("app_mode", appModeValue)
+            .putString("allowed_apps_json", arr.toString()).apply()
+    }
+
+    private fun loadAppWhitelist() {
+        val prefs = getSharedPreferences("embengdns", MODE_PRIVATE)
+        appModeValue = if (prefs.getString("app_mode", "all") == "selected") "selected" else "all"
+        allowedApps.clear()
+        try {
+            val arr = org.json.JSONArray(prefs.getString("allowed_apps_json", "[]"))
+            for (i in 0 until arr.length()) {
+                val pkg = arr.optString(i).trim()
+                if (pkg.isNotEmpty() && pkg != packageName) allowedApps.add(pkg)
+            }
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Dialog pilih aplikasi: daftar aplikasi yang bisa dibuka dari
+     * launcher (queries MAIN/LAUNCHER di manifest, tanpa izin
+     * daftar-semua-aplikasi), aplikasi sendiri dikecualikan karena
+     * trafik mesin memang harus di luar TUN. Centang disimpan
+     * langsung saat SIMPAN dialog ditekan.
+     */
+    private fun showPickAppsDialog() {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val byPackage = linkedMapOf<String, String>()
+        try {
+            @Suppress("DEPRECATION")
+            for (info in packageManager.queryIntentActivities(launcher, 0)) {
+                val pkg = info.activityInfo?.packageName ?: continue
+                if (pkg == packageName) continue
+                if (pkg !in byPackage) {
+                    byPackage[pkg] = info.loadLabel(packageManager).toString()
+                        .ifEmpty { pkg }
+                }
+            }
+        } catch (_: Exception) {}
+        if (byPackage.isEmpty()) {
+            Toast.makeText(this, "Daftar aplikasi tidak terbaca", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val pkgs = byPackage.keys.sortedBy { byPackage[it]!!.lowercase() }
+        val labels = pkgs.map { byPackage[it]!! }.toTypedArray()
+        val checked = BooleanArray(pkgs.size) { pkgs[it] in allowedApps }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Aplikasi yang memakai VPN")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton("SIMPAN") { _, _ ->
+                allowedApps.clear()
+                for (i in pkgs.indices) if (checked[i]) allowedApps.add(pkgs[i])
+                // Memilih aplikasi berarti mode-nya memang hanya
+                // aplikasi dipilih; kosong dikembalikan ke semua
+                // supaya tidak ada keadaan "selected tapi kosong"
+                // yang membingungkan saat menyambung.
+                appModeValue = if (allowedApps.isEmpty()) "all" else "selected"
+                setAppModeField(appModeValue)
+                saveAppWhitelist()
+                refreshAppSummary()
+            }
+            .setNeutralButton("Kosongkan") { _, _ ->
+                allowedApps.clear()
+                appModeValue = "all"
+                setAppModeField(appModeValue)
+                saveAppWhitelist()
+                refreshAppSummary()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
     // Pilihan Operator — label apa adanya di Profiles. Yang disimpan
     // kode singkatnya; "" (Otomatis) adalah bawaan. Pilihan manual
     // menimpa deteksi otomatis nama operator SIM/jaringan.
@@ -501,7 +628,7 @@ class MainActivity : AppCompatActivity() {
      *  2026-12-09). Profil lama yang masih menyimpan "user"/"pass" tetap
      *  terbaca (kunci itu diabaikan, tidak dibaca lagi). */
     private data class Acct(
-        val name: String, val dns: String, val domain: String, val pubkey: String,
+        val name: String, val dns: String, val domain: String, val psk: String,
         val mode: String, val dnsInternet: String,
         val resolver: String = "",
         val edns: String = "",
@@ -534,7 +661,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 out.add(Acct(
                     o.optString("name"), o.optString("dns"), o.optString("domain"),
-                    o.optString("pubkey"), o.optString("mode"), o.optString("dns_internet"),
+                    o.optString("psk").ifEmpty { o.optString("pubkey") }, o.optString("mode"), o.optString("dns_internet"),
                     o.optString("resolver"), normalizeEdns(o.optString("edns")),
                     normalizeUsocks(o.optString("usocks")),
                     if (operatorRaw == "off") "" else operatorRaw,
@@ -552,7 +679,7 @@ class MainActivity : AppCompatActivity() {
         for (a in accounts) {
             arr.put(org.json.JSONObject().apply {
                 put("name", a.name); put("dns", a.dns); put("domain", a.domain)
-                put("pubkey", a.pubkey); put("mode", a.mode)
+                put("psk", a.psk); put("mode", a.mode)
                 put("dns_internet", a.dnsInternet)
                 put("resolver", a.resolver)
                 put("edns", normalizeEdns(a.edns))
@@ -573,7 +700,7 @@ class MainActivity : AppCompatActivity() {
         etDns.setText(a.dns)
         setResolverField(a.resolver)
         etDomain.setText(a.domain)
-        etPubkey.setText(a.pubkey)
+        etPsk.setText(a.psk)
         setModeField(a.mode)
         ednsValue = normalizeEdns(a.edns)
         setEdnsField(ednsValue)
@@ -610,8 +737,8 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(10) }
-                setPadding(dp(16), dp(14), dp(12), dp(14))
+                ).apply { bottomMargin = dp(12) }
+                setPadding(dp(18), dp(16), dp(12), dp(16))
                 isClickable = true
                 isFocusable = true
                 setBackgroundResource(
@@ -721,7 +848,7 @@ class MainActivity : AppCompatActivity() {
         etResolverManual = findViewById(R.id.etResolverManual)
         layoutResolverManual = findViewById(R.id.layoutResolverManual)
         etDomain = findViewById(R.id.etDomain)
-        etPubkey = findViewById(R.id.etPubkey)
+        etPsk = findViewById(R.id.etPsk)
         etMode = findViewById(R.id.etMode)
         etEdns = findViewById(R.id.etEdns)
         etJalur = findViewById(R.id.etJalur)
@@ -730,6 +857,9 @@ class MainActivity : AppCompatActivity() {
         etOperator = findViewById(R.id.etOperator)
         swPendamping = findViewById(R.id.swPendamping)
         etDnsInternet = findViewById(R.id.etDnsInternet)
+        etAppMode = findViewById(R.id.etAppMode)
+        btnPickApps = findViewById(R.id.btnPickApps)
+        tvAppSummary = findViewById(R.id.tvAppSummary)
         (etMode as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(modeNames))
         (etResolver as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(resolverNames))
         (etJalur as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(jalurNames))
@@ -737,6 +867,13 @@ class MainActivity : AppCompatActivity() {
         (etJendela as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(jendelaNames))
         (etEdns as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(ednsNames))
         (etOperator as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(operatorNames))
+        (etAppMode as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(appModeNames))
+        (etAppMode as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
+            appModeValue = appModeValues.getOrElse(pos) { "all" }
+            refreshAppSummary()
+            if (appModeValue == "selected" && allowedApps.isEmpty()) showPickAppsDialog()
+        }
+        btnPickApps.setOnClickListener { showPickAppsDialog() }
         // Kolom ketik IP DNS hanya muncul kalau "Manual" dipilih (indeks 3).
         (etResolver as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
             layoutResolverManual.visibility = if (pos == 5) View.VISIBLE else View.GONE
@@ -755,6 +892,14 @@ class MainActivity : AppCompatActivity() {
         btnMenu.setOnClickListener { openProfiles() }
         btnCloseProfiles.setOnClickListener { closeProfiles() }
         scrimProfiles.setOnClickListener { closeProfiles() }
+        btnSettings = findViewById(R.id.btnSettings)
+        btnCloseSettings = findViewById(R.id.btnCloseSettings)
+        panelSettings = findViewById(R.id.panelSettings)
+        scrimSettings = findViewById(R.id.scrimSettings)
+        btnSettings.setOnClickListener { openSettings() }
+        btnCloseSettings.setOnClickListener { closeSettings() }
+        scrimSettings.setOnClickListener { closeSettings() }
+        findViewById<Button>(R.id.btnSaveSettings).setOnClickListener { saveProfileFromFields() }
         // Teks copyright di bawah: ketuk untuk membuka Telegram.
         // Bila tidak ada aplikasi/browser yang bisa membuka, diam saja.
         findViewById<TextView>(R.id.tvCopyright).setOnClickListener {
@@ -776,7 +921,7 @@ class MainActivity : AppCompatActivity() {
         etDns.setText(prefs.getString("dns", ""))
         setResolverField(prefs.getString("resolver", "") ?: "")
         etDomain.setText(prefs.getString("domain", ""))
-        etPubkey.setText(prefs.getString("pubkey", ""))
+        etPsk.setText(prefs.getString("psk", "")?.ifEmpty { prefs.getString("pubkey", "") })
         setModeField(prefs.getString("mode", "") ?: "")
         etDnsInternet.setText(prefs.getString("dns_internet", "1.1.1.1"))
         accountName = prefs.getString("account_name", "") ?: ""
@@ -798,6 +943,8 @@ class MainActivity : AppCompatActivity() {
             else -> false
         }
         swPendamping.isChecked = pendampingValue
+        loadAppWhitelist()
+        setAppModeField(appModeValue)
 
         tvLog.text = TunnelLog.text()
         TunnelLog.listener = { full -> runOnUiThread { if (!isFinishing) setLogText(full) } }
@@ -825,7 +972,7 @@ class MainActivity : AppCompatActivity() {
             accounts.add(Acct(
                 accountName.ifEmpty { "Akun 1" },
                 etDns.text.toString().trim(), etDomain.text.toString().trim(),
-                etPubkey.text.toString().trim().lowercase(),
+                etPsk.text.toString().trim().lowercase(),
                 modeDisplayToCode(etMode.text.toString()),
                 etDnsInternet.text.toString().trim(),
                 resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
@@ -863,7 +1010,7 @@ class MainActivity : AppCompatActivity() {
             val dns = etDns.text.toString().trim()
             val resolver = resolverFieldValue()
             val domain = cleanDomainInput(etDomain.text.toString())
-            val pubkey = etPubkey.text.toString().trim().lowercase()
+            val psk = etPsk.text.toString().trim().lowercase()
             val mode = modeDisplayToCode(etMode.text.toString())
             val dnsInternet = etDnsInternet.text.toString().trim()
             ednsValue = ednsFieldValue()
@@ -872,13 +1019,20 @@ class MainActivity : AppCompatActivity() {
             modeJalurValue = modeJalurFieldValue()
             operatorValue = operatorFieldValue()
             pendampingValue = swPendamping.isChecked
-            if (dns.isEmpty() || domain.isEmpty() || pubkey.length != 64) {
+            appModeValue = appModeFieldValue()
+            if (appModeValue == "selected" && allowedApps.isEmpty()) {
+                TunnelLog.add("Pilih minimal satu aplikasi dulu di Pengaturan.")
+                Toast.makeText(this, "Pilih minimal satu aplikasi dulu", Toast.LENGTH_SHORT).show()
+                openSettings()
+                return@setOnClickListener
+            }
+            if (dns.isEmpty() || domain.isEmpty() || psk.length != 64) {
                 TunnelLog.add("Akun belum lengkap. Tempel link akun dulu.")
                 setStatus("Akun belum lengkap", COLOR_OFF)
                 return@setOnClickListener
             }
             val pidx = applyAccountNameFromField()
-            saveFields(dns, domain, pubkey, mode, dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue, windowValue, modeJalurValue)
+            saveFields(dns, domain, psk, mode, dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue, windowValue, modeJalurValue)
             // Tulis balik isian (termasuk nama + resolver + DNS
             // internet yang diedit manual) ke profil aktif, supaya
             // tidak hilang saat buka aplikasi lagi / ketuk profil.
@@ -886,7 +1040,7 @@ class MainActivity : AppCompatActivity() {
             // ditimpa profil lama.
             if (pidx >= 0) {
                 accounts[pidx] = Acct(
-                    accountName, dns, domain, pubkey, mode,
+                    accountName, dns, domain, psk, mode,
                     dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue,
                     windowValue, modeJalurValue
                 )
@@ -901,7 +1055,7 @@ class MainActivity : AppCompatActivity() {
                 btnConnect.isEnabled = false
                 return@setOnClickListener
             }
-            startTunnel(dns, domain, pubkey, mode, dnsInternet, resolver, ednsValue, usocksValue, windowValue, modeJalurValue)
+            startTunnel(dns, domain, psk, mode, dnsInternet, resolver, ednsValue, usocksValue, windowValue, modeJalurValue)
         }
     }
 
@@ -934,9 +1088,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Buka panel Pengaturan: geser masuk dari kanan + latar gelap. */
+    private fun openSettings() {
+        if (settingsOpen) return
+        settingsOpen = true
+        scrimSettings.alpha = 0f
+        scrimSettings.visibility = View.VISIBLE
+        scrimSettings.animate().alpha(1f).setDuration(200).start()
+        panelSettings.visibility = View.VISIBLE
+        panelSettings.post {
+            panelSettings.translationX = panelSettings.width.toFloat()
+            panelSettings.animate().translationX(0f).setDuration(220).start()
+        }
+    }
+
+    /** Tutup panel Pengaturan: geser keluar ke kanan + latar memudar. */
+    private fun closeSettings() {
+        if (!settingsOpen) return
+        settingsOpen = false
+        scrimSettings.animate().alpha(0f).setDuration(200)
+            .withEndAction { scrimSettings.visibility = View.GONE }.start()
+        val w = panelSettings.width.toFloat()
+        if (w <= 0f) {
+            panelSettings.visibility = View.GONE
+        } else {
+            panelSettings.animate().translationX(w).setDuration(200)
+                .withEndAction { panelSettings.visibility = View.GONE }.start()
+        }
+    }
+
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (profilesOpen) closeProfiles() else super.onBackPressed()
+        when {
+            settingsOpen -> closeSettings()
+            profilesOpen -> closeProfiles()
+            else -> super.onBackPressed()
+        }
     }
 
     private fun setStatus(text: String, colorRes: Int) {
@@ -992,14 +1179,14 @@ class MainActivity : AppCompatActivity() {
      * menyambungkan — supaya edit manual langsung ikut saat ikon
      * bagikan ditekan (share membagikan data tersimpan).
      * Validasi ringan: DNS format host:port (tanpa port dilengkapi
-     * :53), domain bersih, pubkey 64 hex. Nilai bersih ditulis
+     * :53), domain bersih, psk 64 hex. Nilai bersih ditulis
      * balik ke kolomnya supaya yang terlihat = yang tersimpan.
      */
     private fun saveProfileFromFields() {
         var dns = etDns.text.toString().trim().substringBefore('&').trim()
         val resolver = resolverFieldValue()
         val domain = cleanDomainInput(etDomain.text.toString())
-        val pubkey = etPubkey.text.toString().trim().lowercase()
+        val psk = etPsk.text.toString().trim().lowercase()
         val mode = modeDisplayToCode(etMode.text.toString())
         val dnsInternet = etDnsInternet.text.toString().trim()
         if (dns.isNotEmpty() && ':' !in dns) dns = "$dns:53"
@@ -1007,8 +1194,8 @@ class MainActivity : AppCompatActivity() {
             (dns.substringAfter(':').toIntOrNull() ?: 0) in 1..65535
         val domainOk = domain.matches(
             Regex("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"))
-        val pubkeyOk = pubkey.matches(Regex("[0-9a-f]{64}"))
-        if (!dnsOk || !domainOk || !pubkeyOk) {
+        val pskOk = psk.matches(Regex("[0-9a-f]{64}"))
+        if (!dnsOk || !domainOk || !pskOk) {
             TunnelLog.add("Akun belum lengkap. Periksa lagi isiannya.")
             Toast.makeText(this, "Akun belum lengkap", Toast.LENGTH_SHORT).show()
             return
@@ -1024,15 +1211,16 @@ class MainActivity : AppCompatActivity() {
         modeJalurValue = modeJalurFieldValue()
         operatorValue = operatorFieldValue()
         pendampingValue = swPendamping.isChecked
+        appModeValue = appModeFieldValue()
         etDns.setText(dns)
         etDomain.setText(domain)
-        etPubkey.setText(pubkey)
+        etPsk.setText(psk)
         val pidx = applyAccountNameFromField()
-        saveFields(dns, domain, pubkey, mode, dnsInternet, resolver,
+        saveFields(dns, domain, psk, mode, dnsInternet, resolver,
             ednsValue, usocksValue, operatorValue, pendampingValue, windowValue, modeJalurValue)
         if (pidx >= 0) {
             accounts[pidx] = Acct(
-                accountName, dns, domain, pubkey, mode,
+                accountName, dns, domain, psk, mode,
                 dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue,
                 windowValue, modeJalurValue
             )
@@ -1042,9 +1230,9 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "Tersimpan", Toast.LENGTH_SHORT).show()
     }
 
-    private fun saveFields(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", operator: String = "", pendamping: Boolean = false, window: String = "", modejalur: String = "") {
+    private fun saveFields(dns: String, domain: String, psk: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", operator: String = "", pendamping: Boolean = false, window: String = "", modejalur: String = "") {
         getSharedPreferences("embengdns", MODE_PRIVATE).edit()
-            .putString("dns", dns).putString("domain", domain).putString("pubkey", pubkey)
+            .putString("dns", dns).putString("domain", domain).putString("psk", psk)
             .putString("mode", mode)
             .putString("dns_internet", dnsInternet)
             .putString("resolver", resolver)
@@ -1055,6 +1243,7 @@ class MainActivity : AppCompatActivity() {
             .putString("window", normalizeWindow(window))
             .putString("modejalur", normalizeModeJalur(modejalur))
             .putString("account_name", accountName).apply()
+        saveAppWhitelist()
     }
 
     /**
@@ -1062,8 +1251,8 @@ class MainActivity : AppCompatActivity() {
      * (gaya link vless, isinya SlowDNS + proxy — v2 TANPA user/pass;
      * link lama yang masih memuat &user=/&pass= tetap diterima, tapi
      * kedua parameter itu diabaikan).
-     * Cadangan: baris "kunci: nilai" (dns, domain/ns, pubkey, mode)
-     * + tebakan otomatis (pubkey = hex 64, DNS = alamat IP,
+     * Cadangan: baris "kunci: nilai" (dns, domain/ns, psk, mode)
+     * + tebakan otomatis (psk = hex 64, DNS = alamat IP,
      * domain = kata bertitik bukan IP).
      */
     /** Dialog impor ala v2rayNG: tempel link akun, pencet TAMBAH. */
@@ -1098,7 +1287,7 @@ class MainActivity : AppCompatActivity() {
         found["dns"]?.let { etDns.setText(it) }
         found["resolver"]?.let { setResolverField(it) }
         found["domain"]?.let { etDomain.setText(it) }
-        found["pubkey"]?.let { etPubkey.setText(it) }
+        found["psk"]?.let { etPsk.setText(it) }
         found["mode"]?.let { setModeField(it) }
         // Link adalah sumber kebenaran profil — tanpa &edns= berarti
         // default 4096 (""), BUKAN mewarisi nilai profil lama (bila
@@ -1131,7 +1320,7 @@ class MainActivity : AppCompatActivity() {
         etAccountName.setText(accountName)
         saveFields(
             etDns.text.toString().trim(), etDomain.text.toString().trim(),
-            etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
+            etPsk.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
             etDnsInternet.text.toString().trim(), resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
             windowValue, modeJalurValue
         )
@@ -1140,7 +1329,7 @@ class MainActivity : AppCompatActivity() {
         val acct = Acct(
             accountName.ifEmpty { "Akun 1" },
             etDns.text.toString().trim(), etDomain.text.toString().trim(),
-            etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
+            etPsk.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
             etDnsInternet.text.toString().trim(),
             resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
             windowValue, modeJalurValue
@@ -1158,14 +1347,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun parseConfig(text: String): Map<String, String> {
-        // 1) Link akun embeng://pubkey@dns:port?domain=..&mode=..#Nama
+        // 1) Link akun embeng://psk@dns:port?domain=..&mode=..&auth=psk#Nama (lama tanpa auth tetap terbaca)
         //    (v2 TANPA user/pass — link lama yang masih memuat &user=/&pass=
         //    tetap diterima, tapi kedua parameter itu diabaikan.)
         Regex("""embeng://[^\s]+""").find(text)?.let { m ->
             try {
                 val uri = Uri.parse(m.value)
                 val out = mutableMapOf<String, String>()
-                uri.userInfo?.let { if (it.length == 64) out["pubkey"] = it.lowercase() }
+                uri.userInfo?.let { if (it.length == 64) out["psk"] = it.lowercase() }
                 uri.host?.let { h ->
                     out["dns"] = if (uri.port > 0) "$h:${uri.port}" else h
                 }
@@ -1187,7 +1376,7 @@ class MainActivity : AppCompatActivity() {
         val keyMap = mapOf(
             "dns" to "dns", "nameserver" to "dns", "server" to "dns",
             "domain" to "domain", "ns" to "domain", "nameserverdomain" to "domain",
-            "pubkey" to "pubkey", "key" to "pubkey", "publickey" to "pubkey",
+            "psk" to "psk", "pubkey" to "psk", "key" to "psk", "publickey" to "psk",
             "mode" to "mode", "record" to "mode", "recordtype" to "mode",
             "resolver" to "resolver", "dnsresolver" to "resolver",
             "edns" to "edns", "usocks" to "usocks", "udpsockets" to "usocks",
@@ -1200,8 +1389,8 @@ class MainActivity : AppCompatActivity() {
             out[k] = m.groupValues[2]
         }
         // 3) Tebakan otomatis
-        if ("pubkey" !in out) {
-            Regex("""\b[0-9a-fA-F]{64}\b""").find(text)?.let { out["pubkey"] = it.value.lowercase() }
+        if ("psk" !in out) {
+            Regex("""\b[0-9a-fA-F]{64}\b""").find(text)?.let { out["psk"] = it.value.lowercase() }
         }
         if ("dns" !in out) {
             Regex("""\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b""").find(text)?.let { out["dns"] = it.value }
@@ -1216,7 +1405,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Buat link akun embeng:// dari satu profil, lalu salin ke clipboard.
-     *  Format v2: embeng://<pubkey>@<dns>:<port>?domain=<ns>&mode=<m>#<Nama>
+     *  Format v3 PSK: embeng://<psk>@<dns>:<port>?domain=<ns>&mode=<m>&auth=psk#<Nama>
+     *  (auth=psk penanda format baru; link lama tanpa auth tetap
+     *  terbaca, hex yang sama dipakai sebagai PSK.)
      *  (+ &resolver= dan &edns= bila ada; edns memang tampil di
      *  Profiles, jadi menyertakannya menjaga link tetap konsisten.
      *  Pilihan Mode jalur dan Jendela kirim sengaja TIDAK ditulis ke
@@ -1226,7 +1417,7 @@ class MainActivity : AppCompatActivity() {
     private fun shareAccount(a: Acct) {
         val dns = a.dns.trim()
         val domain = a.domain.trim()
-        val pubkey = a.pubkey.trim().lowercase()
+        val psk = a.psk.trim().lowercase()
         val mode = a.mode
         val resolver = a.resolver.trim()
         // Hanya nilai sah non-bawaan yang ikut link; nilai lama di
@@ -1234,18 +1425,19 @@ class MainActivity : AppCompatActivity() {
         // jalur serta Jendela kirim tidak pernah ditulis ke link
         // hasil bagikan.
         val edns = normalizeEdns(a.edns)
-        if (dns.isEmpty() || domain.isEmpty() || pubkey.length != 64) {
+        if (dns.isEmpty() || domain.isEmpty() || psk.length != 64) {
             return
         }
         val host = dns.substringBefore(":")
         val port = dns.substringAfter(":", "53")
         val link = Uri.Builder()
             .scheme("embeng")
-            .encodedAuthority("$pubkey@$host:$port")
+            .encodedAuthority("$psk@$host:$port")
             .appendQueryParameter("domain", domain)
             .apply { if (mode.isNotEmpty()) appendQueryParameter("mode", mode) }
             .apply { if (resolver.isNotEmpty()) appendQueryParameter("resolver", resolver) }
             .apply { if (edns.isNotEmpty()) appendQueryParameter("edns", edns) }
+            .appendQueryParameter("auth", "psk")
             .fragment(a.name.trim().ifEmpty { "Embeng" })
             .build().toString()
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1261,7 +1453,7 @@ class MainActivity : AppCompatActivity() {
             btnConnect.isEnabled = true
             startTunnel(
                 etDns.text.toString().trim(), etDomain.text.toString().trim(),
-                etPubkey.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
+                etPsk.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
                 etDnsInternet.text.toString().trim(), resolverFieldValue(), ednsValue, usocksValue,
                 windowValue, modeJalurValue
             )
@@ -1361,13 +1553,13 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun startTunnel(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", window: String = "", modejalur: String = "") {
+    private fun startTunnel(dns: String, domain: String, psk: String, mode: String, dnsInternet: String, resolver: String = "", edns: String = "", usocks: String = "", window: String = "", modejalur: String = "") {
         val intent = Intent(this, EmbengVpnService::class.java).apply {
             action = EmbengVpnService.ACTION_START
             putExtra(EmbengVpnService.EXTRA_DNS, dns)
             putExtra(EmbengVpnService.EXTRA_RESOLVER, resolver)
             putExtra(EmbengVpnService.EXTRA_DOMAIN, domain)
-            putExtra(EmbengVpnService.EXTRA_PUBKEY, pubkey)
+            putExtra(EmbengVpnService.EXTRA_PSK, psk)
             putExtra(EmbengVpnService.EXTRA_MODE, mode)
             putExtra(EmbengVpnService.EXTRA_DNS_INTERNET, dnsInternet)
             putExtra(EmbengVpnService.EXTRA_EDNS, edns)
@@ -1375,6 +1567,11 @@ class MainActivity : AppCompatActivity() {
             putExtra(EmbengVpnService.EXTRA_WINDOW, normalizeWindow(window))
             putExtra(EmbengVpnService.EXTRA_MODEJALUR, normalizeModeJalur(modejalur))
             putExtra(EmbengVpnService.EXTRA_Q, operatorDomain())
+            putExtra(EmbengVpnService.EXTRA_APP_MODE, appModeValue)
+            putStringArrayListExtra(
+                EmbengVpnService.EXTRA_ALLOWED_APPS,
+                ArrayList(allowedApps.sorted())
+            )
         }
         lastStartTunnelMs = System.currentTimeMillis()
         startForegroundService(intent)

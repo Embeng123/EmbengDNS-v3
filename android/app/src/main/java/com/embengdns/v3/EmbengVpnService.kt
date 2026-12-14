@@ -37,7 +37,7 @@ class EmbengVpnService : VpnService() {
         const val EXTRA_DNS = "dns"
         const val EXTRA_RESOLVER = "resolver"
         const val EXTRA_DOMAIN = "domain"
-        const val EXTRA_PUBKEY = "pubkey"
+        const val EXTRA_PSK = "psk"
         const val EXTRA_MODE = "mode"
         const val EXTRA_EDNS = "edns"
         const val EXTRA_USOCKS = "usocks"
@@ -45,6 +45,8 @@ class EmbengVpnService : VpnService() {
         const val EXTRA_MODEJALUR = "modejalur"
         const val EXTRA_DNS_INTERNET = "dns_internet"
         const val EXTRA_Q = "q"
+        const val EXTRA_APP_MODE = "app_mode"
+        const val EXTRA_ALLOWED_APPS = "allowed_apps"
         const val EMBENG_LOCAL_PORT = 18080
         const val EMBENG_UDP_RELAY_PORT = 18081
         const val SOCKS_PORT = 11080
@@ -282,7 +284,7 @@ class EmbengVpnService : VpnService() {
                 // supaya TUN sesi lama tidak meracuni bacaan dan retry
                 // otomatis bisa pindah ke DNS operator lain (M2).
                 val domain = intent.getStringExtra(EXTRA_DOMAIN) ?: ""
-                val pubkey = intent.getStringExtra(EXTRA_PUBKEY) ?: ""
+                val psk = intent.getStringExtra(EXTRA_PSK) ?: ""
                 val mode = intent.getStringExtra(EXTRA_MODE) ?: ""
                 val dnsInternet = intent.getStringExtra(EXTRA_DNS_INTERNET) ?: ""
                 // R3: EDNS tersembunyi dari link akun (&edns=1232).
@@ -306,6 +308,14 @@ class EmbengVpnService : VpnService() {
                 // Absen (pemanggil lama) = tanpa flag = bawaan mesin
                 // MATI; kosong/tidak valid = mati eksplisit (-x).
                 val q = intent.getStringExtra(EXTRA_Q)
+                // Whitelist aplikasi: "selected" + daftar paket =
+                // hanya aplikasi itu yang masuk TUN (hemat
+                // bandwidth); selain itu semua aplikasi seperti
+                // dulu. Divalidasi di buildTun.
+                val appMode = intent.getStringExtra(EXTRA_APP_MODE) ?: "all"
+                val allowedApps = intent.getStringArrayListExtra(EXTRA_ALLOWED_APPS)
+                    ?.filter { it.isNotBlank() && it != packageName }
+                    ?.distinct() ?: emptyList()
                 // Generasi baru: thread lama yang masih hidup (mis.
                 // terjebak di connectOnce) akan keluar lewat cek
                 // generasi; thread baru menunggu paling lama 3 detik
@@ -320,7 +330,7 @@ class EmbengVpnService : VpnService() {
                     }
                     tunnelThread = Thread.currentThread()
                     try {
-                        runTunnel(dns, domain, pubkey, mode, dnsInternet, resolverRaw, edns, usocks, window, tunnels, q)
+                        runTunnel(dns, domain, psk, mode, dnsInternet, resolverRaw, edns, usocks, window, tunnels, q, appMode, allowedApps)
                     } finally {
                         if (tunnelThread === Thread.currentThread()) tunnelThread = null
                     }
@@ -458,7 +468,7 @@ class EmbengVpnService : VpnService() {
      * (>= 30 detik sejak benar-benar terhubung), jeda kembali ke
      * lantai.
      */
-    private fun runTunnel(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, resolverRaw: String, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?) {
+    private fun runTunnel(dns: String, domain: String, psk: String, mode: String, dnsInternet: String, resolverRaw: String, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?, appMode: String = "all", allowedApps: List<String> = emptyList()) {
         // Generasi thread ini: semua cek loop + teardown memakai myGen —
         // begitu generasi berganti (START baru), thread ini keluar
         // tanpa menyentuh sumber daya generasi baru.
@@ -480,7 +490,7 @@ class EmbengVpnService : VpnService() {
             // tidak kena TUN lama) — bukan sekali di onStartCommand.
             val queryTarget = resolveQueryTarget(resolverRaw, dns, dnsInternet, attempt)
             val connected = try {
-                connectOnce(dns, domain, pubkey, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, tunnels, q, resolverRaw)
+                connectOnce(dns, domain, psk, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, tunnels, q, resolverRaw, appMode, allowedApps)
             } catch (_: Exception) {
                 TunnelLog.add("Gagal menyambung.")
                 false
@@ -667,7 +677,7 @@ class EmbengVpnService : VpnService() {
     }
 
     /** Satu kali percobaan menyambung penuh. true = tunnel + terowongan + server lokal naik. */
-    private fun connectOnce(dns: String, domain: String, pubkey: String, mode: String, dnsInternet: String, queryTarget: String, gen: Int, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?, resolverRaw: String = ""): Boolean {
+    private fun connectOnce(dns: String, domain: String, psk: String, mode: String, dnsInternet: String, queryTarget: String, gen: Int, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?, resolverRaw: String = "", appMode: String = "all", allowedApps: List<String> = emptyList()): Boolean {
             // 1) VPN (TUN) DULUAN — sebelum mesin C / terowongan.
             // Ikon kunci VPN langsung muncul begitu pengguna menekan konek
             // (ala v2rayNG), bukan baru setelah tunnel jadi. Selama server
@@ -705,7 +715,26 @@ class EmbengVpnService : VpnService() {
                     builder.addAddress("fd00::2", 128)
                     builder.addRoute("::", 0)
                 }
-                try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+                // Whitelist: addAllowedApplication tidak boleh
+                // dicampur addDisallowedApplication. Aplikasi
+                // sendiri cukup tidak dimasukkan daftar, trafik
+                // mesin tetap di luar TUN. Paket yang sudah
+                // dihapus/ditolak dilewati satu-satu; bila tidak
+                // ada satu pun yang sah, jatuh ke semua aplikasi
+                // (dengan pengecualian diri) supaya internet
+                // tidak mati diam-diam.
+                var allowedCount = 0
+                if (appMode == "selected") {
+                    for (pkg in allowedApps) {
+                        try {
+                            builder.addAllowedApplication(pkg)
+                            allowedCount++
+                        } catch (_: Exception) {}
+                    }
+                }
+                if (allowedCount == 0) {
+                    try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+                }
                 return builder.establish()
             }
             tunFd = try { buildTun(true) } catch (_: Exception) { null }
@@ -752,7 +781,7 @@ class EmbengVpnService : VpnService() {
                 if (proxy.start()) doqByGen[gen] = proxy
             }
             TunnelLog.add("Memulai EmbengDNS…")
-            val cmd = mutableListOf(embeng.absolutePath, "-udp", queryTarget, "-pubkey", pubkey)
+            val cmd = mutableListOf(embeng.absolutePath, "-udp", queryTarget, "-psk", psk)
             if (mode.isNotEmpty()) { cmd.add("-mode"); cmd.add(mode) }
             // R3: EDNS tersembunyi — hanya diteruskan bila bukan default
             // 4096; mesin C memvalidasi 512–4096 (lihat effectiveEdns).
