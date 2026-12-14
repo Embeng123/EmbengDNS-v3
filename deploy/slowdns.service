@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 WorkingDirectory=/root/slowdns
 EnvironmentFile=/root/slowdns/slowdns.env
-ExecStart=/root/slowdns/slowdns -udp ${SLOWDNS_UDP_ADDR} -privkey-file ${SLOWDNS_PRIVKEY_FILE} $SLOWDNS_EXTRA_ARGS ${SLOWDNS_DOMAIN} ${SLOWDNS_UPSTREAM_ADDR}
+ExecStart=/root/slowdns/slowdns -udp ${SLOWDNS_UDP_ADDR} -psk-file ${SLOWDNS_PSK_FILE} $SLOWDNS_EXTRA_ARGS ${SLOWDNS_DOMAIN} ${SLOWDNS_UPSTREAM_ADDR}
 ExecStartPre=+/bin/bash /root/slowdns/notrack.sh start ${SLOWDNS_DIRECT_BINDINGS}
 ExecStopPost=+/bin/bash /root/slowdns/notrack.sh stop ${SLOWDNS_DIRECT_BINDINGS}
 Restart=on-failure

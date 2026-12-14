@@ -18,9 +18,11 @@ systemctl daemon-reload
 systemctl enable --now slowdns
 ```
 
-Kunci server dibuat sekali: `/root/slowdns/slowdns -gen-key
--privkey-file /root/slowdns/server.key -pubkey-file /root/slowdns/server.pub`
-(isinya tampil di log saat service jalan).
+Kunci (PSK) dibuat sekali: `/root/slowdns/slowdns -gen-key
+-psk-file /root/slowdns/server.psk` — hex yang tercetak dimasukkan
+ke link akun sebagai Kunci (PSK). PSK rahasia, jangan disebar
+selain lewat link akun. Migrasi dari pubkey lama: tulis hex pubkey
+lama ke `server.psk`, link lama langsung jalan.
 
 ## NOTRACK itu apa
 
