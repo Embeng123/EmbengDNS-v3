@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Palet v2 mode TERANG: krem hangat + aksen oranye tua.
+    <!-- Palet v3 mode TERANG: krem hangat + aksen oranye tua.
          Pasangan gelapnya ada di values-night/colors.xml dengan nama
          yang sama persis, supaya layout/drawable tidak perlu berubah. -->
     <color name="embeng_background">#FFF8EF</color>
-    <color name="embeng_surface">#FFFDF8</color>
+    <color name="embeng_surface">#FFFFFF</color>
     <color name="embeng_surface_variant">#F7E8D7</color>
-    <color name="embeng_surface_inset">#FFF3E4</color>
+    <color name="embeng_surface_inset">#FFF1DE</color>
     <color name="embeng_outline">#D8BFA3</color>
-    <color name="embeng_outline_variant">#EAD9C4</color>
+    <color name="embeng_outline_variant">#EFDCC3</color>
 
     <color name="embeng_text_primary">#2B1B0E</color>
     <color name="embeng_text_secondary">#6B5138</color>
