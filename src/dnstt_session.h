@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "dnstt_kcp_stream.h"
-#include "dnstt_noise.h"
+#include "dnstt_psk.h"
 #include "dnstt_smux.h"
 /* Transport DNS: mengirim 1 wire query & menerima 1 wire response.
  * recv_wire: >0 panjang, 0 timeout, <0 error. */
@@ -34,27 +34,27 @@ int dnstt_edns_should_fallback(int edns_size, int got_valid,
  * yang tercatat selama sesi. Extra polls yang bekerja menaikkan angka
  * ini jauh di atas 1. */
 int dnstt_session_max_in_flight(dnstt_session *s);
-/* Handshake Noise (blocking) lalu buka sesi smux. Sekali panggil. */
-dnstt_smux_session *dnstt_session_connect(dnstt_session *s, const uint8_t server_pubkey[32]);
+/* Handshake PSK (blocking) lalu buka sesi smux. Sekali panggil. */
+dnstt_smux_session *dnstt_session_connect(dnstt_session *s, const uint8_t psk[32]);
 /* Sama, tapi handshake dibatasi timeout_ms (0 = tanpa batas). Dipakai
  * auto-trial dan mode manual: handshake yang lewat batas dianggap gagal
  * supaya percobaan berikutnya bisa jalan. */
-dnstt_smux_session *dnstt_session_connect_timeout(dnstt_session *s, const uint8_t server_pubkey[32], uint32_t timeout_ms);
+dnstt_smux_session *dnstt_session_connect_timeout(dnstt_session *s, const uint8_t psk[32], uint32_t timeout_ms);
 /* Apakah sudah ada jawaban DNS yang masuk sejak sesi dibuat? Dipakai
  * auto-trial untuk membedakan "server diam" (tipe diblokir) dari
- * "server menjawab tapi handshake gagal" (kemungkinan pubkey/domain
+ * "server menjawab tapi handshake gagal" (kemungkinan kunci/domain
  * salah — trial berhenti, bukan lanjut ke tipe berikut). */
 int dnstt_session_got_response(dnstt_session *s);
 /* Auto-trial ala Tomato Tunnel: coba mode-mode dalam `order` berurutan
  * (tiap percobaan = sesi baru dengan ClientID/conv baru, diberi waktu
- * trial_ms untuk menyelesaikan handshake Noise).
+ * trial_ms untuk menyelesaikan handshake PSK).
  * Berhasil -> sesi yang masih hidup (pemilik wajib dnstt_session_free)
  * dan smux-nya lewat smux_out, mode yang menang lewat mode_out.
  * Gagal semua -> NULL. Bila server sempat menjawab tapi handshake
  * gagal, *stopped_early = 1 dan trial berhenti (tidak lanjut ke tipe
  * berikut). Parameter mode_out/smux_out/stopped_early boleh NULL. */
 dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const char *domain,
-    const uint8_t server_pubkey[32], const dnstt_mode *order, int norder,
+    const uint8_t psk[32], const dnstt_mode *order, int norder,
     uint32_t trial_ms, dnstt_mode *mode_out, dnstt_smux_session **smux_out,
     int *stopped_early);
 /* ===== Jalur datagram murni v2 (tanpa stream smux/KCP) =====
@@ -62,7 +62,7 @@ dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const c
  * dibawa langsung sebagai query DNS bermarker "d0", difragmentasi
  * + AEAD (dnstt_dgram.h), tanpa lewat stream TCP. Satu sesi = satu
  * jalur datagram; pompa menempel ke sesi itu saja (bukan 2 sesi).
- * Tanpa handshake datagram: kunci diturunkan dari handshake Noise
+ * Tanpa handshake datagram: kunci diturunkan dari handshake PSK
  * saat connect; datagram pertama langsung mengalir sesudah sesi up.
  * Fragmen satu datagram dikirim SERENTAK (burst) dalam satu sesi,
  * dibatasi cap in-flight yang sama dengan KCP; bila headroom tidak
@@ -88,7 +88,7 @@ typedef struct {
     void (*close)(void *ctx);
     void (*wake)(void *ctx);
 } dnstt_dgram_app_io;
-/* 1 bila kunci datagram siap (handshake Noise memberi kunci),
+/* 1 bila kunci datagram siap (handshake PSK memberi kunci),
  * 0 bila tidak (jalur datagram mati, TCP tetap jalan). */
 int dnstt_session_dgram_ready(dnstt_session *s);
 /* Salin kunci datagram sesi (buat tes/diagnostik). 0 ok, -1 bila

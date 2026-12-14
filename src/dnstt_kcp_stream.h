@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "dnstt_kcp.h"
-#include "dnstt_noise.h" /* dnstt_io */
+#include "dnstt_psk.h" /* dnstt_io */
 /* Endpoint KCP sebagai stream byte yang blocking (meniru kcp.Conn Go):
  * - Thread pompa: ikcp_update berkala + menguras ikcp_recv ke buffer.
  * - input(): beri makan paket dari lapisan bawah (DNS), thread-safe.

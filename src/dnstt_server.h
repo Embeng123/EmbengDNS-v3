@@ -12,7 +12,7 @@
  * - sesi turbotunnel per (ClientID, conv KCP), antrean downstream
  *   per ClientID, stash 1 paket, response ditahan maks 0,4 detik menunggu
  *   paket downstream pertama (terpotong bila query baru datang),
- * - per sesi: KCP -> Noise responder -> smux server -> relay TCP upstream. */
+ * - per sesi: KCP -> PSK responder -> smux server -> relay TCP upstream. */
 typedef struct {
     void *ctx;
     int (*send_wire)(void *ctx, const void *addr, size_t addr_len, const uint8_t *wire, size_t len);
@@ -24,7 +24,7 @@ typedef struct dnstt_server dnstt_server;
  * bila mode tetap atxt).
  * max_udp: batas payload UDP response mode TXT (flag -mtu Go, 1232). */
 dnstt_server *dnstt_server_new(const dnstt_server_transport *tp, const char *domain,
-                               const uint8_t privkey[32], const char *upstream,
+                               const uint8_t psk[32], const char *upstream,
                                dnstt_mode mode, int max_udp);
 /* Beri makan satu wire query. Aman dipanggil dari thread penerima. */
 void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,

@@ -375,7 +375,7 @@ int main(int argc, char **argv) {
     /* write() ke socket TCP yang peer-nya sudah putus memicu SIGPIPE yang
      * membunuh seluruh proses; abaikan supaya write cukup gagal EPIPE. */
     signal(SIGPIPE, SIG_IGN);
-    const char *udp_addr = NULL, *pubkey_hex = NULL, *pubkey_file = NULL, *mode_str = NULL;
+    const char *udp_addr = NULL, *psk_hex = NULL, *psk_file = NULL, *mode_str = NULL;
     const char *remember_file = NULL;
     int edns_arg = DNSTT_EDNS_DEFAULT;  /* kecepatan v1: default 4096 */
     int edns_given = 0;                 /* 1 = user eksplisit memberi -e */
@@ -389,8 +389,8 @@ int main(int argc, char **argv) {
     const char *pos[2] = {0, 0}; int npos = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-udp") && i + 1 < argc) udp_addr = argv[++i];
-        else if (!strcmp(argv[i], "-pubkey") && i + 1 < argc) pubkey_hex = argv[++i];
-        else if (!strcmp(argv[i], "-pubkey-file") && i + 1 < argc) pubkey_file = argv[++i];
+        else if (!strcmp(argv[i], "-psk") && i + 1 < argc) psk_hex = argv[++i];
+        else if (!strcmp(argv[i], "-psk-file") && i + 1 < argc) psk_file = argv[++i];
         else if (!strcmp(argv[i], "-mode") && i + 1 < argc) mode_str = argv[++i];
         else if (!strcmp(argv[i], "-r") && i + 1 < argc) remember_file = argv[++i];
         else if (!strcmp(argv[i], "-e") && i + 1 < argc) {
@@ -450,16 +450,16 @@ int main(int argc, char **argv) {
         else if (npos < 2) pos[npos++] = argv[i];
         else { usage(argv[0]); return 2; }
     }
-    if (!udp_addr || npos != 2 || (!pubkey_hex && !pubkey_file)) { usage(argv[0]); return 2; }
-    uint8_t pubkey[32];
-    if (pubkey_file) {
-        FILE *f = fopen(pubkey_file, "r");
+    if (!udp_addr || npos != 2 || (!psk_hex && !psk_file)) { usage(argv[0]); return 2; }
+    uint8_t psk[32];
+    if (psk_file) {
+        FILE *f = fopen(psk_file, "r");
         if (!f) { fputs(".\n", stderr); return 1; }
         char hex[129] = {0};
         size_t r = fread(hex, 1, sizeof hex - 1, f); fclose(f);
         (void)r;
-        if (unhex(hex, pubkey, 32) != 0) { fputs(".\n", stderr); return 1; }
-    } else if (unhex(pubkey_hex, pubkey, 32) != 0) {
+        if (unhex(hex, psk, 32) != 0) { fputs(".\n", stderr); return 1; }
+    } else if (unhex(psk_hex, psk, 32) != 0) {
         fputs(".\n", stderr); return 1;
     }
     /* N soket UDP per terowongan (R6: -s 1/2/4, bawaan 1) —
@@ -512,7 +512,7 @@ int main(int argc, char **argv) {
         int stopped = 0; dnstt_mode won;
         dnstt_smux_session *smux0 = NULL;
         fputs(".\n", stderr);
-        sess[0] = dnstt_session_connect_auto(&tp[0], pos[0], pubkey, order, norder, TRIAL_MS, &won, &smux0, &stopped);
+        sess[0] = dnstt_session_connect_auto(&tp[0], pos[0], psk, order, norder, TRIAL_MS, &won, &smux0, &stopped);
         if (!sess[0]) {
             if (stopped) fputs(".\n", stderr);
             else fputs(".\n", stderr);
@@ -534,7 +534,7 @@ int main(int argc, char **argv) {
             if (!sess[i]) { fputs(".\n", stderr); continue; }
             dnstt_session_set_mode(sess[i], won);
             if (edns_given) dnstt_session_set_edns(sess[i], edns_arg);
-            dnstt_smux_session *sm = dnstt_session_connect_timeout(sess[i], pubkey, MANUAL_MS);
+            dnstt_smux_session *sm = dnstt_session_connect_timeout(sess[i], psk, MANUAL_MS);
             if (!sm) {
                 fputs(".\n", stderr);
                 dnstt_session_free(sess[i]); sess[i] = NULL; continue;
@@ -553,7 +553,7 @@ int main(int argc, char **argv) {
             dnstt_session_set_mode(sess[i], mode);
             if (edns_given) dnstt_session_set_edns(sess[i], edns_arg);
             if (i == 0) fputs(".\n", stderr);
-            dnstt_smux_session *sm = dnstt_session_connect_timeout(sess[i], pubkey, MANUAL_MS);
+            dnstt_smux_session *sm = dnstt_session_connect_timeout(sess[i], psk, MANUAL_MS);
             if (!sm) {
                 if (dnstt_session_got_response(sess[i]))
                     fputs(".\n", stderr);

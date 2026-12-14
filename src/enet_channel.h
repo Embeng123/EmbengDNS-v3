@@ -26,7 +26,7 @@ typedef int (*embeng_enet_output_fn)(void *user, const uint8_t *pkt,
                                      size_t len);
 
 embeng_enet *embeng_enet_new(embeng_enet_output_fn out, void *user,
-                             const uint8_t server_pubkey[32],
+                             const uint8_t psk[32],
                              embeng_pacer *pacer);
 void embeng_enet_free(embeng_enet *e);
 

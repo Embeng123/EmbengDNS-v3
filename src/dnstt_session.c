@@ -1509,7 +1509,7 @@ int dnstt_session_start_dgram_pump(dnstt_session *s, const dnstt_dgram_app_io *i
     return 0;
 }
 /* ===== thread balasan relay (fallback) =====
- * Baca frame relay dari stream (sudah di dalam stream Noise yang
+ * Baca frame relay dari stream (sudah di dalam stream PSK yang
  * terenkripsi — tidak pakai kripto datagram), cari pengirim di peta
  * peer dengan kunci (src_ip, src_port, app_port=0), kirim ke
  * aplikasi via io.send. Frame untuk kunci yang tidak ada (balasan
@@ -1629,18 +1629,18 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     s->poll_started = 1;
     return s;
 }
-struct noise_io_ctx { dnstt_noise *n; };
-static int noise_io_write(void *ctx, const uint8_t *buf, size_t len) {
-    struct noise_io_ctx *nc = ctx;
-    return dnstt_noise_write(nc->n, buf, len);
+struct psk_io_ctx { dnstt_psk *n; };
+static int psk_io_write(void *ctx, const uint8_t *buf, size_t len) {
+    struct psk_io_ctx *nc = ctx;
+    return dnstt_psk_write(nc->n, buf, len);
 }
-static int noise_io_read(void *ctx, uint8_t *buf, size_t len) {
-    struct noise_io_ctx *nc = ctx;
-    return dnstt_noise_read(nc->n, buf, len);
+static int psk_io_read(void *ctx, uint8_t *buf, size_t len) {
+    struct psk_io_ctx *nc = ctx;
+    return dnstt_psk_read(nc->n, buf, len);
 }
-dnstt_smux_session *dnstt_session_connect_timeout(dnstt_session *s, const uint8_t server_pubkey[32], uint32_t timeout_ms) {
+dnstt_smux_session *dnstt_session_connect_timeout(dnstt_session *s, const uint8_t psk[32], uint32_t timeout_ms) {
     if (timeout_ms) dnstt_kcp_stream_set_read_deadline(s->ks, dnstt_now_ms() + timeout_ms);
-    dnstt_smux_session *smux = dnstt_session_connect(s, server_pubkey);
+    dnstt_smux_session *smux = dnstt_session_connect(s, psk);
     /* Deadline hanya untuk handshake. Setelah berhasil, baca smux
      * tidak boleh dibatasi waktu. Setelah gagal pun bersihkan supaya
      * sesi yang dipakai ulang (bukan pola trial) tidak mewarisi batas. */
@@ -1655,7 +1655,7 @@ int dnstt_session_got_response(dnstt_session *s) {
     return got;
 }
 dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const char *domain,
-    const uint8_t server_pubkey[32], const dnstt_mode *order, int norder,
+    const uint8_t psk[32], const dnstt_mode *order, int norder,
     uint32_t trial_ms, dnstt_mode *mode_out, dnstt_smux_session **smux_out,
     int *stopped_early) {
     if (stopped_early) *stopped_early = 0;
@@ -1668,7 +1668,7 @@ dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const c
         dnstt_session *s = dnstt_session_new(tp, domain, dnstt_mode_is_addr(m) ? 132 : -1);
         if (!s) continue;
         dnstt_session_set_mode(s, m);
-        dnstt_smux_session *smux = dnstt_session_connect_timeout(s, server_pubkey, trial_ms);
+        dnstt_smux_session *smux = dnstt_session_connect_timeout(s, psk, trial_ms);
         if (smux) {
             if (mode_out) *mode_out = m;
             if (smux_out) *smux_out = smux;
@@ -1678,7 +1678,7 @@ dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const c
         dnstt_session_free(s);
         if (got) {
             /* Server menjawab tapi handshake tidak selesai: masalahnya
-             * bukan tipe recordnya (pubkey/domain salah, atau jawaban
+             * bukan tipe recordnya (kunci/domain salah, atau jawaban
              * dirusak di tengah jalan). Lanjut ke tipe lain percuma. */
             if (stopped_early) *stopped_early = 1;
             return NULL;
@@ -1686,15 +1686,15 @@ dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const c
     }
     return NULL;
 }
-dnstt_smux_session *dnstt_session_connect(dnstt_session *s, const uint8_t server_pubkey[32]) {
+dnstt_smux_session *dnstt_session_connect(dnstt_session *s, const uint8_t psk[32]) {
     dnstt_io kio = dnstt_kcp_stream_io(s->ks);
-    dnstt_noise *noise = dnstt_noise_client_new(&kio, server_pubkey);
-    if (!noise) return NULL;
-    /* Kunci datagram v2: diturunkan dari handshake hash Noise sesi
+    dnstt_psk *enc = dnstt_psk_client_new(&kio, psk);
+    if (!enc) return NULL;
+    /* Kunci datagram v2: diturunkan dari handshake hash PSK sesi
      * (HKDF, label "embeng-dgram-v1"). Bila -1 -> dgram_ready = 0,
      * jalur datagram mati fail-closed, TCP tetap jalan. */
     uint8_t key[32];
-    if (dnstt_noise_dgram_key(noise, key) == 0) {
+    if (dnstt_psk_dgram_key(enc, key) == 0) {
         memcpy(s->dgram_key, key, 32);
         s->dgram_up = dnstt_dgram_cipher_new(key, 0);
         s->dgram_down = dnstt_dgram_cipher_new(key, 1);
@@ -1710,12 +1710,12 @@ dnstt_smux_session *dnstt_session_connect(dnstt_session *s, const uint8_t server
         fputs(".\n", stderr);
     }
     memset(key, 0, sizeof key);
-    /* Bungkus noise sebagai dnstt_io untuk smux. Noise struct bocor umur
+    /* Bungkus PSK sebagai dnstt_io untuk smux. PSK struct bocor umur
      * sesi (disengaja, sama seperti Go: ditutup saat proses berakhir). */
-    struct noise_io_ctx *nc = malloc(sizeof *nc);
-    if (!nc) { dnstt_noise_free(noise); return NULL; }
-    nc->n = noise;
-    dnstt_io nio = { nc, noise_io_write, noise_io_read };
+    struct psk_io_ctx *nc = malloc(sizeof *nc);
+    if (!nc) { dnstt_psk_free(enc); return NULL; }
+    nc->n = enc;
+    dnstt_io nio = { nc, psk_io_write, psk_io_read };
     return dnstt_smux_client_new(&nio);
 }
 void dnstt_session_free(dnstt_session *s) {

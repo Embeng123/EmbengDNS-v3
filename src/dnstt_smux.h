@@ -2,7 +2,7 @@
 #define DNSTT_SMUX_H
 #include <stddef.h>
 #include <stdint.h>
-#include "dnstt_noise.h" /* untuk dnstt_io */
+#include "dnstt_psk.h" /* untuk dnstt_io */
 /* Client smux v2 (xtaci/smux) ala DNSTT:
  * config DNSTT: Version=2, MaxStreamBuffer=1MB, MaxFrameSize=32768.
  * Frame: ver(1) cmd(1) len uint16 LE sid uint32 LE | data.

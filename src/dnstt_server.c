@@ -3,7 +3,7 @@
 #include "dnstt_server.h"
 #include "dnstt_dgram.h"
 #include "dnstt_kcp_stream.h"
-#include "dnstt_noise.h"
+#include "dnstt_psk.h"
 #include "dnstt_smux.h"
 #include "dnstt_udp_relay.h"
 #include <stdio.h>
@@ -76,7 +76,7 @@
                                            * buang + hitung (drop_record_queue)
                                            * lebih baik, client poll lagi. */
 #define HANDSHAKE_TIMEOUT_MS 15000        /* audit 2026-12-12: sesi yang
-                                           * handshake Noise-nya tidak selesai
+                                           * handshake PSK-nya tidak selesai
                                            * dalam 15 dtk dibunuh (dulu: tanpa
                                            * deadline, zombie sampai timeout
                                            * sesi 240 dtk). 15 dtk = batas atas
@@ -188,7 +188,7 @@ typedef struct srv_session {
     int dying, in_table, ks_freed;
     /* --- jalur datagram murni v2 (lazy) ---
      * Kunci + cipher diturunkan di session_trampoline sesudah handshake
-     * Noise berhasil (dgram_ready=1; tanpa itu semua penanganan datagram
+     * PSK berhasil (dgram_ready=1; tanpa itu semua penanganan datagram
      * nonaktif, fail-closed, TCP tetap jalan). Soket UDP, thread
      * penerima, peta peer, dan reassembler DIBUAT MALAS saat query
      * datagram pertama untuk CID ini tiba (dgram_ensure, dari
@@ -258,7 +258,7 @@ typedef struct srv_session {
     dnstt_udp_rate frag_rate;
     uint64_t dgram_rep_blocked, dgram_rep_rate;
     uint32_t created_ms;         /* lahir sesi (pilih zombie tertua per CID) */
-    int hs_done;                 /* handshake Noise selesai */
+    int hs_done;                 /* handshake PSK selesai */
     struct srv_session *next;
 } srv_session;
 
@@ -267,7 +267,7 @@ typedef struct kcp_out_ctx { struct dnstt_server *sv; uint8_t cid[8]; } kcp_out_
 struct dnstt_server {
     dnstt_server_transport tp;
     char domain[256];
-    uint8_t privkey[32];
+    uint8_t psk[32];
     char upstream[256];
     dnstt_mode mode;                 /* konfigurasi: tetap atau AUTO */
     int max_udp;
@@ -603,10 +603,10 @@ done:
     free(r);
 }
 
-/* ---------- thread sesi: KCP -> Noise -> smux -> accept ---------- */
-typedef struct noise_wrap { dnstt_noise *n; } noise_wrap;
-static int nw_write(void *ctx, const uint8_t *b, size_t n) { return dnstt_noise_write(((noise_wrap *)ctx)->n, b, n); }
-static int nw_read(void *ctx, uint8_t *b, size_t n) { return dnstt_noise_read(((noise_wrap *)ctx)->n, b, n); }
+/* ---------- thread sesi: KCP -> PSK -> smux -> accept ---------- */
+typedef struct psk_wrap { dnstt_psk *n; } psk_wrap;
+static int nw_write(void *ctx, const uint8_t *b, size_t n) { return dnstt_psk_write(((psk_wrap *)ctx)->n, b, n); }
+static int nw_read(void *ctx, uint8_t *b, size_t n) { return dnstt_psk_read(((psk_wrap *)ctx)->n, b, n); }
 
 static void session_kill(dnstt_server *sv, srv_session *ss) {
     pthread_mutex_lock(&sv->tab_mu);
@@ -625,8 +625,8 @@ static void session_kill(dnstt_server *sv, srv_session *ss) {
     /* HANYA bangunkan pembaca — JANGAN bebaskan ks di sini. Dulu
      * session_kill langsung memanggil dnstt_kcp_stream_free, padahal
      * pemanggilnya bisa reaper (thread lain) sementara thread sesi
-     * masih berada di tengah handshake Noise (ks_read) atau pompa
-     * smux masih membaca lewat Noise — membebaskan ks di bawah
+     * masih berada di tengah handshake PSK (ks_read) atau pompa
+     * smux masih membaca lewat PSK — membebaskan ks di bawah
      * mereka = use-after-free (crash SIGSEGV). Yang membebaskan ks
      * adalah thread sesi sendiri di akhir session_trampoline,
      * setelah ia keluar dari handshake/accept dan pompa smux sudah
@@ -902,7 +902,7 @@ static void dgram_handle_input(dnstt_server *sv, record *rec) {
         /* Laporan counter kelas khusus client (tujuan 0.0.0.0:0 +
          * magic numerik, lihat dnstt_dgram.h): catat ke log server
          * saja, jangan diteruskan, jangan buat entri peer. Hanya
-         * datagram yang lolos dekripsi sesi Noise yang sampai sini. */
+         * datagram yang lolos dekripsi sesi PSK yang sampai sini. */
         if (opp == 0 && oip[0] == 0 && oip[1] == 0 && oip[2] == 0 &&
             oip[3] == 0 && olen == DNSTT_DGRAM_COUNTER_LEN &&
             dg[0] == DNSTT_DGRAM_COUNTER_MAGIC0 &&
@@ -1002,31 +1002,31 @@ static void *session_trampoline(void *arg) {
     struct session_start *st = arg;
     dnstt_server *sv = st->sv; srv_session *ss = st->ss;
     free(st);
-    /* --- handshake Noise responder di atas stream KCP --- */
+    /* --- handshake PSK responder di atas stream KCP --- */
     srv_log("begin session %08x", ss->conv);
     dnstt_io kio = dnstt_kcp_stream_io(ss->ks);
     /* Deadline baca handshake (audit 2026-12-12): mekanisme yang sama
      * dengan trial client (dnstt_kcp_stream_set_read_deadline).
-     * Handshake yang macet -> ks_read gagal -> noise NULL -> sesi
+     * Handshake yang macet -> ks_read gagal -> enc NULL -> sesi
      * dibersihkan di bawah, bukan zombie 240 dtk. Deadline DICABUT
      * begitu handshake selesai: baca smux sesudahnya tanpa batas. */
     dnstt_kcp_stream_set_read_deadline(ss->ks, dnstt_now_ms() + HANDSHAKE_TIMEOUT_MS);
-    dnstt_noise *noise = dnstt_noise_server_new(&kio, sv->privkey);
+    dnstt_psk *enc = dnstt_psk_server_new(&kio, sv->psk);
     dnstt_kcp_stream_set_read_deadline(ss->ks, 0);
-    if (noise) {
+    if (enc) {
         pthread_mutex_lock(&sv->tab_mu);
         ss->hs_done = 1;
         pthread_mutex_unlock(&sv->tab_mu);
     }
     dnstt_smux_session *smux = NULL;
-    noise_wrap *wrap = NULL;
-    if (noise) {
+    psk_wrap *wrap = NULL;
+    if (enc) {
         /* Turunkan kunci datagram dari handshake hash sesi (tanpa
          * round-trip tambahan — kuncinya sudah ada di tangan sesudah
          * handshake). Cipher dibuat di sini; soket/thread/reassembler
          * dibuat MALAS saat query datagram pertama tiba. */
         uint8_t dk[32];
-        if (dnstt_noise_dgram_key(noise, dk) == 0) {
+        if (dnstt_psk_dgram_key(enc, dk) == 0) {
             dnstt_dgram_cipher *up = dnstt_dgram_cipher_new(dk, 0);
             dnstt_dgram_cipher *down = dnstt_dgram_cipher_new(dk, 1);
             if (up && down) {
@@ -1046,7 +1046,7 @@ static void *session_trampoline(void *arg) {
         memset(dk, 0, sizeof dk);
         wrap = malloc(sizeof *wrap);
         if (wrap) {
-            wrap->n = noise;
+            wrap->n = enc;
             dnstt_io nio = { wrap, nw_write, nw_read };
             smux = dnstt_smux_server_new(&nio);
         }
@@ -1091,7 +1091,7 @@ static void *session_trampoline(void *arg) {
         nanosleep(&ts, NULL);
     }
     if (smux) dnstt_smux_session_free(smux);
-    if (noise) dnstt_noise_free(noise);
+    if (enc) dnstt_psk_free(enc);
     free(wrap);
     /* Purge antrean downstream datagram CID ini + bebaskan state
      * datagram. Thread penerima sudah keluar (jobs==0 mencakupnya,
@@ -1703,13 +1703,13 @@ static void *reaper_main(void *arg) {
 }
 
 dnstt_server *dnstt_server_new(const dnstt_server_transport *tp, const char *domain,
-                               const uint8_t privkey[32], const char *upstream,
+                               const uint8_t psk[32], const char *upstream,
                                dnstt_mode mode, int max_udp) {
     dnstt_server *sv = calloc(1, sizeof *sv);
     if (!sv) return NULL;
     sv->tp = *tp;
     snprintf(sv->domain, sizeof sv->domain, "%s", domain);
-    memcpy(sv->privkey, privkey, 32);
+    memcpy(sv->psk, psk, 32);
     snprintf(sv->upstream, sizeof sv->upstream, "%s", upstream);
     sv->mode = mode;
     sv->max_udp = max_udp;

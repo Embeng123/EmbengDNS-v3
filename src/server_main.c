@@ -13,7 +13,7 @@
 #include "dnstt_server.h"
 #include "dnstt_kcp.h"   /* dnstt_kcp_set_window (jendela maksimum server) */
 #include "dnstt_socks5.h"
-#include "dnstt_noise.h"
+#include "dnstt_psk.h"
 /* Watermark pemilik: tertanam sebagai string di binary, tetap terbaca
  * pakai `strings` walaupun di-strip. Jangan dihapus — penanda Embeng. */
 __attribute__((used)) static const char embengdns_server_signature[] =
@@ -52,13 +52,14 @@ static int read_key_file(const char *path, uint8_t key[32]) {
     size_t r = fread(hex, 1, sizeof hex - 1, f);
     fclose(f);
     (void)r;
-    /* Go noise.ReadKey: hex, spasi/newline di sekitar ditoleransi */
+    /* hex, spasi/newline di sekitar ditoleransi */
     char *p = hex;
     while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
     return unhex(p, key, 32);
 }
-static int write_key_file(const char *path, const uint8_t key[32], int priv) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, priv ? 0400 : 0644);
+static int write_key_file(const char *path, const uint8_t key[32]) {
+    /* PSK rahasia: file hanya untuk pemilik. */
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0400);
     if (fd < 0) return -1;
     FILE *f = fdopen(fd, "w");
     if (!f) { close(fd); return -1; }
@@ -70,8 +71,8 @@ static int write_key_file(const char *path, const uint8_t key[32], int priv) {
 static void usage(const char *prog) {
     fprintf(stderr,
         "embengdns-server :: %s\n"
-        "usage: %s -gen-key [-privkey-file F] [-pubkey-file F]\n"
-        "       %s -udp <addr> -privkey-file <file> [-mode txt|atxt|1|2|3|4|5|6|10|28|48|64|65|auto] [-mtu N] <domain> <upstream>\n"
+        "usage: %s -gen-key [-psk-file F]\n"
+        "       %s -udp <addr> -psk-file <file> [-mode txt|atxt|1|2|3|4|5|6|10|28|48|64|65|auto] [-mtu N] <domain> <upstream>\n"
         "       mode: txt=DNSTT ori, atxt=header AAAA + body TXT (legacy XL), 1=A 2=NS 3=MD 4=MF 5=CNAME 6=SOA (modif HC), 10=NULL 28=AAAA asli 48=DNSKEY 64=SVCB 65=HTTPS, auto=ikut QTYPE client\n"
         "       mode manual lain (nama atau nomor QTYPE): uri(256), caa(257), mx(15), ptr(12), srv(33), cert(37), ds(43), sshfp(44), rrsig(46), nsec(47), nsec3(50), tlsa(52), smimea(53), hip(55), cds(59), openpgpkey(61), spf(99), hinfo(13), rp(17), naptr(35), kx(36), dname(39), mg(8), mr(9), wks(11), minfo(14), rt(21), sig(24), key(25), px(26), nxt(30), atma(34), a6(38), sink(40), apl(42), ipseckey(45), dhcid(49), nsec3param(51), ninfo(56), tkey(249)\n",
         embengdns_server_signature, prog, prog);
@@ -80,15 +81,14 @@ int main(int argc, char **argv) {
     /* Sama seperti client: relay menulis ke socket TCP upstream; peer
      * putus tak boleh membunuh server lewat SIGPIPE. */
     signal(SIGPIPE, SIG_IGN);
-    const char *udp_addr = NULL, *privkey_hex = NULL, *privkey_file = NULL, *pubkey_file = NULL, *mode_str = NULL;
+    const char *udp_addr = NULL, *psk_hex = NULL, *psk_file = NULL, *mode_str = NULL;
     int gen_key = 0, max_udp = 1232;
     const char *pos[2] = {0, 0}; int npos = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-gen-key")) gen_key = 1;
         else if (!strcmp(argv[i], "-udp") && i + 1 < argc) udp_addr = argv[++i];
-        else if (!strcmp(argv[i], "-privkey") && i + 1 < argc) privkey_hex = argv[++i];
-        else if (!strcmp(argv[i], "-privkey-file") && i + 1 < argc) privkey_file = argv[++i];
-        else if (!strcmp(argv[i], "-pubkey-file") && i + 1 < argc) pubkey_file = argv[++i];
+        else if (!strcmp(argv[i], "-psk") && i + 1 < argc) psk_hex = argv[++i];
+        else if (!strcmp(argv[i], "-psk-file") && i + 1 < argc) psk_file = argv[++i];
         else if (!strcmp(argv[i], "-mode") && i + 1 < argc) mode_str = argv[++i];
         else if (!strcmp(argv[i], "-mtu") && i + 1 < argc) max_udp = atoi(argv[++i]);
         else if (argv[i][0] == '-') { usage(argv[0]); return 2; }
@@ -96,29 +96,27 @@ int main(int argc, char **argv) {
         else { usage(argv[0]); return 2; }
     }
     if (gen_key) {
-        if (npos != 0 || udp_addr || privkey_hex) { usage(argv[0]); return 2; }
-        uint8_t priv[32], pub[32];
-        if (dnstt_noise_gen_keypair(priv, pub) != 0) { fprintf(stderr, "embengdns-server: gagal membuat keypair\n"); return 1; }
-        char hex[65];
-        if (privkey_file) {
-            if (write_key_file(privkey_file, priv, 1) != 0) { fprintf(stderr, "embengdns-server: gagal tulis %s: %s\n", privkey_file, strerror(errno)); return 1; }
-            printf("privkey written to %s\n", privkey_file);
-        } else { tohex(priv, 32, hex); printf("privkey %s\n", hex); }
-        if (pubkey_file) {
-            if (write_key_file(pubkey_file, pub, 0) != 0) { fprintf(stderr, "embengdns-server: gagal tulis %s: %s\n", pubkey_file, strerror(errno)); return 1; }
-            printf("pubkey  written to %s\n", pubkey_file);
-        } else { tohex(pub, 32, hex); printf("pubkey  %s\n", hex); }
+        if (npos != 0 || udp_addr || psk_hex) { usage(argv[0]); return 2; }
+        uint8_t psk[32];
+        if (dnstt_psk_gen(psk) != 0) { fprintf(stderr, "embengdns-server: gagal membuat PSK\n"); return 1; }
+        char hex[65]; tohex(psk, 32, hex);
+        if (psk_file) {
+            if (write_key_file(psk_file, psk) != 0) { fprintf(stderr, "embengdns-server: gagal tulis %s: %s\n", psk_file, strerror(errno)); return 1; }
+            printf("psk written to %s\n", psk_file);
+        }
+        printf("psk %s\n", hex);
+        printf("masukkan hex ini sebagai Kunci (PSK) di link akun; jaga rahasia\n");
         return 0;
     }
     if (!udp_addr || npos != 2) { usage(argv[0]); return 2; }
-    uint8_t privkey[32];
-    if (privkey_file && privkey_hex) { fprintf(stderr, "embengdns-server: pakai salah satu -privkey / -privkey-file\n"); return 2; }
-    if (privkey_file) {
-        if (read_key_file(privkey_file, privkey) != 0) { fprintf(stderr, "embengdns-server: privkey-file tidak valid: %s\n", privkey_file); return 1; }
-    } else if (privkey_hex) {
-        if (unhex(privkey_hex, privkey, 32) != 0) { fprintf(stderr, "embengdns-server: privkey harus 64 hex\n"); return 1; }
+    uint8_t psk[32];
+    if (psk_file && psk_hex) { fprintf(stderr, "embengdns-server: pakai salah satu -psk / -psk-file\n"); return 2; }
+    if (psk_file) {
+        if (read_key_file(psk_file, psk) != 0) { fprintf(stderr, "embengdns-server: psk-file tidak valid: %s\n", psk_file); return 1; }
+    } else if (psk_hex) {
+        if (unhex(psk_hex, psk, 32) != 0) { fprintf(stderr, "embengdns-server: psk harus 64 hex\n"); return 1; }
     } else {
-        fprintf(stderr, "embengdns-server: -privkey-file wajib (atau -privkey)\n");
+        fprintf(stderr, "embengdns-server: -psk-file wajib (atau -psk)\n");
         return 2;
     }
     dnstt_mode mode = DNSTT_MODE_TXT;
@@ -155,10 +153,8 @@ int main(int argc, char **argv) {
      * tetap hanya mengirim sebanyak yang client iklankan. Antrean
      * downstream per CID (QUEUE_SIZE) sudah >= angka ini. */
     dnstt_kcp_set_window(2048);
-    dnstt_server *sv = dnstt_server_new(&tp, pos[0], privkey, pos[1], mode, max_udp);
+    dnstt_server *sv = dnstt_server_new(&tp, pos[0], psk, pos[1], mode, max_udp);
     if (!sv) { fprintf(stderr, "embengdns-server: gagal inisialisasi\n"); return 1; }
-    uint8_t pub[32]; char hex[65];
-    if (dnstt_noise_pubkey_from_privkey(privkey, pub) == 0) { tohex(pub, 32, hex); fprintf(stderr, "embengdns-server: pubkey %s\n", hex); }
     fprintf(stderr, "embengdns-server: mendengarkan UDP %s, domain %s, upstream %s, mode %s, mtu %d\n",
             udp_addr, pos[0], pos[1], mode_str ? mode_str : "txt", max_udp);
     /* SOCKS5 built-in (pengganti 3proxy): listener di 127.0.0.1:1080.
