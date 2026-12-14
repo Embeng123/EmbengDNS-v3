@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Palet v2 mode GELAP: sama seperti UI #97 (gelap hangat +
+    <!-- Palet v3 mode GELAP: sama seperti UI #97 (gelap hangat +
          aksen oranye/kuning). Nama warna sama persis dengan
          values/colors.xml; Android memilih folder ini saat HP
          memakai tema gelap. -->
     <color name="embeng_background">#14100D</color>
-    <color name="embeng_surface">#201913</color>
-    <color name="embeng_surface_variant">#2A2119</color>
-    <color name="embeng_surface_inset">#17120E</color>
+    <color name="embeng_surface">#241B13</color>
+    <color name="embeng_surface_variant">#2E2318</color>
+    <color name="embeng_surface_inset">#1B140F</color>
     <color name="embeng_outline">#3D3024</color>
     <color name="embeng_outline_variant">#2E251C</color>
 

@@ -40,5 +40,23 @@
         <item name="android:textColorPrimary">@color/embeng_text_primary</item>
         <item name="android:textColorSecondary">@color/embeng_text_secondary</item>
         <item name="android:textColorHint">@color/embeng_text_muted</item>
+
+        <!-- Sudut membulat besar ala Material 3 Expressive untuk
+             dialog dan komponen Material bawaan. -->
+        <item name="shapeAppearanceSmallComponent">@style/Shape.Embeng.Small</item>
+        <item name="shapeAppearanceMediumComponent">@style/Shape.Embeng.Medium</item>
+        <item name="shapeAppearanceLargeComponent">@style/Shape.Embeng.Large</item>
+    </style>
+    <style name="Shape.Embeng.Small" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">14dp</item>
+    </style>
+    <style name="Shape.Embeng.Medium" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">20dp</item>
+    </style>
+    <style name="Shape.Embeng.Large" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">28dp</item>
     </style>
 </resources>
