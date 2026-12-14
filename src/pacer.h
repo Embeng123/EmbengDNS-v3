@@ -1,0 +1,44 @@
+/* Adaptive token-bucket pacer untuk jalur DNS EmbengDNS (prototipe).
+ *
+ * Tujuan: mengunci laju query DNS (QPS) secara rata (pacing), lalu
+ * menyesuaikan QPS naik/turun bertahap mengikuti loss + RTT, supaya
+ * tidak memicu rate-limit resolver operator (by.U/Telkomsel/XL).
+ *
+ * Bukan Brutal CC: laju tidak pernah dipaksa; saat loss naik atau
+ * RTT membengkak, QPS dipotong (multiplicative decrease), saat jalur
+ * bersih QPS naik pelan (additive increase) — pola AIMD ala BBR-lite.
+ */
+#ifndef EMBENG_PACER_H
+#define EMBENG_PACER_H
+
+#include <stdint.h>
+
+typedef struct {
+    double qps;          /* laju target query/detik saat ini */
+    double qps_min;      /* lantai (jangan sampai tunnel mati) */
+    double qps_max;      /* plafon (jangan picu rate-limit operator) */
+    double tokens;       /* token bucket saat ini */
+    double burst;        /* kapasitas bucket (query) */
+    uint64_t last_ms;    /* isi ulang terakhir */
+    double rtt_ewma_ms;  /* RTT rata-rata bergerak */
+    double rtt_min_ms;   /* RTT terbaik teramati */
+    uint32_t sent;       /* query terkirim sejak penyesuaian terakhir */
+    uint32_t lost;       /* query hilang sejak penyesuaian terakhir */
+    uint64_t last_adj_ms;
+} embeng_pacer;
+
+/* qps_awal: mulai konservatif, mis. 20. qps_max per operator nanti:
+ * by.U ~60, XL lebih longgar. burst kecil (4) = pacing rata. */
+void pacer_init(embeng_pacer *p, double qps_awal, double qps_min,
+                double qps_max, double burst, uint64_t now_ms);
+
+/* Boleh kirim 1 query sekarang? 1 = boleh (token dipotong). */
+int pacer_try_send(embeng_pacer *p, uint64_t now_ms);
+
+/* ms sampai token berikutnya tersedia (0 bila boleh sekarang). */
+uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms);
+
+/* Lapor hasil: rtt_ms >= 0 bila dibalas, -1 bila timeout/hilang. */
+void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms);
+
+#endif
