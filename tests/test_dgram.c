@@ -1,6 +1,6 @@
 /* Tes unit jalur datagram murni v2 (modul fondasi dnstt_dgram):
  * framing round-trip, AEAD + tamper, KDF, peta peer, reassembly,
- * size helper, namespace query "d0", dan kunci datagram Noise
+ * size helper, namespace query "d0", dan kunci datagram PSK
  * (handshake client<->server lewat pipa dalam memori — sandbox
  * memblokir semua UDP). */
 #define _POSIX_C_SOURCE 200809L
@@ -15,7 +15,7 @@
 #include <sys/socket.h>
 #include "../src/dnstt_dgram.h"
 #include "../src/dnstt_dns.h"
-#include "../src/dnstt_noise.h"
+#include "../src/dnstt_psk.h"
 
 static int fails = 0;
 #define CHECK(cond, ...) do { \
@@ -523,7 +523,7 @@ static void test_dns_dgram(void) {
     SECTION_END("namespace query d0");
 }
 
-/* ================= kunci datagram Noise ================= */
+/* ================= kunci datagram PSK ================= */
 struct fd_ctx { int rfd, wfd; };
 static int fd_write_all(void *ctx, const uint8_t *buf, size_t len) {
     struct fd_ctx *f = ctx;
@@ -549,28 +549,28 @@ struct srv_arg { struct fd_ctx io; uint8_t priv[32]; int rc; uint8_t key[32]; in
 static void *server_thread(void *arg) {
     struct srv_arg *a = arg;
     dnstt_io io = { &a->io, fd_write_all, fd_read_exact };
-    dnstt_noise *n = dnstt_noise_server_new(&io, a->priv);
+    dnstt_psk *n = dnstt_psk_server_new(&io, a->priv);
     if (!n) { a->rc = -1; return NULL; }
-    a->got = dnstt_noise_dgram_key(n, a->key);
+    a->got = dnstt_psk_dgram_key(n, a->key);
     /* transport tetap jalan sesudah KDF: baca 4 byte dari client */
     uint8_t buf[4];
-    a->rc = dnstt_noise_read(n, buf, sizeof buf) == 0 && memcmp(buf, "ping", 4) == 0 ? 0 : -2;
-    dnstt_noise_free(n);
+    a->rc = dnstt_psk_read(n, buf, sizeof buf) == 0 && memcmp(buf, "ping", 4) == 0 ? 0 : -2;
+    dnstt_psk_free(n);
     return NULL;
 }
 
-static void test_noise_dgram_key(void) {
+static void test_psk_dgram_key(void) {
     SECTION_START();
-    printf("== kunci datagram Noise ==\n");
+    printf("== kunci datagram PSK ==\n");
     uint8_t priv[32], pub[32];
-    /* kunci tes yang sama dengan test_noise_unit (pasangan Go DNSTT) */
+    /* kunci tes yang sama dengan test_psk_unit (pasangan Go DNSTT) */
     const char *privhex = "9ef2d8d8a76a79f4c13cd8600ebfe91f9c351daa79363743d3407c2237011262";
     for (int i = 0; i < 32; i++) {
         unsigned int v;
         sscanf(privhex + 2 * i, "%2x", &v);
         priv[i] = (uint8_t)v;
     }
-    CHECK(dnstt_noise_pubkey_from_privkey(priv, pub) == 0, "derive pubkey");
+    CHECK(dnstt_psk_pubkey_from_privkey(priv, pub) == 0, "derive pubkey");
     int c2s[2], s2c[2];
     CHECK(pipe(c2s) == 0 && pipe(s2c) == 0, "pipe");
     struct srv_arg sa;
@@ -581,14 +581,14 @@ static void test_noise_dgram_key(void) {
     CHECK(pthread_create(&th, NULL, server_thread, &sa) == 0, "buat thread server");
     struct fd_ctx cio = { s2c[0], c2s[1] };
     dnstt_io cio_io = { &cio, fd_write_all, fd_read_exact };
-    dnstt_noise *cli = dnstt_noise_client_new(&cio_io, pub);
-    CHECK(cli != NULL, "handshake client Noise");
+    dnstt_psk *cli = dnstt_psk_client_new(&cio_io, pub);
+    CHECK(cli != NULL, "handshake client PSK");
     uint8_t ckey[32];
-    int crc = cli ? dnstt_noise_dgram_key(cli, ckey) : -1;
+    int crc = cli ? dnstt_psk_dgram_key(cli, ckey) : -1;
     CHECK(crc == 0, "dgram_key client rc=%d", crc);
     if (cli) {
-        CHECK(dnstt_noise_write(cli, (const uint8_t *)"ping", 4) == 0, "tulis transport sesudah KDF");
-        dnstt_noise_free(cli);
+        CHECK(dnstt_psk_write(cli, (const uint8_t *)"ping", 4) == 0, "tulis transport sesudah KDF");
+        dnstt_psk_free(cli);
     }
     pthread_join(th, NULL);
     CHECK(sa.rc == 0, "handshake server + baca transport (rc=%d)", sa.rc);
@@ -597,9 +597,9 @@ static void test_noise_dgram_key(void) {
         CHECK(memcmp(ckey, sa.key, 32) == 0, "kunci datagram client != server");
     /* kunci nol / belum handshake: dgram_key harus gagal */
     uint8_t tmp[32];
-    CHECK(dnstt_noise_dgram_key(NULL, tmp) == -1, "dgram_key NULL lolos");
+    CHECK(dnstt_psk_dgram_key(NULL, tmp) == -1, "dgram_key NULL lolos");
     close(c2s[0]); close(c2s[1]); close(s2c[0]); close(s2c[1]);
-    SECTION_END("kunci datagram Noise");
+    SECTION_END("kunci datagram PSK");
 }
 
 int main(void) {
@@ -610,7 +610,7 @@ int main(void) {
     test_reasm_drops();
     test_sizes();
     test_dns_dgram();
-    test_noise_dgram_key();
+    test_psk_dgram_key();
     if (fails) { printf("TES DGRAM: %d GAGAL\n", fails); return 1; }
     printf("SEMUA TES DGRAM LULUS\n");
     return 0;

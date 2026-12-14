@@ -1,5 +1,5 @@
 /* Tes integrasi server jalur datagram murni v2 (EmbengDNS v3):
- * client KCP+Noise minimal lawan inti server asli lewat transport pipa
+ * client KCP+PSK minimal lawan inti server asli lewat transport pipa
  * berisi wire DNS asli; transport UDP server DIPALSUKAN (dalam memori)
  * karena sandbox memblokir semua UDP termasuk loopback.
  *
@@ -68,7 +68,7 @@
 #include "../src/dnstt_dns.h"
 #include "../src/dnstt_kcp.h"
 #include "../src/dnstt_kcp_stream.h"
-#include "../src/dnstt_noise.h"
+#include "../src/dnstt_psk.h"
 #include "../src/dnstt_server.h"
 #include "../src/dnstt_smux.h"
 #include "../src/dnstt_udp_relay.h"
@@ -252,10 +252,10 @@ static int tcp_listen(int port) {
     return fd;
 }
 
-/* ================= client KCP+Noise minimal ================= */
-/* Bukan dnstt_session: sesi itu menyembunyikan objek Noise-nya, dan tes
- * butuh kunci datagram sisi client (dnstt_noise_dgram_key). Jadi client
- * minimal ini memakai dnstt_kcp_stream + dnstt_noise_client_new
+/* ================= client KCP+PSK minimal ================= */
+/* Bukan dnstt_session: sesi itu menyembunyikan objek PSK-nya, dan tes
+ * butuh kunci datagram sisi client (dnstt_psk_dgram_key). Jadi client
+ * minimal ini memakai dnstt_kcp_stream + dnstt_psk_client_new
  * langsung, dengan pola transport yang sama (query TXT/A/AAAA via pipa,
  * jawaban di-extract + di-deframe + diberi makan ke KCP). */
 struct mini_client {
@@ -265,7 +265,7 @@ struct mini_client {
     uint32_t conv;
     dnstt_mode mode;
     dnstt_kcp_stream *ks;
-    dnstt_noise *noise;
+    dnstt_psk *psk;
     dnstt_smux_session *smux;
     dnstt_dgram_cipher *up, *down;
     uint8_t key[32];
@@ -350,17 +350,17 @@ static int mc_handshake(struct mini_client *mc, const uint8_t pub[32]) {
     mc->ks = dnstt_kcp_stream_new(mc->conv, mtu, mc_kcp_output, mc);
     if (!mc->ks) return -1;
     dnstt_io io = dnstt_kcp_stream_io(mc->ks);
-    mc->noise = dnstt_noise_client_new(&io, pub);
-    if (!mc->noise) return -1;
-    if (dnstt_noise_dgram_key(mc->noise, mc->key) != 0) return -1;
+    mc->psk = dnstt_psk_client_new(&io, pub);
+    if (!mc->psk) return -1;
+    if (dnstt_psk_dgram_key(mc->psk, mc->key) != 0) return -1;
     mc->up = dnstt_dgram_cipher_new(mc->key, 0);
     mc->down = dnstt_dgram_cipher_new(mc->key, 1);
     if (!mc->up || !mc->down) return -1;
     return 0;
 }
-struct noise_io_ctx { dnstt_noise *n; };
-static int nw_write(void *ctx, const uint8_t *b, size_t n) { return dnstt_noise_write(((struct noise_io_ctx *)ctx)->n, b, n); }
-static int nw_read(void *ctx, uint8_t *b, size_t n) { return dnstt_noise_read(((struct noise_io_ctx *)ctx)->n, b, n); }
+struct psk_io_ctx { dnstt_psk *n; };
+static int nw_write(void *ctx, const uint8_t *b, size_t n) { return dnstt_psk_write(((struct psk_io_ctx *)ctx)->n, b, n); }
+static int nw_read(void *ctx, uint8_t *b, size_t n) { return dnstt_psk_read(((struct psk_io_ctx *)ctx)->n, b, n); }
 
 /* ================= pompa query KCP client -> server ================= */
 struct srv_tp { struct wq *out; };
@@ -782,7 +782,7 @@ static int run_txt_child(const uint8_t priv[32], const uint8_t pub[32]) {
     }
     /* (d) datagram + stream TCP bersamaan dalam SATU sesi. */
     {
-        struct noise_io_ctx nctx = { mc->noise };
+        struct psk_io_ctx nctx = { mc->psk };
         dnstt_io nio = { &nctx, nw_write, nw_read };
         mc->smux = dnstt_smux_client_new(&nio);
         CHECK(mc->smux != NULL, "[txt] GAGAL buat smux client");
@@ -1334,7 +1334,7 @@ int main(void) {
     alarm(180);
     uint8_t priv[32], pub[32];
     unhex("9ef2d8d8a76a79f4c13cd8600ebfe91f9c351daa79363743d3407c2237011262", priv, 32);
-    if (dnstt_noise_pubkey_from_privkey(priv, pub) != 0) { printf("GAGAL derive pubkey\n"); return 1; }
+    memcpy(pub, priv, 32); /* PSK sama dua sisi */
     int efd = tcp_listen(19002);
     if (efd < 0) { printf("GAGAL listen echo\n"); return 1; }
     pthread_t et;

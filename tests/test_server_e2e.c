@@ -3,7 +3,7 @@
 /* Tes ujung-ke-ujung Tahap 8: client embengdns asli (dnstt_session)
  * lawan inti server asli (dnstt_server) lewat transport pipa berisi
  * wire DNS asli; upstream server = echo TCP lokal. Membuktikan rantai
- * penuh server: parse query -> sesi KCP -> Noise responder -> smux
+ * penuh server: parse query -> sesi KCP -> PSK responder -> smux
  * server -> relay TCP -> bundel response per mode. */
 #include <stdio.h>
 #include <string.h>
@@ -15,7 +15,7 @@
 #include <sys/socket.h>
 #include "../src/dnstt_session.h"
 #include "../src/dnstt_server.h"
-#include "../src/dnstt_noise.h"
+#include "../src/dnstt_psk.h"
 /* ================= antrean wire ================= */
 #define WQ_MAX 512
 struct wq { pthread_mutex_t mu; pthread_cond_t cond; uint8_t *data[WQ_MAX]; size_t len[WQ_MAX]; int head, tail, count; };
@@ -344,7 +344,7 @@ static int run_counter_child(const uint8_t priv[32], const uint8_t pub[32]) {
 int main(void) {
     uint8_t priv[32], pub[32];
     unhex("9ef2d8d8a76a79f4c13cd8600ebfe91f9c351daa79363743d3407c2237011262", priv, 32);
-    if (dnstt_noise_pubkey_from_privkey(priv, pub) != 0) { printf("GAGAL derive pubkey\n"); return 1; }
+    memcpy(pub, priv, 32); /* PSK sama dua sisi */
     int efd = tcp_listen(19001);
     if (efd < 0) { printf("GAGAL listen echo\n"); return 1; }
     pthread_t et;

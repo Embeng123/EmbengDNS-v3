@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 /* Tes ujung-ke-ujung Tahap 5: seluruh tumpukan client embengdns
- * (TCP lokal -> smux -> Noise -> KCP -> wire DNS) lawan server mini
- * yang memakai blok yang sama dari sisi server (KCP + Noise responder
- * noise-c + smux echo), disambung transport pipa berisi wire DNS asli.
+ * (TCP lokal -> smux -> PSK -> KCP -> wire DNS) lawan server mini
+ * yang memakai blok yang sama dari sisi server (KCP + PSK responder
+ * psk-c + smux echo), disambung transport pipa berisi wire DNS asli.
  * UDP sandbox terblokir total, jadi pipa menggantikan soket UDP;
  * format wire DNS-nya tetap yang asli. */
 #include <stdio.h>
@@ -12,7 +12,6 @@
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include <noise/protocol.h>
 #include "../src/dnstt_session.h"
 #include "../src/dnstt_dns.h"
 #include "../src/base32.h"
@@ -163,81 +162,25 @@ static void *server_loop(void *arg) {
     }
     return NULL;
 }
-/* --- aplikasi server: Noise responder + smux echo --- */
-static int frame_read(dnstt_io *io, uint8_t *buf, size_t *len) {
-    uint8_t h[2];
-    if (io->read_exact(io->ctx, h, 2) != 0) return -1;
-    *len = ((size_t)h[0] << 8) | h[1];
-    return io->read_exact(io->ctx, buf, *len);
+/* --- aplikasi server: PSK responder + smux echo --- */
+struct srv_psk { dnstt_psk *n; pthread_mutex_t wmu; };
+static int srv_psk_write(void *ctx, const uint8_t *buf, size_t len) {
+    struct srv_psk *sc = ctx; pthread_mutex_lock(&sc->wmu);
+    int rc = dnstt_psk_write(sc->n, buf, len); pthread_mutex_unlock(&sc->wmu); return rc;
 }
-static int frame_write(dnstt_io *io, const uint8_t *buf, size_t len) {
-    uint8_t h[2] = { (uint8_t)(len >> 8), (uint8_t)len };
-    if (io->write_all(io->ctx, h, 2) != 0) return -1;
-    return io->write_all(io->ctx, buf, len);
-}
-struct srv_cipher { void *send_cs, *recv_cs; dnstt_io *under; pthread_mutex_t wmu; };
-static int srv_noise_write(void *ctx, const uint8_t *buf, size_t len) {
-    struct srv_cipher *sc = ctx;
-    static uint8_t enc[65536];
-    pthread_mutex_lock(&sc->wmu);
-    size_t off = 0; int rc = 0;
-    while (off < len) {
-        size_t chunk = len - off > 4096 ? 4096 : len - off;
-        memcpy(enc, buf + off, chunk);
-        NoiseBuffer b; noise_buffer_set_inout(b, enc, chunk, sizeof enc);
-        if (noise_cipherstate_encrypt((NoiseCipherState *)sc->send_cs, &b) != NOISE_ERROR_NONE) { rc = -1; break; }
-        if (frame_write(sc->under, enc, b.size) != 0) { rc = -1; break; }
-        off += chunk;
-    }
-    pthread_mutex_unlock(&sc->wmu);
-    return rc;
-}
-static int srv_noise_read(void *ctx, uint8_t *buf, size_t len) {
-    struct srv_cipher *sc = ctx;
-    static uint8_t enc[65536];
-    static uint8_t plain[65536]; static size_t plen = 0, poff = 0;
-    size_t off = 0;
-    while (off < len) {
-        if (poff >= plen) {
-            size_t elen;
-            if (frame_read(sc->under, enc, &elen) != 0) return -1;
-            NoiseBuffer b; noise_buffer_set_inout(b, enc, elen, sizeof enc);
-            if (noise_cipherstate_decrypt((NoiseCipherState *)sc->recv_cs, &b) != NOISE_ERROR_NONE) return -1;
-            memcpy(plain, enc, b.size); plen = b.size; poff = 0;
-            if (b.size == 0) continue;
-        }
-        size_t avail = plen - poff, take = avail < (len - off) ? avail : (len - off);
-        memcpy(buf + off, plain + poff, take); poff += take; off += take;
-    }
-    return 0;
+static int srv_psk_read(void *ctx, uint8_t *buf, size_t len) {
+    return dnstt_psk_read(((struct srv_psk *)ctx)->n, buf, len);
 }
 static void *server_app(void *arg) {
     struct server *sv = arg;
     while (!sv->started) { struct timespec ts = { 0, 10 * 1000 * 1000 }; nanosleep(&ts, NULL); }
     dnstt_io kio = dnstt_kcp_stream_io(sv->ks);
-    /* handshake Noise responder */
-    NoiseHandshakeState *hs = NULL;
-    if (noise_handshakestate_new_by_name(&hs, "Noise_NK_25519_ChaChaPoly_BLAKE2s", NOISE_ROLE_RESPONDER) != NOISE_ERROR_NONE) return NULL;
-    noise_handshakestate_set_prologue(hs, "dnstt 2020-04-13", strlen("dnstt 2020-04-13"));
-    NoiseDHState *dh = noise_handshakestate_get_local_keypair_dh(hs);
-    noise_dhstate_set_keypair_private(dh, SERVER_PRIV, 32);
-    noise_handshakestate_start(hs);
-    uint8_t msg[4096]; size_t mlen;
-    struct srv_cipher sc; sc.under = &kio; pthread_mutex_init(&sc.wmu, NULL);
-    NoiseBuffer mb;
-    if (frame_read(&kio, msg, &mlen) != 0) return NULL;
-    noise_buffer_set_input(mb, msg, mlen);
-    if (noise_handshakestate_read_message(hs, &mb, NULL) != NOISE_ERROR_NONE) { fprintf(stderr, "[server] noise read_message gagal\n"); return NULL; }
-    noise_buffer_set_output(mb, msg, sizeof msg);
-    if (noise_handshakestate_write_message(hs, &mb, NULL) != NOISE_ERROR_NONE) { fprintf(stderr, "[server] noise write_message gagal\n"); return NULL; }
-    if (frame_write(&kio, msg, mb.size) != 0) return NULL;
-    NoiseCipherState *cs1, *cs2;
-    if (noise_handshakestate_split(hs, &cs1, &cs2) != NOISE_ERROR_NONE) return NULL;
-    /* noise-c split sadar peran: argumen pertama = kirim, kedua = terima */
-    sc.send_cs = cs1; sc.recv_cs = cs2;
-    noise_handshakestate_free(hs);
-    fprintf(stderr, "[server] handshake Noise OK\n");
-    dnstt_io nio = { &sc, srv_noise_write, srv_noise_read };
+    /* handshake PSK responder */
+    dnstt_psk *psk = dnstt_psk_server_new(&kio, SERVER_PRIV);
+    if (!psk) { fprintf(stderr, "[server] handshake PSK gagal\n"); return NULL; }
+    struct srv_psk sc; sc.n = psk; pthread_mutex_init(&sc.wmu, NULL);
+    fprintf(stderr, "[server] handshake PSK OK\n");
+    dnstt_io nio = { &sc, srv_psk_write, srv_psk_read };
     /* smux echo loop */
     for (;;) {
         uint8_t hdr[8];
@@ -248,7 +191,7 @@ static void *server_app(void *arg) {
         static uint8_t data[65536];
         if (cmd == 4) { uint8_t upd[8]; if (nio.read_exact(nio.ctx, upd, 8) != 0) return NULL; continue; }
         if (len > 0 && nio.read_exact(nio.ctx, data, len) != 0) return NULL;
-        if (cmd == 2) { /* PSH: echo kembali (srv_noise_write sudah mengunci wmu) */
+        if (cmd == 2) { /* PSH: echo kembali (srv_psk_write sudah mengunci wmu) */
             uint8_t oh[8]; memcpy(oh, hdr, 8);
             if (nio.write_all(nio.ctx, oh, 8) != 0) return NULL;
             if (len > 0 && nio.write_all(nio.ctx, data, len) != 0) return NULL;
@@ -307,7 +250,7 @@ static int write_all_fd(int fd, const uint8_t *b, size_t n) { size_t o = 0; whil
 static int read_exact_fd(int fd, uint8_t *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = read(fd, b + o, n - o); if (r <= 0) return -1; o += (size_t)r; } return 0; }
 int main(void) {
     unhex("9ef2d8d8a76a79f4c13cd8600ebfe91f9c351daa79363743d3407c2237011262", SERVER_PRIV, 32);
-    if (dnstt_noise_pubkey_from_privkey(SERVER_PRIV, SERVER_PUB) != 0) { printf("GAGAL derive pubkey\n"); return 1; }
+    memcpy(SERVER_PUB, SERVER_PRIV, 32); /* PSK sama dua sisi */
     static struct wq q_c2s, q_s2c;
     wq_init(&q_c2s); wq_init(&q_s2c);
     static struct server sv;
@@ -322,8 +265,8 @@ int main(void) {
     dnstt_session *sess = dnstt_session_new(&tp, DOMAIN, -1);
     if (!sess) { printf("GAGAL buat sesi\n"); return 1; }
     g_smux = dnstt_session_connect(sess, SERVER_PUB);
-    if (!g_smux) { printf("GAGAL handshake sesi (KCP/Noise/smux)\n"); return 1; }
-    printf("sesi penuh: OK (KCP lewat wire DNS + Noise + smux tersambung)\n");
+    if (!g_smux) { printf("GAGAL handshake sesi (KCP/PSK/smux)\n"); return 1; }
+    printf("sesi penuh: OK (KCP lewat wire DNS + PSK + smux tersambung)\n");
     /* listener lokal seperti main.c */
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1; setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);

@@ -26,7 +26,7 @@
 #include <time.h>
 #include "../src/dnstt_session.h"
 #include "../src/dnstt_server.h"
-#include "../src/dnstt_noise.h"
+#include "../src/dnstt_psk.h"
 #include "../src/dnstt_udp_relay.h"
 
 static int fails = 0;
@@ -576,7 +576,7 @@ int main(void) {
     if (fails) { printf("UNIT: %d GAGAL\n", fails); return 1; }
     uint8_t priv[32], pub[32];
     unhex("9ef2d8d8a76a79f4c13cd8600ebfe91f9c351daa79363743d3407c2237011262", priv, 32);
-    if (dnstt_noise_pubkey_from_privkey(priv, pub) != 0) { printf("GAGAL derive pubkey\n"); return 1; }
+    memcpy(pub, priv, 32); /* PSK sama dua sisi */
     int efd = tcp_listen(19001);
     if (efd < 0) { printf("GAGAL listen echo\n"); return 1; }
     pthread_t et;

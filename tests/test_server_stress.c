@@ -3,10 +3,10 @@
 /* Tes stres teardown server (2026-12-08, perbaikan crash SIGSEGV):
  * Banyak sesi dibuka lalu server dimatikan mendadak (dnstt_server_free
  * -> session_kill dari thread lain) saat sesi berada di tengah
- * handshake Noise, saat stream aktif mengalirkan data, dan saat sesi
+ * handshake PSK, saat stream aktif mengalirkan data, dan saat sesi
  * hanya handshake lalu idle. Inilah skenario crash lapangan (3x
  * SIGSEGV, terakhir 2026-12-08 12:35 saat handshake NULL): race
- * teardown lama membebaskan KCP/Noise di bawah thread yang masih
+ * teardown lama membebaskan KCP/PSK di bawah thread yang masih
  * memakainya. Tes satu-sesi (test_server_e2e) TIDAK menangkap race
  * ini — tes ini syarat kelulusan perbaikan.
  *
@@ -26,7 +26,7 @@
 #include <time.h>
 #include "../src/dnstt_session.h"
 #include "../src/dnstt_server.h"
-#include "../src/dnstt_noise.h"
+#include "../src/dnstt_psk.h"
 
 /* ================= antrean wire ================= */
 #define WQ_MAX 512
@@ -343,7 +343,7 @@ static int run_scen(int s, const uint8_t priv[32], const uint8_t pub[32]) {
 int main(void) {
     uint8_t priv[32], pub[32];
     unhex("9ef2d8d8a76a79f4c13cd8600ebfe91f9c351daa79363743d3407c2237011262", priv, 32);
-    if (dnstt_noise_pubkey_from_privkey(priv, pub) != 0) { printf("GAGAL derive pubkey\n"); return 1; }
+    memcpy(pub, priv, 32); /* PSK sama dua sisi */
     int efd = tcp_listen(19001);
     if (efd < 0) { printf("GAGAL listen echo\n"); return 1; }
     pthread_t et;

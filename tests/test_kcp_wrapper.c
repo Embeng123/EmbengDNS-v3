@@ -47,7 +47,7 @@ int main(void) {
     printf("loopback lossy 15%%: OK (5000 byte utuh, %d paket hilang & dikirim ulang)\n", ab.dropped + ba.dropped);
     dnstt_kcp_free(A); dnstt_kcp_free(B);
     /* Regresi: tulis besar di MTU kecil. ikcp_send menolak satu
-     * panggilan >= 128 segmen; di MTU 50 (mss 26) satu chunk Noise
+     * panggilan >= 128 segmen; di MTU 50 (mss 26) satu chunk PSK
      * 4112 byte = 159 segmen -> -2, dan ks_write yang me-retry tanpa
      * mengecilkan potongan macet selamanya (echo 20 KB mode A: 0 byte
      * setelah MTU sesi A mengecil ke 50). dnstt_kcp_send harus memotong

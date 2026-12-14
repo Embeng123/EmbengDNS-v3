@@ -36,7 +36,7 @@
  * memakai $(filter-out src/dnstt_session.c,$(SRC)).
  * Transport palsu: blackhole — kirim dihitung, jawaban TIDAK PERNAH
  * datang (persis kondisi terowongan macet di #59). dgram_ready
- * dinyalakan manual di tes (tanpa handshake Noise, burst tidak
+ * dinyalakan manual di tes (tanpa handshake PSK, burst tidak
  * butuh cipher — hanya butuh flag siap); burst hanya menguji
  * gating headroom, bukan enkripsi (itu sudah diuji test_dgram*).
  */

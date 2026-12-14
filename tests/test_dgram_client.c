@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 /* Tes integrasi client jalur datagram murni v2 (EmbengDNS v3):
- * sesi client asli + server DNSTT asli (KCP/Noise/smux) lewat
+ * sesi client asli + server DNSTT asli (KCP/PSK/smux) lewat
  * transport pipa berisi wire DNS asli; server palsu mencegat query
  * datagram (marker "d0") dan menjawabnya sendiri (echo downstream),
  * query KCP diteruskan ke server asli. UDP sandbox terblokir total,
@@ -69,7 +69,7 @@
 #include <time.h>
 #include "../src/dnstt_session.h"
 #include "../src/dnstt_server.h"
-#include "../src/dnstt_noise.h"
+#include "../src/dnstt_psk.h"
 #include "../src/dnstt_dgram.h"
 #include "../src/dnstt_dns.h"
 #include "../src/dnstt_udp_relay.h"
@@ -842,7 +842,7 @@ int main(void) {
     int errfd = open("/tmp/test_dgram_client.stderr", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (errfd >= 0) { dup2(errfd, STDERR_FILENO); if (errfd != STDERR_FILENO) close(errfd); }
     unhex("9ef2d8d8a76a79f4c13cd8600ebfe91f9c351daa79363743d3407c2237011262", SERVER_PRIV, 32);
-    if (dnstt_noise_pubkey_from_privkey(SERVER_PRIV, SERVER_PUB) != 0) { printf("GAGAL derive pubkey\n"); return 1; }
+    memcpy(SERVER_PUB, SERVER_PRIV, 32); /* PSK sama dua sisi */
     int efd = tcp_listen(19011);
     if (efd < 0) { printf("GAGAL listen echo 19011\n"); return 1; }
     pthread_t et;
