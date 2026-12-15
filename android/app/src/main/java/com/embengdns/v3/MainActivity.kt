@@ -77,6 +77,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
     private lateinit var scrollContent: ScrollView
+    // Flush log digabung (maks ~4x/detik): listener lama memasang
+    // teks penuh (s.d. 100 rb char) ke UI thread TIAP baris mesin —
+    // di jalur AAAA baris .h/.s datang rapat, UI thread tenggelam
+    // setText+layout dan log tampak tidak muncul sama sekali
+    // (lapangan PR #8, 2026-12-16). Build Daniel yang log-nya
+    // muncul memakai penggabungan ini; salvage PR #8 membuangnya.
+    @Volatile private var pendingLogText = ""
+    @Volatile private var logFlushScheduled = false
+    // Satu ping pada satu waktu: timeout ping 15 dtk > interval
+    // bawaan 10 dtk, tanpa penjaga ini thread ping menumpuk dan
+    // kegagalan yang sama terhitung berkali-kali.
+    private val pingInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private lateinit var btnClearLog: ImageButton
     private lateinit var layoutProfiles: LinearLayout
     private lateinit var btnMenu: Button
@@ -1077,9 +1089,34 @@ class MainActivity : AppCompatActivity() {
         val threshold = (48 * resources.displayMetrics.density).toInt()
         val nearBottom = child == null ||
             scrollContent.scrollY + scrollContent.height >= child.height - threshold
-        tvLog.text = full
+        // Tampilkan ekornya saja: layout teks 100 rb char tiap
+        // flush tetap berat di HP kelas A51 walau sudah digabung.
+        tvLog.text = if (full.length > 20000) full.substring(full.length - 20000) else full
         if (nearBottom) {
             scrollContent.post { scrollContent.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    /** Pasang listener log versi gabungan + baris bukti hidup.
+     *  Dipakai onCreate DAN onResume — dulu onResume memasang
+     *  listener mentah tanpa penggabungan, membatalkan perbaikan
+     *  tiap layar kembali terlihat. */
+    private fun installLogListener() {
+        if (TunnelLog.text().isEmpty()) {
+            TunnelLog.add("EmbengDNS siap. Ketuk SAMBUNGKAN.")
+        }
+        tvLog.text = TunnelLog.text().let {
+            if (it.length > 20000) it.substring(it.length - 20000) else it
+        }
+        TunnelLog.listener = { full ->
+            pendingLogText = full
+            if (!logFlushScheduled) {
+                logFlushScheduled = true
+                tvLog.postDelayed({
+                    logFlushScheduled = false
+                    if (!isFinishing) setLogText(pendingLogText)
+                }, 250)
+            }
         }
     }
 
@@ -1254,8 +1291,7 @@ class MainActivity : AppCompatActivity() {
         setPingFailLimitField(pingFailLimit)
         swLog.isChecked = TunnelLog.enabled
 
-        tvLog.text = TunnelLog.text()
-        TunnelLog.listener = { full -> runOnUiThread { if (!isFinishing) setLogText(full) } }
+        installLogListener()
         swLog.isChecked = TunnelLog.enabled
         // Salin log = tekan lama teks lognya (tombol SALIN
         // dihapus atas permintaan Daniel). Seluruh isi log
@@ -1367,6 +1403,13 @@ class MainActivity : AppCompatActivity() {
                 )
                 saveAccounts()
             }
+            // Log WAJIB muncul saat menyambung (fix Daniel yang
+            // sempat dibuang salvage): nyalakan lagi bila sempat
+            // dimatikan + simpan, tulis baris pertama SEKARANG
+            // supaya kegagalan apa pun terlihat, bukan kartu kosong.
+            TunnelLog.enabled = true
+            if (::swLog.isInitialized && !swLog.isChecked) swLog.isChecked = true
+            TunnelLog.add("Menyambung…")
             setStatus("Menghubungkan…", COLOR_WAIT)
             val prepare = VpnService.prepare(this)
             if (prepare != null) {
@@ -1815,10 +1858,7 @@ class MainActivity : AppCompatActivity() {
                 .getBoolean("log_enabled", true)
             if (swLog.isChecked != TunnelLog.enabled)
                 swLog.isChecked = TunnelLog.enabled
-            tvLog.text = TunnelLog.text()
-            TunnelLog.listener = { full ->
-                runOnUiThread { if (!isFinishing) setLogText(full) }
-            }
+            installLogListener()
         }
         // Tombol terkunci hanya selama menunggu jawaban dialog izin VPN.
         btnConnect.isEnabled = !pendingStart
@@ -1957,8 +1997,12 @@ class MainActivity : AppCompatActivity() {
         val r = object : Runnable {
             override fun run() {
                 if (!running) return
+                if (!pingInFlight.compareAndSet(false, true)) {
+                    pingHandler.postDelayed(this, pingIntervalSec * 1000L)
+                    return
+                }
                 Thread {
-                    val ms = measurePingMs()
+                    val ms = try { measurePingMs() } finally { pingInFlight.set(false) }
                     // Kalau ping gagal, cek terpisah: port terowongan (18080) buka?
                     // Port lokal (11080) buka? Biar ketahuan rusaknya di mana.
                     var diag = ""
@@ -1979,6 +2023,24 @@ class MainActivity : AppCompatActivity() {
                                 lastDiag = ""
                                 tvPing.text = "Ping: $ms ms"
                                 setStatus("Terhubung", COLOR_ON)
+                            } else if (!EmbengVpnService.isConnected) {
+                                // Masih menyambung/retry: ping memang
+                                // belum bisa dijawab — kegagalan fase
+                                // ini JANGAN dihitung. Dulu hitungan
+                                // menumpuk selama handshake AAAA yang
+                                // lama, lalu satu kegagalan pertama
+                                // sesudah terhubung langsung memicu
+                                // sambung ulang dan memutus koneksi
+                                // yang baru jadi (lapangan PR #8).
+                                pingFailures = 0
+                                pingReconnectSent = false
+                                tvPing.text = "Ping: tidak ada respons"
+                                val phase = EmbengVpnService.connectPhase
+                                setStatus(
+                                    if (phase.isEmpty()) "Menghubungkan…"
+                                    else "Menghubungkan… $phase",
+                                    COLOR_WAIT
+                                )
                             } else {
                                 pingFailures++
                                 tvPing.text = "Ping: tidak ada respons"
@@ -2003,20 +2065,7 @@ class MainActivity : AppCompatActivity() {
                                     lastDiag = diag
                                 }
                                 if (pingFailures >= pingFailLimit) setStatus("Tidak ada internet", COLOR_OFF)
-                                else if (!EmbengVpnService.isConnected) {
-                                    // Fase connect (cek77 #3b): selama
-                                    // masih menyambung, tampilkan fase
-                                    // terakhir dari service ("Cek 1/3
-                                    // DNS", "menunggu port 18080", ...)
-                                    // supaya layar tidak diam di
-                                    // "Menghubungkan…" tanpa kemajuan.
-                                    val phase = EmbengVpnService.connectPhase
-                                    setStatus(
-                                        if (phase.isEmpty()) "Menghubungkan…"
-                                        else "Menghubungkan… $phase",
-                                        COLOR_WAIT
-                                    )
-                                } else {
+                                else {
                                     // Terowongan sudah naik (Cek 1-3 lolos,
                                     // isConnected true) tapi ping HTTP belum
                                     // dijawab. Di by.U ping sering gagal
