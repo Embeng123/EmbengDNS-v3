@@ -131,13 +131,32 @@ class Doh3Client(
     }
 }
 
-/** Klien gabungan: utama gagal -> cadangan, per kueri. */
+/**
+ * Klien gabungan: utama gagal -> cadangan, per kueri. Perpindahan
+ * ke cadangan (dan pulihnya utama) dicatat sekali per perubahan
+ * keadaan, bukan per kueri, supaya log tidak banjir.
+ */
 class FallbackDnsClient(
     private val primary: DoqClient,
     private val secondary: DoqClient,
+    private val primaryLabel: String = "resolver utama",
+    private val secondaryLabel: String = "resolver cadangan",
 ) : DoqClient {
+    private val onSecondary =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun query(wire: ByteArray, timeoutMs: Int): ByteArray? {
-        primary.query(wire, timeoutMs)?.let { return it }
+        primary.query(wire, timeoutMs)?.let {
+            if (onSecondary.compareAndSet(true, false)) {
+                TunnelLog.add("Resolver $primaryLabel pulih.")
+            }
+            return it
+        }
+        if (onSecondary.compareAndSet(false, true)) {
+            TunnelLog.add(
+                "Resolver $primaryLabel gagal — pindah ke $secondaryLabel."
+            )
+        }
         return secondary.query(wire, timeoutMs)
     }
 

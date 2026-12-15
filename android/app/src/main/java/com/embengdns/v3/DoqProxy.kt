@@ -43,6 +43,8 @@ class DoqProxy(
     private val listenPort: Int = 18082,
     private val fallbackHost: String = "8.8.8.8",
     private val fallbackPort: Int = 53,
+    /** Label resolver utama untuk log perpindahan fallback. */
+    private val label: String = "resolver",
 ) {
     @Volatile private var running = false
     private var socket: DatagramSocket? = null
@@ -56,6 +58,10 @@ class DoqProxy(
     private val inFlight = Semaphore(64)
     @Volatile private var doqDownUntilMs = 0L
     @Volatile private var consecutiveFailures = 0
+    // Perpindahan fallback/pulih dicatat sekali per perubahan
+    // keadaan, bukan per kueri.
+    private val fallbackLogged =
+        java.util.concurrent.atomic.AtomicBoolean(false)
 
     // Counter internal saja — tidak tampil di UI/log share.
     val statDoqOk = AtomicLong(0)
@@ -120,6 +126,9 @@ class DoqProxy(
             val resp = try { doq.query(doqQuery, QUERY_TIMEOUT_MS) } catch (_: Exception) { null }
             if (resp != null && resp.size >= 12) {
                 consecutiveFailures = 0
+                if (fallbackLogged.compareAndSet(true, false)) {
+                    TunnelLog.add("Resolver $label pulih.")
+                }
                 statDoqOk.incrementAndGet()
                 val out = resp.copyOf()
                 out[0] = idHi; out[1] = idLo // pulihkan ID mesin
@@ -129,6 +138,13 @@ class DoqProxy(
             if (++consecutiveFailures >= FAILURES_BEFORE_FALLBACK) {
                 doqDownUntilMs = now + FALLBACK_COOLDOWN_MS
                 consecutiveFailures = 0
+                if (fallbackLogged.compareAndSet(false, true)) {
+                    TunnelLog.add(
+                        "Resolver $label gagal — fallback " +
+                        "udp://$fallbackHost:$fallbackPort " +
+                        "selama ${FALLBACK_COOLDOWN_MS / 1000} detik."
+                    )
+                }
             }
             // Kueri ini tetap dicoba lewat fallback di bawah supaya
             // handshake tidak menunggu cooldown.
