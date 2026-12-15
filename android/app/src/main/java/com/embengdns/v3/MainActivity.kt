@@ -77,7 +77,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
     private lateinit var scrollContent: ScrollView
-    private lateinit var btnCopyLog: Button
     private lateinit var btnClearLog: ImageButton
     private lateinit var layoutProfiles: LinearLayout
     private lateinit var btnMenu: Button
@@ -321,13 +320,13 @@ class MainActivity : AppCompatActivity() {
     // "sedang"/"agresif" dibaca sebagai 3/4 jalur (lihat
     // normalizeModeJalur); kosong/tidak dikenal tampil 2 jalur.
     private val modeJalurNames = arrayOf(
-        "1 jalur — paling hemat",
-        "2 jalur — bawaan, paling aman",
-        "3 jalur — lebih ngebut",
-        "4 jalur — ngebut",
-        "5 jalur — sangat ngebut",
-        "6 jalur — sangat ngebut",
-        "7 jalur — paling ngebut"
+        "1 tunnel — paling hemat",
+        "2 tunnel — bawaan, paling aman",
+        "3 tunnel — lebih ngebut",
+        "4 tunnel — ngebut",
+        "5 tunnel — sangat ngebut",
+        "6 tunnel — sangat ngebut",
+        "7 tunnel — paling ngebut"
     )
     private val modeJalurValues = arrayOf("1", "", "3", "4", "5", "6", "7")
 
@@ -1180,7 +1179,6 @@ class MainActivity : AppCompatActivity() {
         setStatus("Belum terhubung", COLOR_OFF)
         tvLog = findViewById(R.id.tvLog)
         scrollContent = findViewById(R.id.scrollContent)
-        btnCopyLog = findViewById(R.id.btnCopyLog)
         btnClearLog = findViewById(R.id.btnClearLog)
         btnMenu = findViewById(R.id.btnMenu)
         btnCloseProfiles = findViewById(R.id.btnCloseProfiles)
@@ -1260,10 +1258,21 @@ class MainActivity : AppCompatActivity() {
         tvLog.text = TunnelLog.text()
         TunnelLog.listener = { full -> runOnUiThread { if (!isFinishing) setLogText(full) } }
         swLog.isChecked = TunnelLog.enabled
-        btnCopyLog.setOnClickListener {
-            val cm = getSystemService(android.content.ClipboardManager::class.java)
-            cm?.setPrimaryClip(android.content.ClipData.newPlainText("log EmbengDNS", TunnelLog.text()))
-            TunnelLog.add("Log disalin.")
+        // Salin log = tekan lama teks lognya (tombol SALIN
+        // dihapus atas permintaan Daniel). Seluruh isi log
+        // disalin, bukan seleksi sebagian; teks log sengaja
+        // tidak selectable supaya tekan lama tidak membuka
+        // mode seleksi.
+        tvLog.setOnLongClickListener {
+            val text = TunnelLog.text()
+            if (text.isBlank()) {
+                Toast.makeText(this, "Log kosong.", Toast.LENGTH_SHORT).show()
+            } else {
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("log EmbengDNS", text))
+                Toast.makeText(this, "Log disalin.", Toast.LENGTH_SHORT).show()
+            }
+            true
         }
         btnClearLog.setOnClickListener {
             TunnelLog.clear()

@@ -455,18 +455,24 @@ class EmbengVpnService : VpnService() {
      * diblokir XL/by.U, jadi bukan fallback yang berguna).
      * HANYA dipanggil dari thread tunnel (loop runTunnel, sesudah
      * teardownConnection) — Thread.sleep di jalur S3 aman di sini.
+     *
+     * Mengembalikan pasangan (tujuan query mesin, label log
+     * konkret resolver yang dipakai) — label ikut baris
+     * "Memulai EmbengDNS…" tiap percobaan, jadi rotasi auto dan
+     * fallback antar percobaan kelihatan di log (permintaan
+     * Daniel: tampilkan resolver yang dipakai, termasuk auto).
      */
-    private fun resolveQueryTarget(resolverRaw: String, dns: String, dnsInternet: String, attempt: Int): String {
+    private fun resolveQueryTarget(resolverRaw: String, dns: String, dnsInternet: String, attempt: Int): Pair<String, String> {
         val spec = ResolverSpec.parse(resolverRaw)
-        if (spec.kind == ResolverKind.DIRECT) return dns
+        if (spec.kind == ResolverKind.DIRECT) return dns to "langsung $dns"
         // Transport selain UDP (tcp/dot/doh/doq/doh3 dari Manual,
         // tcp dari dropdown): mesin diarahkan ke proxy lokal;
         // proxy yang meneruskan + fallback UDP.
-        if (spec.needsProxy) return "127.0.0.1:18082"
+        if (spec.needsProxy) return "127.0.0.1:18082" to spec.logLabel
         if (spec.kind == ResolverKind.AUTO) {
             val list = detectOperatorDnsList()
             if (list.isEmpty()) {
-                return "1.1.1.1:53"
+                return "1.1.1.1:53" to "auto udp://1.1.1.1:53 (cadangan)"
             }
             var pick = list[attempt % list.size]
             // S3: bila yang terpilih sama dengan Fake DNS (DNS
@@ -478,15 +484,15 @@ class EmbengVpnService : VpnService() {
                 try { Thread.sleep(1000) } catch (_: InterruptedException) {}
                 val relist = detectOperatorDnsList()
                 if (relist.isEmpty()) {
-                    return "1.1.1.1:53"
+                    return "1.1.1.1:53" to "auto udp://1.1.1.1:53 (cadangan)"
                 }
                 pick = relist[attempt % relist.size]
             }
-            return "$pick:53"
+            return "$pick:53" to "auto udp://$pick:53"
         }
         // UDP manual/dropdown: host:port apa adanya (IPv6 tanpa
         // kurung, mesin C yang mem-parse alamatnya).
-        return "${spec.host}:${spec.port}"
+        return "${spec.host}:${spec.port}" to spec.logLabel
     }
 
     // Versi instance dari helper companion (dipakai resolveQueryTarget) —
@@ -524,9 +530,10 @@ class EmbengVpnService : VpnService() {
             // Resolver dibaca ulang TIAP percobaan (sesudah teardown
             // percobaan sebelumnya, jadi TUN sudah turun dan bacaan
             // tidak kena TUN lama) — bukan sekali di onStartCommand.
-            val queryTarget = resolveQueryTarget(resolverRaw, dns, dnsInternet, attempt)
+            val (queryTarget, resolverLog) =
+                resolveQueryTarget(resolverRaw, dns, dnsInternet, attempt)
             val connected = try {
-                connectOnce(dns, domain, psk, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, tunnels, q, resolverRaw, appMode, allowedApps)
+                connectOnce(dns, domain, psk, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, tunnels, q, resolverRaw, appMode, allowedApps, resolverLog)
             } catch (_: Exception) {
                 TunnelLog.add("Gagal menyambung.")
                 false
@@ -713,7 +720,7 @@ class EmbengVpnService : VpnService() {
     }
 
     /** Satu kali percobaan menyambung penuh. true = tunnel + terowongan + server lokal naik. */
-    private fun connectOnce(dns: String, domain: String, psk: String, mode: String, dnsInternet: String, queryTarget: String, gen: Int, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?, resolverRaw: String = "", appMode: String = "all", allowedApps: List<String> = emptyList()): Boolean {
+    private fun connectOnce(dns: String, domain: String, psk: String, mode: String, dnsInternet: String, queryTarget: String, gen: Int, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?, resolverRaw: String = "", appMode: String = "all", allowedApps: List<String> = emptyList(), resolverLog: String = ""): Boolean {
             // 1) VPN (TUN) DULUAN — sebelum mesin C / terowongan.
             // Ikon kunci VPN langsung muncul begitu pengguna menekan konek
             // (ala v2rayNG), bukan baru setelah tunnel jadi. Selama server
@@ -812,6 +819,11 @@ class EmbengVpnService : VpnService() {
             // PSK tidak pernah ditulis ke log.
             // v3: proxy transport naik SEBELUM mesin, hanya bila
             // queryTarget menunjuk proxy lokal (pilihan DoQ).
+            // Label resolver konkret untuk log: dari
+            // resolveQueryTarget; jalur proxy ditambah fallback
+            // UDP-nya supaya kelihatan cadangan yang siap dipakai.
+            var resolverDisplay =
+                resolverLog.ifEmpty { ResolverSpec.parse(resolverRaw).logLabel }
             if (queryTarget == "127.0.0.1:18082") {
                 try { doqByGen.remove(gen)?.stop() } catch (_: Exception) {}
                 // Klien sesuai skema manual/dropdown (tcp/dot/doh/
@@ -825,10 +837,29 @@ class EmbengVpnService : VpnService() {
                         spec.host.ifEmpty { "8.8.8.8" }
                     else -> "8.8.8.8"
                 }
-                val proxy = DoqProxy(client, fallbackHost = fallbackHost)
+                resolverDisplay =
+                    "$resolverDisplay fallback=udp://$fallbackHost:53"
+                val proxy = DoqProxy(
+                    client, fallbackHost = fallbackHost,
+                    label = spec.logLabel,
+                )
                 if (proxy.start()) doqByGen[gen] = proxy
             }
-            TunnelLog.add("Memulai EmbengDNS… mode=${mode.ifEmpty { "otomatis" }} resolver=${ResolverSpec.parse(resolverRaw).logLabel} domain=$domain edns=$edns socket=$usocks window=$window jalur=$tunnels decoy=${if (q == null) "mati" else "nyala"}")
+            // Query pendamping hanya nyala bila q domain sah —
+            // kondisi yang sama persis dengan cabang flag -d di
+            // bawah, supaya log tidak pernah beda dari yang
+            // diterapkan mesin. (Saklar mati mengirim q="" —
+            // bukan null — jadi cek q == null saja menulis
+            // "nyala" padahal mesin menerima -x alias mati.)
+            val decoyDomain = q?.takeIf {
+                it.matches(Regex("[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}"))
+            }
+            // window/jalur 0 = bawaan mesin (pengali pacer 1 /
+            // 2 jalur); log menulis angka efektifnya, bukan
+            // penanda 0 yang tidak pernah diterapkan apa adanya.
+            val windowEff = if (window == 0) 1 else window
+            val jalurEff = if (tunnels == 0) 2 else tunnels
+            TunnelLog.add("Memulai EmbengDNS… mode=${mode.ifEmpty { "otomatis" }} resolver=$resolverDisplay domain=$domain edns=$edns socket=$usocks window=$windowEff tunnel=$jalurEff decoy=${if (decoyDomain == null) "mati" else "nyala"}")
             val cmd = mutableListOf(embeng.absolutePath, "-udp", queryTarget, "-psk", psk)
             if (mode.isNotEmpty()) { cmd.add("-mode"); cmd.add(mode) }
             // R3: EDNS tersembunyi — hanya diteruskan bila bukan default
@@ -838,23 +869,21 @@ class EmbengVpnService : VpnService() {
             // default 1; mesin C memvalidasi 1/2/4 (lihat effectiveUsocks).
             if (usocks != 1) { cmd.add("-s"); cmd.add(usocks.toString()) }
             // Jendela kirim — hanya diteruskan bila bukan Standar
-            // (bawaan mesin, tanpa flag). Log tetap ringkas: tanpa
-            // label atau angka jendela.
+            // (bawaan mesin pengali 1, tanpa flag).
             if (window != 0) { cmd.add("-w"); cmd.add(window.toString()) }
             // Mode jalur — hanya diteruskan bila bukan Standar
-            // (bawaan mesin, tanpa flag). Log tetap ringkas: tanpa
-            // label atau angka tunnel.
+            // (bawaan mesin 2 jalur, tanpa flag).
             if (tunnels != 0) { cmd.add("-t"); cmd.add(tunnels.toString()) }
             // Query pendamping berkala: domain datang dari pemetaan
             // operator di MainActivity (disusun dari char array di
             // sana supaya tidak tampil sebagai string utuh di DEX).
-            // q == null: jangan kirim flag — bawaan mesin mati.
-            if (q == null) {
-                // tanpa -d/-x (mati)
-            } else if (q.matches(Regex("[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}"))) {
+            // decoyDomain == null tapi q ada (saklar mati = ""):
+            // mati eksplisit -x. q == null (pemanggil lama): tanpa
+            // flag — bawaan mesin juga mati.
+            if (decoyDomain != null) {
                 cmd.add("-d")
-                cmd.add(q)
-            } else {
+                cmd.add(decoyDomain)
+            } else if (q != null) {
                 cmd.add("-x")
             }
             // S5: arahkan file ingatan mode ke filesDir aplikasi —
@@ -936,9 +965,15 @@ class EmbengVpnService : VpnService() {
                             if (it == ".k" || it.startsWith(".s ")) lastEnetRxMs = System.currentTimeMillis()
                             // Log lengkap: baris mesin diteruskan ke
                             // layar, penanda .h/.s/.x diterjemahkan
-                            // jadi kalimat jelas ala Termux.
+                            // jadi kalimat jelas ala Termux. Titik
+                            // polos "." adalah penanda tanpa isi
+                            // mesin C (semua titik error/progres
+                            // mencetak itu) — disembunyikan seperti
+                            // .h/.k, kalau tidak log penuh
+                            // "mesin: ." yang tidak berarti apa-apa.
+                            // Sinyal kemajuan di atas tetap dihitung.
                             when {
-                                it == ".h" || it == ".k" -> {}
+                                it == "." || it == ".h" || it == ".k" -> {}
                                 it.startsWith(".h ") -> {
                                     val f = it.split(" ")
                                     if (f.size >= 16) TunnelLog.add(

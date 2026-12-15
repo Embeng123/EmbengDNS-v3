@@ -38,17 +38,29 @@ data class ResolverSpec(
     /** true = kata lama "doq"/"doh3" tanpa host (bawaan lama). */
     val legacyDefault: Boolean = false,
 ) {
-    /** Label log aman: skema saja, tanpa nama penyedia/host. */
+    /**
+     * Label log konkret resolver yang dipakai (permintaan Daniel
+     * 2026-12-15: tampilkan resolvernya, bukan cuma skema).
+     * AUTO/DIRECT belum konkret di sini — alamat terpilihnya
+     * ditambahkan service (lihat resolveQueryTarget). Kata lama
+     * doq/doh3 tanpa host memakai bawaan kliennya masing-masing
+     * (KwikDoqClient 223.5.5.5:853, Doh3Client
+     * dns.adguard-dns.com:443) — label menulis itu apa adanya.
+     */
     val logLabel: String
         get() = when (kind) {
             ResolverKind.AUTO -> "auto"
             ResolverKind.DIRECT -> "langsung"
             ResolverKind.UDP -> "udp://$host:$port"
             ResolverKind.TCP -> "tcp://$host:$port"
-            ResolverKind.DOT -> "dot"
-            ResolverKind.DOH -> "doh"
-            ResolverKind.DOQ -> "doq"
-            ResolverKind.DOH3 -> "doh3"
+            ResolverKind.DOT -> "dot://$host:$port"
+            ResolverKind.DOH -> "doh://$host:$port$path"
+            ResolverKind.DOQ ->
+                if (legacyDefault) "doq://223.5.5.5:853"
+                else "doq://$host:$port"
+            ResolverKind.DOH3 ->
+                if (legacyDefault) "doh3://dns.adguard-dns.com:443/dns-query"
+                else "doh3://$host:$port$path"
         }
 
     val needsProxy: Boolean
@@ -136,13 +148,19 @@ fun makeResolverClient(spec: ResolverSpec): DoqClient? = when (spec.kind) {
     ResolverKind.DOH3 ->
         if (spec.legacyDefault) {
             // Bawaan lama: DoH3 utama, gagal per kueri jatuh ke DoQ.
-            FallbackDnsClient(Doh3Client(), KwikDoqClient())
+            FallbackDnsClient(
+                Doh3Client(), KwikDoqClient(),
+                primaryLabel = "doh3://dns.adguard-dns.com:443/dns-query",
+                secondaryLabel = "doq://223.5.5.5:853",
+            )
         } else {
             // Manual lengkap: host/port/path dari isian; cadangan
             // DoQ ke host yang sama (port 853) bila HTTP/3 gagal.
             FallbackDnsClient(
                 Doh3Client(sni = spec.host, port = spec.port, path = spec.path),
                 KwikDoqClient(host = spec.host, port = 853, sni = spec.host),
+                primaryLabel = spec.logLabel,
+                secondaryLabel = "doq://${spec.host}:853",
             )
         }
     else -> null
