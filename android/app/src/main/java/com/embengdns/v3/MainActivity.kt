@@ -1241,36 +1241,27 @@ class MainActivity : AppCompatActivity() {
         tvLogVersion = findViewById(R.id.tvLogVersion)
         // tvLog menggulir sendiri di dalam kartunya.
         tvLog.movementMethod = android.text.method.ScrollingMovementMethod()
-        // Lantai tinggi kartu log (jaring pengaman terakhir):
-        // log tidak muncul di HP Daniel pada PR #8/#9/#10 walau
-        // struktur XML tampak benar. Sesudah layout pertama, bila
-        // kartu terukur di bawah 180dp, paksa tinggi tetap 220dp
-        // (bobot dilepas) supaya header + teks log DIJAMIN terlihat
-        // tanpa gulir layar. Footer tetap di bawah kartu.
+        // Bukti di header: versi APK + tinggi terukur kartu/teks,
+        // ditulis sekali sesudah layout final (bukan post yang bisa
+        // terukur sebelum relayout). Tinggi log sendiri tetap
+        // 180dp dari XML, tanpa lantai runtime/bobot.
         val layoutLog = findViewById<View>(R.id.layoutLog)
-        layoutLog.post {
-            val density = resources.displayMetrics.density
-            // Lantai: kartu DAN teks log harus benar-benar terukur.
-            if (layoutLog.height < (180 * density).toInt() ||
-                tvLog.height < (100 * density).toInt()) {
-                val lp = layoutLog.layoutParams
-                    as android.widget.LinearLayout.LayoutParams
-                lp.height = (280 * density).toInt()
-                lp.weight = 0f
-                layoutLog.layoutParams = lp
-            }
-            // Bukti di header: versi APK + tinggi terukur kartu/teks.
-            // Screenshot berikutnya langsung membuktikan build yang
-            // terpasang dan geometri log-nya, tanpa tebak-tebakan.
-            val ver = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
-            } catch (e: Exception) { "?" }
-            layoutLog.post {
+        layoutLog.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: View, left: Int, top: Int, right: Int, bottom: Int,
+                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+            ) {
+                if (layoutLog.height <= 0 || tvLog.height <= 0) return
+                layoutLog.removeOnLayoutChangeListener(this)
+                val density = resources.displayMetrics.density
+                val ver = try {
+                    packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+                } catch (e: Exception) { "?" }
                 tvLogVersion.text =
                     "v$ver · kartu ${(layoutLog.height / density).toInt()}dp" +
                     " · log ${(tvLog.height / density).toInt()}dp"
             }
-        }
+        })
         btnClearLog = findViewById(R.id.btnClearLog)
         btnMenu = findViewById(R.id.btnMenu)
         btnCloseProfiles = findViewById(R.id.btnCloseProfiles)
