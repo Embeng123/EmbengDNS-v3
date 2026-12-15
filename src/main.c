@@ -333,7 +333,10 @@ static void usage(const char *prog) {
 }
 /* ---------- auto-trial tipe record (ala Tomato Tunnel) ---------- */
 /* Urutan trial baku: TXT -> OPENPGPKEY -> HTTPS -> NULL -> CAA ->
- * URI -> SPF -> DNSKEY. OPENPGPKEY/HTTPS bentuk ringan sekarang
+ * URI -> NAPTR -> MX -> SRV -> PTR -> SPF -> DNSKEY. MX/SRV bentuk ringan
+ * (kapasitas di atas AAAA) untuk operator seperti by.U yang
+ * membuang TXT/HTTPS/OPENPGPKEY tapi meloloskan MX/SRV
+ * (lapangan 2026-12-15). OPENPGPKEY/HTTPS bentuk ringan sekarang
  * di depan karena kapasitasnya setara TXT dan tampilannya lebih
  * wajar. SPF tetap ikut di posisi belakang: di lapangan ada
  * operator yang hanya meloloskan SPF+CAA, jadi auto harus bisa
@@ -346,6 +349,7 @@ static void usage(const char *prog) {
 static const dnstt_mode TRIAL_ORDER[] = {
     DNSTT_MODE_TXT, DNSTT_MODE_OPENPGPKEY, DNSTT_MODE_HTTPS,
     DNSTT_MODE_NULL, DNSTT_MODE_CAA, DNSTT_MODE_URI,
+    DNSTT_MODE_NAPTR, DNSTT_MODE_MX, DNSTT_MODE_SRV, DNSTT_MODE_PTR,
     DNSTT_MODE_SPF, DNSTT_MODE_DNSKEY,
 };
 /* Jalur file ingatan mode: -r, lalu $HOME/.embengdns_last_mode.
@@ -495,6 +499,7 @@ int main(int argc, char **argv) {
     if (mode_str && dnstt_mode_parse(mode_str, &mode) != 0) {
         fputs(".\n", stderr); return 2;
     }
+    dnstt_enet_set_tunnel_count(ntunnels);
     g_tunnels = dnstt_tunnels_new(ntunnels);
     if (!g_tunnels) { fputs(".\n", stderr); return 1; }
     /* Sesi hidup selama proses (main tidak pernah return). */

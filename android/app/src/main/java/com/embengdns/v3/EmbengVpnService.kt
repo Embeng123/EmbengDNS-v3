@@ -462,7 +462,7 @@ class EmbengVpnService : VpnService() {
      * fallback antar percobaan kelihatan di log (permintaan
      * Daniel: tampilkan resolver yang dipakai, termasuk auto).
      */
-    private fun resolveQueryTarget(resolverRaw: String, dns: String, dnsInternet: String, attempt: Int): Pair<String, String> {
+    private fun resolveQueryTarget(resolverRaw: String, dns: String, dnsInternet: String, attempt: Int, preferred: String? = null): Pair<String, String> {
         val spec = ResolverSpec.parse(resolverRaw)
         if (spec.kind == ResolverKind.DIRECT) return dns to "langsung $dns"
         // Transport selain UDP (tcp/dot/doh/doq/doh3 dari Manual,
@@ -474,7 +474,14 @@ class EmbengVpnService : VpnService() {
             if (list.isEmpty()) {
                 return "1.1.1.1:53" to "auto udp://1.1.1.1:53 (cadangan)"
             }
-            var pick = list[attempt % list.size]
+            // Konsistensi: resolver yang terakhir terbukti bisa
+            // menyambung dipakai lagi, bukan dirotasi buta tiap
+            // reconnect (resolver operator perilakunya beda-beda;
+            // yang semalam kencang harus bisa diulang). Rotasi
+            // hanya bila belum ada yang terbukti / yang terbukti
+            // baru saja gagal (pemanggil mengosongkan preferred).
+            var pick = if (preferred != null && preferred in list) preferred
+                       else list[attempt % list.size]
             // S3: bila yang terpilih sama dengan Fake DNS (DNS
             // internet), kemungkinan bacaan kena TUN lama yang masih
             // naik — tunggu 1 detik, baca ulang sekali, pilih ulang
@@ -486,7 +493,8 @@ class EmbengVpnService : VpnService() {
                 if (relist.isEmpty()) {
                     return "1.1.1.1:53" to "auto udp://1.1.1.1:53 (cadangan)"
                 }
-                pick = relist[attempt % relist.size]
+                pick = if (preferred != null && preferred in relist) preferred
+                       else relist[attempt % relist.size]
             }
             return "$pick:53" to "auto udp://$pick:53"
         }
@@ -526,12 +534,13 @@ class EmbengVpnService : VpnService() {
         // Nomor percobaan (mulai 0): dipakai rotasi resolver — tiap
         // percobaan memakai entri DNS operator berikutnya (M2).
         var attempt = 0
+        var preferredResolver: String? = null
         while (running && tunnelGeneration == myGen) {
             // Resolver dibaca ulang TIAP percobaan (sesudah teardown
             // percobaan sebelumnya, jadi TUN sudah turun dan bacaan
             // tidak kena TUN lama) — bukan sekali di onStartCommand.
             val (queryTarget, resolverLog) =
-                resolveQueryTarget(resolverRaw, dns, dnsInternet, attempt)
+                resolveQueryTarget(resolverRaw, dns, dnsInternet, attempt, preferredResolver)
             val connected = try {
                 connectOnce(dns, domain, psk, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, tunnels, q, resolverRaw, appMode, allowedApps, resolverLog)
             } catch (_: Exception) {
@@ -541,6 +550,15 @@ class EmbengVpnService : VpnService() {
             // Fase connect selesai (berhasil/gagal) — status layar
             // kembali ke "Menghubungkan…" polos selama jeda retry /
             // ke "Terhubung" lewat ping sesudah konek (cek77 #3b).
+            if (connected) {
+                // Ingat resolver yang terbukti menyambung.
+                preferredResolver = queryTarget.substringBefore(":")
+                    .takeIf { it.isNotEmpty() && it != "127.0.0.1" }
+            } else if (preferredResolver != null &&
+                       queryTarget.startsWith(preferredResolver!!)) {
+                // Yang terbukti kini gagal: lepas, rotasi lagi.
+                preferredResolver = null
+            }
             connectPhase = ""
             if (!running || tunnelGeneration != myGen) {
                 // Matikan mesin milik generasi ini SEBELUM break

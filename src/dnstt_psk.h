@@ -89,4 +89,8 @@ long dnstt_psk_pkt_encrypt(dnstt_psk_pkt *st, const uint8_t *plain, size_t len,
 long dnstt_psk_pkt_decrypt(dnstt_psk_pkt *st, const uint8_t *pkt, size_t len,
                            uint8_t *out, size_t cap);
 int dnstt_psk_pkt_dgram_key(dnstt_psk_pkt *st, uint8_t out32[32]);
+/* Verifikasi proof hello client tanpa alokasi state (gerbang
+ * sebelum server membuat sesi). 0 = valid. */
+int dnstt_psk_pkt_server_verify(const uint8_t psk[32],
+                                const uint8_t *hello, size_t len);
 void dnstt_psk_pkt_free(dnstt_psk_pkt *st);

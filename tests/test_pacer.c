@@ -77,6 +77,45 @@ int main(void) {
     printf("idle: qps=%.1f\n", p.qps);
     assert(p.qps == 40);
 
+    /* Ramp bersih ke laju mode besar: dari 40 QPS harus mencapai
+     * >2.000 QPS (kebutuhan ~20 Mbps TXT 1.101 B/respons) dalam
+     * hitungan detik, bukan puluhan detik, tanpa lewat plafon. */
+    pacer_init(&p, 40, 20, 6720, 6, 0);
+    for (uint64_t now = 500; now <= 12000; now += 500)
+        for (int i = 0; i < 64; i++) pacer_on_result(&p, 80, now);
+    printf("ramp bersih 12 dtk: qps=%.1f\n", p.qps);
+    assert(p.qps > 2000 && p.qps <= 6720);
+
+    /* Rate-limit mendadak: loss 50% memotong tegas, sesi tetap
+     * punya lantai QPS (degradasi, bukan putus). */
+    double hi = p.qps;
+    for (uint64_t now = 12500; now <= 14500; now += 500)
+        for (int i = 0; i < 64; i++)
+            pacer_on_result(&p, (i % 2) ? -1 : 300, now);
+    printf("rate-limit: qps %.1f -> %.1f\n", hi, p.qps);
+    assert(p.qps < hi * 0.25 && p.qps >= 20);
+    /* Konsistensi: pemulihan bersih 10 detik tidak menembus
+     * plafon belajar (titik pemicu limit), anti burst->runtuh. */
+    for (uint64_t now = 15000; now <= 24500; now += 500)
+        for (int i = 0; i < 64; i++) pacer_on_result(&p, 80, now);
+    printf("pemulihan tertahan plafon belajar: qps=%.1f (pemicu %.1f)\n",
+           p.qps, hi);
+    assert(p.qps <= hi * 0.86);
+
+    /* Pacer bersama: dua tunnel berbagi satu bucket/plafon. */
+    embeng_pacer_shared sp = { .mu = PTHREAD_MUTEX_INITIALIZER };
+    pacer_shared_init(&sp, 40, 20, 480, 6, 0); /* tunnel 1 */
+    pacer_shared_init(&sp, 40, 20, 480, 6, 0); /* tunnel 2 */
+    int shared_sent = 0;
+    for (int i = 0; i < 20; i++) shared_sent += pacer_shared_try_send(&sp, 0);
+    printf("pacer bersama: burst total=%d users=%d\n",
+           shared_sent, pacer_shared_users(&sp));
+    assert(shared_sent == 6); /* bukan 6 per tunnel */
+    assert(pacer_shared_users(&sp) == 2);
+    pacer_shared_release(&sp);
+    pacer_shared_release(&sp);
+    assert(pacer_shared_users(&sp) == 0);
+
     printf("SEMUA LULUS\n");
     return 0;
 }

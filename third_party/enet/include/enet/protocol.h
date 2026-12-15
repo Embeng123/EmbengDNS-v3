@@ -13,7 +13,11 @@ enum
    ENET_PROTOCOL_MAXIMUM_MTU             = 4096,
    ENET_PROTOCOL_MAXIMUM_PACKET_COMMANDS = 32,
    ENET_PROTOCOL_MINIMUM_WINDOW_SIZE     = 1024 /* Embeng: MTU DNS kecil */,
-   ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE     = 65536,
+   ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE     = 262144 /* Embeng: window lama
+                                                    64K (efektif 4K karena
+                                                    faktor bandwidth) jadi
+                                                    plafon throughput DNS;
+                                                    256K = BDP mode besar */,
    ENET_PROTOCOL_MINIMUM_CHANNEL_COUNT   = 1,
    ENET_PROTOCOL_MAXIMUM_CHANNEL_COUNT   = 255,
    ENET_PROTOCOL_MAXIMUM_PEER_ID         = 0xFFF,

@@ -171,7 +171,7 @@ class MainActivity : AppCompatActivity() {
 
     // QTYPE ditampilkan sebagai nama DNS asli; yang disimpan &
     // dikirim ke mesin tetap kode teksnya. Dropdown: Otomatis,
-    // AAAA, HTTPS, OPENPGPKEY, TXT, CAA, CAA lama, URI, URI lama,
+    // AAAA, MX, SRV, HTTPS, OPENPGPKEY, TXT, CAA, CAA lama, URI, URI lama,
     // SPF, A. HTTPS/OPENPGPKEY bentuk ringan sekarang pilihan
     // manual juga. CAA/URI = bentuk raw ringan; "lama" = base32
     // sah-RFC untuk resolver yang membuang bentuk raw. SPF tetap
@@ -179,7 +179,7 @@ class MainActivity : AppCompatActivity() {
     // NULL turun dari dropdown tapi kode lama "null" tetap
     // terbaca dan tersimpan ulang apa adanya.
     // "" = Otomatis: trial TXT -> OPENPGPKEY -> HTTPS -> NULL ->
-    // CAA -> URI -> SPF -> DNSKEY, 7 detik/tipe, yang berhasil
+    // CAA -> URI -> NAPTR -> MX -> SRV -> PTR -> SPF -> DNSKEY, 7 detik/tipe, yang berhasil
     // diingat. A/AAAA manual saja (trial terlalu lama di jalur
     // yang hanya meloloskan A/AAAA).
     // Pemetaan profil/link lama tidak berubah arti: "1" tampil
@@ -187,11 +187,11 @@ class MainActivity : AppCompatActivity() {
     // "atxt" tampil peringatan legacy, mode generik lain tampil
     // nama aslinya huruf besar.
     private val modeNames = arrayOf(
-        "Otomatis", "AAAA", "HTTPS", "OPENPGPKEY", "TXT",
+        "Otomatis", "AAAA", "NAPTR", "MX", "SRV", "PTR", "HTTPS", "OPENPGPKEY", "TXT",
         "CAA", "CAA lama", "URI", "URI lama", "SPF", "A"
     )
     private val modeCodes = arrayOf(
-        "", "aaaa", "https", "openpgpkey", "txt",
+        "", "aaaa", "naptr", "mx", "srv", "ptr", "https", "openpgpkey", "txt",
         "caa", "caa-b32", "uri", "uri-b32", "spf", "a"
     )
 

@@ -12,6 +12,7 @@
 #define EMBENG_PACER_H
 
 #include <stdint.h>
+#include <pthread.h>
 
 typedef struct {
     double qps;          /* laju target query/detik saat ini */
@@ -32,6 +33,12 @@ typedef struct {
                           * di lapangan tapi QPS tetap naik ke plafon). */
     uint32_t lost;       /* query hilang sejak penyesuaian terakhir */
     uint64_t last_adj_ms;
+    double learned_max;  /* plafon hasil belajar dari rate-limit:
+                          * sesudah loss berat, kenaikan ditahan di
+                          * bawah titik yang memicu limit selama
+                          * learned_until_ms, supaya tidak burst ->
+                          * limit -> runtuh berulang (konsistensi) */
+    uint64_t learned_until_ms;
 } embeng_pacer;
 
 /* qps_awal: mulai konservatif, mis. 20. qps_max per operator nanti:
@@ -47,5 +54,29 @@ uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms);
 
 /* Lapor hasil: rtt_ms >= 0 bila dibalas, -1 bila timeout/hilang. */
 void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms);
+
+/* Pacer bersama satu proses client: semua tunnel menuju resolver
+ * yang sama berbagi SATU AIMD dan satu plafon agregat. Sebelumnya
+ * tiap tunnel punya AIMD sendiri, jadi N tunnel bisa bersama-sama
+ * melewati rate-limit resolver sebelum salah satu sempat mundur.
+ * Plafon agregat boleh diskalakan jumlah tunnel x pengali window
+ * oleh pemanggil; yang disatukan adalah pengendaliannya. */
+typedef struct {
+    embeng_pacer pacer;
+    pthread_mutex_t mu;
+    int initialized;
+    int users;
+} embeng_pacer_shared;
+
+void pacer_shared_init(embeng_pacer_shared *sp, double qps_awal,
+                       double qps_min, double qps_max, double burst,
+                       uint64_t now_ms);
+void pacer_shared_set_max(embeng_pacer_shared *sp, double qps_max);
+int pacer_shared_try_send(embeng_pacer_shared *sp, uint64_t now_ms);
+void pacer_shared_on_result(embeng_pacer_shared *sp, int rtt_ms,
+                            uint64_t now_ms);
+double pacer_shared_qps(embeng_pacer_shared *sp);
+int pacer_shared_users(embeng_pacer_shared *sp);
+void pacer_shared_release(embeng_pacer_shared *sp);
 
 #endif
