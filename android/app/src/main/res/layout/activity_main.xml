@@ -241,7 +241,8 @@
         android:paddingBottom="12dp">
 
         <!-- Baris alat log di UI utama: saklar matikan/nyalakan log
-             (pindah dari Pengaturan), salin, hapus. -->
+             (pindah dari Pengaturan) + hapus. Salin log = tekan
+             lama teks lognya, tanpa tombol khusus. -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -271,20 +272,6 @@
                 android:text="lengkap"
                 android:textColor="@color/embeng_text_muted"
                 android:textSize="13sp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnCopyLog"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:minWidth="0dp"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
-                android:text="SALIN"
-                android:textColor="@color/embeng_accent"
-                android:textSize="13sp"
-                android:textStyle="bold"
-                app:backgroundTint="@color/embeng_surface_inset"
-                app:cornerRadius="22dp" />
 
             <ImageButton
                 android:id="@+id/btnClearLog"
@@ -318,7 +305,6 @@
                 android:minHeight="120dp"
                 android:padding="8dp"
                 android:textColor="@color/embeng_text_secondary"
-                android:textIsSelectable="true"
                 android:textSize="10.5sp" />
         </ScrollView>
     </LinearLayout>
