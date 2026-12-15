@@ -926,6 +926,11 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                 size_t cons = 0;
                 uint8_t labels[512];
                 if (read_name(wire, len, q, labels, sizeof labels, &cons) < 0) return -1;
+                /* REPLACEMENT harus berakhir tepat di rd+rdlen:
+                 * ekor 00 hilang / byte sisa = FORMERR, buang.
+                 * Kursor RR berikutnya tetap rd+rdlen, bukan
+                 * posisi parser field. */
+                if (q + cons != end) return -1;
                 mr->old = empty_strs && labels[0] != 0;
                 if (mr->old) memcpy(mr->labels, labels, sizeof mr->labels);
                 n_mx++;
@@ -933,7 +938,7 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                        mode == DNSTT_MODE_PTR) {
                 size_t hdr_len = mode == DNSTT_MODE_MX ? 2 :
                                  mode == DNSTT_MODE_SRV ? 6 : 0;
-                if (rdlen < hdr_len || n_mx >= 64) return -1;
+                if (rdlen < hdr_len + 1 || n_mx >= 64) return -1;
                 struct mx_rec *mr = &mx_recs[n_mx];
                 mr->seq = (wire[rd] << 8) | wire[rd + 1];
                 memset(mr->hdr, 0, 4);
@@ -941,6 +946,11 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                 size_t cons = 0;
                 if (read_name(wire, len, rd + hdr_len, mr->labels,
                               sizeof mr->labels, &cons) < 0) return -1;
+                /* Nama harus mengisi tepat sisa RDATA (pointer
+                 * kompresi terhitung 2 byte di stream utama);
+                 * ekor hilang/sisa = FORMERR. Kursor berikutnya
+                 * dijangkar rd+rdlen di akhir loop. */
+                if (cons != rdlen - hdr_len) return -1;
                 /* Bentuk lama: nama berakhiran suffix domain.
                  * Bentuk ringan: label base32 saja + root. */
                 mr->old = 0;
@@ -1091,6 +1101,7 @@ static int skip_name(const uint8_t *w, size_t len, size_t *o) {
         uint8_t l = w[*o];
         if (l == 0) { (*o)++; return 0; }
         if ((l & 0xC0) == 0xC0) { *o += 2; return *o <= len ? 0 : -1; }
+        if (l & 0xC0) return -1; /* bit label reserved 01/10 */
         *o += 1 + l;
     }
 }

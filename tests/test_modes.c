@@ -1088,6 +1088,116 @@ static void test_decoder_cursor_variable_rdata(void) {
     }
 }
 
+/* Spesifik kursor Daniel: (1) RR berikutnya dijangkar
+ * rdata_start+rdlength, bukan posisi parser field; bounds vs
+ * panjang paket. (2) NAPTR FLAGS="P" overhead tepat 9 byte di
+ * luar SERVICES; ekor 00 hilang = ditolak. (3) Loop berhenti di
+ * ANCOUNT, filter type==qtype, OPT 41 tidak pernah ditelan. */
+static size_t traps_manual_rr(uint8_t *w, size_t o, uint16_t type,
+                              const uint8_t *rdata, size_t rdlen) {
+    w[o++] = 0xC0; w[o++] = 0x0C;
+    w[o++] = (uint8_t)(type >> 8); w[o++] = (uint8_t)type;
+    w[o++] = 0; w[o++] = 1;
+    w[o++] = 0; w[o++] = 0; w[o++] = 0; w[o++] = 60;
+    w[o++] = (uint8_t)(rdlen >> 8); w[o++] = (uint8_t)rdlen;
+    memcpy(w + o, rdata, rdlen);
+    return o + rdlen;
+}
+
+static void test_decoder_cursor_specifics(void) {
+    printf("Spesifik kursor decoder (jangkar rdlen/P 9 byte/OPT):\n");
+    static uint8_t payload[1024], w[8192], w2[8192], out[4096];
+    for (int i = 0; i < 1024; i++) payload[i] = (uint8_t)(i * 31 + 7);
+    /* (2) FLAGS="P": rdlen = 9 + len(SERVICES) persis */
+    {
+        char enc[64];
+        int el = base32_encode((const uint8_t *)"llo", 3, enc, sizeof enc);
+        uint8_t rdata[128]; size_t rp = 0;
+        rdata[rp++] = 0; rdata[rp++] = 0;          /* ORDER */
+        rdata[rp++] = 'A'; rdata[rp++] = 'B';      /* PREFERENCE */
+        rdata[rp++] = 1; rdata[rp++] = 'P';        /* FLAGS */
+        rdata[rp++] = (uint8_t)el;                 /* SERVICES */
+        memcpy(rdata + rp, enc, (size_t)el); rp += (size_t)el;
+        rdata[rp++] = 0;                           /* REGEXP kosong */
+        rdata[rp++] = 0;                           /* REPLACEMENT root */
+        int ok = rp == (size_t)(9 + el);
+        /* varian ekor hilang: tanpa REPLACEMENT, tanpa REGEXP 00 */
+        for (int variant = 0; variant < 3; variant++) {
+            dnstt_query_info qi; traps_qi(&qi, DNSTT_MODE_NAPTR);
+            memcpy(w, "\x12\x34\x84\x00\x00\x01\x00\x01\x00\x00\x00\x01", 12);
+            memcpy(w + 12, qi.question, qi.question_len);
+            size_t o = 12 + qi.question_len;
+            size_t use = rp;
+            uint8_t tmp[128]; memcpy(tmp, rdata, rp);
+            if (variant == 1) use = rp - 1;        /* REPLACEMENT hilang */
+            if (variant == 2) {                    /* REGEXP 00 hilang */
+                memmove(tmp + rp - 2, tmp + rp - 1, 1);
+                use = rp - 1;
+            }
+            o = traps_manual_rr(w, o, 35, tmp, use);
+            memcpy(w + o, "\x00\x00\x29\x10\x00\x00\x00\x00\x00\x00\x00", 11);
+            o += 11;
+            int ol = dnstt_extract_downstream(w, o, "ns2.embeng.biz.id",
+                                              DNSTT_MODE_NAPTR, out,
+                                              sizeof out);
+            if (variant == 0) {
+                if (ol != 5 || memcmp(out, "ABllo", 5) != 0) ok = 0;
+            } else if (ol > 0) ok = 0;
+        }
+        CHECK(ok, "NAPTR FLAGS=P overhead 9 byte, ekor 00 hilang ditolak");
+    }
+    /* (1) byte sisa di RDATA MX/NAPTR ditolak; kursor tetap
+     * rd+rdlen (RR sesudahnya tidak ikut rusak di wire sah) */
+    {
+        int ok = 1;
+        dnstt_mode modes[2] = { DNSTT_MODE_MX, DNSTT_MODE_NAPTR };
+        for (int m = 0; m < 2; m++) {
+            dnstt_query_info qi; traps_qi(&qi, modes[m]);
+            int wl = dnstt_server_build_response(&qi, modes[m], payload,
+                                                 400, w, sizeof w);
+            if (wl <= 0) { ok = 0; break; }
+            /* sisipkan 1 byte sisa di akhir RDATA RR pertama:
+             * rdlen+1, geser sisa wire */
+            size_t rr = 12 + qi.question_len;
+            size_t rdlen = ((size_t)w[rr + 10] << 8) | w[rr + 11];
+            size_t at = rr + 12 + rdlen;
+            memmove(w + at + 1, w + at, (size_t)wl - at);
+            w[at] = 0;
+            rdlen++;
+            w[rr + 10] = (uint8_t)(rdlen >> 8);
+            w[rr + 11] = (uint8_t)rdlen;
+            int ol = dnstt_extract_downstream(w, (size_t)wl + 1,
+                                              "ns2.embeng.biz.id", modes[m],
+                                              out, sizeof out);
+            if (ol > 0) ok = 0;
+        }
+        CHECK(ok, "MX/NAPTR byte sisa sesudah nama/replacement ditolak (jangkar rdlen)");
+    }
+    /* (3) OPT 41 + RR tipe lain di answer dilewati, loop berhenti
+     * di ANCOUNT (OPT additional tidak ditelan) */
+    {
+        dnstt_query_info qi; traps_qi(&qi, DNSTT_MODE_MX);
+        int wl = dnstt_server_build_response(&qi, DNSTT_MODE_MX, payload,
+                                             400, w, sizeof w);
+        int an = (w[6] << 8) | w[7];
+        memcpy(w2, w, 12 + qi.question_len);
+        size_t o2 = 12 + qi.question_len;
+        uint8_t opt_rdata[11] = { 0, 0, 8, 0, 7, 0, 1, 24, 0, 203, 0 };
+        o2 = traps_manual_rr(w2, o2, 41, opt_rdata, sizeof opt_rdata);
+        uint8_t aaaa_rdata[16] = { 0 };
+        o2 = traps_manual_rr(w2, o2, 28, aaaa_rdata, sizeof aaaa_rdata);
+        size_t answers = (size_t)wl - 11 - (12 + qi.question_len);
+        memcpy(w2 + o2, w + 12 + qi.question_len, answers);
+        o2 += answers;
+        memcpy(w2 + o2, w + wl - 11, 11); o2 += 11;
+        w2[6] = (uint8_t)((an + 2) >> 8); w2[7] = (uint8_t)(an + 2);
+        int ol = dnstt_extract_downstream(w2, o2, "ns2.embeng.biz.id",
+                                          DNSTT_MODE_MX, out, sizeof out);
+        CHECK(wl > 0 && ol >= 400 && memcmp(out, payload, 400) == 0,
+              "OPT 41 + RR tipe lain di answer dilewati, berhenti di ANCOUNT");
+    }
+}
+
 int main(void) {
     test_a_mode();
     test_aaaa_mode();
@@ -1113,6 +1223,7 @@ int main(void) {
     test_mx_srv_traps();
     test_naptr_traps();
     test_decoder_cursor_variable_rdata();
+    test_decoder_cursor_specifics();
     printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
     return failures != 0;
 }
