@@ -33,6 +33,25 @@ int dnstt_encode_qname(const dnstt_client_id *cid, const uint8_t *packet,
                        void (*rng)(uint8_t *buf, size_t n),
                        char *out, size_t out_cap);
 
+/* Seperti dnstt_encode_qname, tapi beberapa paket sekaligus:
+ * decoded = CID + padding + [len,paket]*. Format ini sudah dibaca
+ * server sejak lama (loop unit upstream), jadi client lama/server
+ * lama tetap cocok; coalescing hanya menghemat query untuk paket
+ * kecil yang sudah antre. Tiap paket <=223 byte dan qname wire
+ * hasil akhir wajib <=255 oktet. */
+int dnstt_encode_qname_multi(const dnstt_client_id *cid,
+                             const uint8_t *const *packets,
+                             const size_t *packet_lens, size_t packet_count,
+                             const char *domain,
+                             void (*rng)(uint8_t *buf, size_t n),
+                             char *out, size_t out_cap);
+
+/* Anggaran total unit upstream sum(1+len) terbesar yang masih
+ * membuat qname <=255 oktet untuk domain ini. extra_wire_octets =
+ * label marker tambahan di depan domain (mis. "l0" = 3 oktet;
+ * datagram "d0" juga 3). Return 0 bila domain terlalu panjang. */
+size_t dnstt_qname_max_unit_bytes(const char *domain, size_t extra_wire_octets);
+
 /* Seperti dnstt_encode_qname, tapi untuk query datagram v2: label
  * marker "d0" disisipkan sebagai label data TERAKHIR sebelum domain
  * ("<base32>.d0.<domain>"). '0' tidak ada di alfabet base32, jadi
@@ -73,9 +92,17 @@ int dnstt_extract_txt_payload(const uint8_t *wire, size_t len,
  *   - A/AAAA: potongan bernomor urut ala Tomato Tunnel — byte pertama
  *     RDATA = nomor potong, sisanya data (A: 3 byte, AAAA: 15 byte).
  *     Client menyusun ulang menurut nomor + membuang duplikat.
- *   - NULL (10): byte mentah RDATA.
+ *   - NULL (10) / OPENPGPKEY (61): byte mentah RDATA.
  *   - DNSKEY (48): 4 byte header diabaikan, sisanya byte mentah.
- *   - SVCB (64) / HTTPS (65): priority(2) + nama target base32.
+ *   - SVCB (64) / HTTPS (65): priority=1 + TargetName "." + satu
+ *     SvcParam ech (key 5) berisi byte mentah; bentuk lama
+ *     priority=0 + nama target base32 tetap diterima decoder.
+ *   - CAA (257): flags=0 + tag "i" + value mentah. URI (256):
+ *     priority/weight=0 + target mentah. Varian caa-b32/uri-b32
+ *     mempertahankan bentuk lama yang sah RFC (tag "issue" +
+ *     value base32 / target https://x/<base32>) untuk resolver
+ *     yang hanya meloloskan bentuk sah itu; decoder menerima
+ *     kedua bentuk di kedua varian.
  *   - NS/MD/MF/CNAME: data base32 di label-label hostname RDATA.
  *   - SOA: data base32 di MNAME + RNAME.
  * Framing: DNSTT ori membungkus downstream sebagai {uint16 len, paket}*.
@@ -122,9 +149,10 @@ typedef enum {
     /* QTYPE 48 DNSKEY: RDATA = flags(2) + protocol(1) + algorithm(1)
      * (keempatnya nol) + byte mentah. */
     DNSTT_MODE_DNSKEY = 48,
-    /* QTYPE 64 SVCB / 65 HTTPS: RDATA = priority(2) (= 0, AliasMode)
-     * + nama target berisi data base32 (label-label + suffix domain),
-     * persis cara mode CNAME membawa data. */
+    /* QTYPE 64 SVCB / 65 HTTPS: RDATA = priority(2)=1 +
+     * TargetName "." + SvcParam ech key 5 berisi data mentah
+     * (overhead 7 byte). Decoder juga menerima bentuk lama
+     * priority=0 AliasMode + nama target base32. */
     DNSTT_MODE_SVCB = 64,
     DNSTT_MODE_HTTPS = 65,
     /* Mode generik baru (v2, 2026-12-10): banyak QTYPE sekaligus atas
@@ -180,13 +208,21 @@ typedef enum {
     DNSTT_MODE_OPENPGPKEY = 61,
     DNSTT_MODE_SPF = 99,
     DNSTT_MODE_TKEY = 249,
-    /* QTYPE 256 URI (RFC 7553) / 257 CAA (RFC 8659): format khusus
-     * sah RFC, bukan generik header+mentah — data tunnel base32 di
-     * target URI "https://x/<base32>" / value CAA "issue"
-     * "<label base32>.x", dipotong per RR. Lihat dnstt_dns.c. */
+    /* QTYPE 256 URI (RFC 7553) / 257 CAA (RFC 8659): bentuk
+     * bawaan sekarang mentah (URI priority/weight 0 + target
+     * mentah; CAA tag "i" + value mentah), satu RR besar.
+     * Varian *_B32 di bawah mempertahankan bentuk lama yang sah
+     * RFC (target https://x/<base32> / value issue
+     * "<label base32>.x", dipotong per RR) untuk carrier yang
+     * hanya meloloskan CAA/URI yang tampak sah. Client varian
+     * lama memberi label marker "l0" sebelum domain supaya
+     * server auto tahu bentuk downstream yang diminta (QTYPE
+     * saja tidak bisa membedakan raw vs b32). */
     DNSTT_MODE_URI = 256,
     DNSTT_MODE_CAA = 257,
-    DNSTT_MODE_AUTO = -1   /* hanya server: mode mengikuti QTYPE query per sesi */
+    DNSTT_MODE_AUTO = -1,  /* hanya server: mode mengikuti QTYPE query per sesi */
+    DNSTT_MODE_URI_B32 = -2,
+    DNSTT_MODE_CAA_B32 = -3
 } dnstt_mode;
 
 uint16_t dnstt_mode_qtype(dnstt_mode mode);   /* TXT->16, lainnya = nomor mode */
@@ -202,8 +238,11 @@ int dnstt_mode_chunk_pad(dnstt_mode mode);
 /* 1 = mode A/AAAA: query upstream harus PENDEK (MTU 80 ala Tomato
  * Tunnel — jawaban untuk query panjang hilang di DNS operator XL). */
 int dnstt_mode_is_addr(dnstt_mode mode);
+/* 1 = varian CAA/URI base32 lama (caa-b32/uri-b32). */
+int dnstt_mode_is_legacy_text(dnstt_mode mode);
 /* Nama pendek mode buat log/link ("txt", "a", "ns", "null", "aaaa",
- * "dnskey", "svcb", "https", "atxt", "uri", "caa", "mx", ...). */
+ * "dnskey", "svcb", "https", "atxt", "uri", "caa", "uri-b32",
+ * "caa-b32", "mx", ...). */
 const char *dnstt_mode_name(dnstt_mode mode);
 /* Petakan QTYPE query ke mode (dipakai server mode auto + trial client):
  * 16->TXT, 28->AAAA (asli), 10->NULL, 48->DNSKEY, 64->SVCB, 65->HTTPS,
@@ -213,7 +252,8 @@ const char *dnstt_mode_name(dnstt_mode mode);
 int dnstt_mode_from_qtype(uint16_t qtype, dnstt_mode *out);
 /* Parse nama mode dari CLI/link ("txt", "a", "1", "null", "10", "aaaa",
  * "28", "dnskey", "48", "svcb", "64", "https", "65", "atxt", "uri",
- * "256", "caa", "257", "mx", "15", ... — nama atau nomor QTYPE).
+ * "256", "caa", "257", "uri-b32", "caa-b32", "mx", "15", ... —
+ * nama atau nomor QTYPE). Nomor 256/257 selalu bentuk raw baru.
  * "auto" -> DNSTT_MODE_AUTO. 0 = dikenal, -1 = tidak dikenal. */
 int dnstt_mode_parse(const char *s, dnstt_mode *out);
 
@@ -273,7 +313,8 @@ typedef struct {
     int rcode;               /* 0 = layak data; selain itu = kode error balasan */
     int badvers;             /* rcode adalah BADVERS (extended, lewat OPT TTL) */
     int is_ours;             /* qname berakhiran domain kita */
-    int is_dgram;            /* query datagram v2: label data terakhir "d0" */
+    int is_dgram;            /* query datagram v2: label marker "d0" */
+    int legacy_text;         /* client minta CAA/URI base32 lama: label "l0" */
     uint8_t question[DNSTT_QNAME_MAX + 8]; /* wire question (nama + type/class) */
     size_t question_len;
     size_t qname_wire_len;   /* panjang nama saja di dalam question */

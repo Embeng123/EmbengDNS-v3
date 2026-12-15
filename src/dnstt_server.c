@@ -839,15 +839,28 @@ static int dgram_ensure(dnstt_server *sv, srv_session *ss) {
  * query datagram); bila sesi tidak ada / belum ready -> jawab kosong
  * (record tetap diantrekan, send_record menjawab kosong). Panggil dari
  * dnstt_server_input, tanpa kunci (mengunci tab_mu sendiri). */
+/* Mode efektif satu query. Mode tetap server selalu menang.
+ * Auto: petakan QTYPE; marker "l0" memilih varian CAA/URI
+ * base32 lama, tanpa marker bentuk raw baru. Return 0 bila
+ * QTYPE auto tidak dikenal. */
+static int server_effective_mode(dnstt_server *sv, const dnstt_query_info *qi,
+                                 dnstt_mode *out) {
+    if (sv->mode != DNSTT_MODE_AUTO) {
+        *out = sv->mode;
+        return 1;
+    }
+    if (dnstt_mode_from_qtype(qi->qtype, out) != 0) return 0;
+    if (qi->legacy_text && *out == DNSTT_MODE_CAA) *out = DNSTT_MODE_CAA_B32;
+    if (qi->legacy_text && *out == DNSTT_MODE_URI) *out = DNSTT_MODE_URI_B32;
+    return 1;
+}
+
 static void dgram_handle_input(dnstt_server *sv, record *rec) {
     uint32_t now = dnstt_now_ms();
     /* Mode+EDNS+budget query ini dihitung SEBELUM tab_mu (kapasitas
      * bisa binary-search pada pasangan mode/limit pertama). */
-    dnstt_mode qmode = sv->mode;
-    int qmode_known = 1;
-    if (qmode == DNSTT_MODE_AUTO &&
-        dnstt_mode_from_qtype(rec->qi.qtype, &qmode) != 0)
-        qmode_known = 0;   /* fallback mode sesi, di dalam kunci */
+    dnstt_mode qmode = DNSTT_MODE_TXT;
+    int qmode_known = server_effective_mode(sv, &rec->qi, &qmode);
     int qlimit = rec->qi.requester_payload < 4096
                ? rec->qi.requester_payload : 4096;
     pthread_mutex_lock(&sv->tab_mu);
@@ -1187,8 +1200,8 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         dnstt_udp_rate_init(&ss->frag_rate,
                                             DNSTT_UDP_RATE_FRAG_PER_SEC,
                                             DNSTT_UDP_RATE_FRAG_BURST, 0, 0);
-                        dnstt_mode smode = sv->mode;
-                        if (smode == DNSTT_MODE_AUTO && dnstt_mode_from_qtype(qi.qtype, &smode) != 0) smode = DNSTT_MODE_TXT;
+                        dnstt_mode smode = DNSTT_MODE_TXT;
+                        (void)server_effective_mode(sv, &qi, &smode);
                         ss->mode = smode;
                         int mtu = dnstt_server_mode_mtu(smode, sv->max_udp, qi.requester_payload);
                         /* Jangan biarkan satu segmen KCP melebihi anggaran
@@ -1358,8 +1371,8 @@ static void send_record(dnstt_server *sv, record *rec) {
         if (w > 0) sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len, wire, (size_t)w);
         return;
     }
-    dnstt_mode mode = sv->mode;
-    if (mode == DNSTT_MODE_AUTO && dnstt_mode_from_qtype(rec->qi.qtype, &mode) != 0) mode = DNSTT_MODE_TXT;
+    dnstt_mode mode = DNSTT_MODE_TXT;
+    (void)server_effective_mode(sv, &rec->qi, &mode);
     /* Anggaran response = yang diiklankan resolver (requester_payload),
      * dibatasi 4096 — SAMA untuk semua mode termasuk TXT/ATXT (dulu TXT
      * memakai sv->max_udp = flag -mtu, mentok 1400). Jadi satu response

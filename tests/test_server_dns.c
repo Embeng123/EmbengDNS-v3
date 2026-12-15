@@ -268,6 +268,39 @@ static void test_capacities(void) {
     CHECK(dnstt_mode_parse("https", &pm) == 0 && pm == DNSTT_MODE_HTTPS, "parse 'https'");
     CHECK(dnstt_mode_parse("auto", &pm) == 0 && pm == DNSTT_MODE_AUTO, "parse 'auto'");
     CHECK(dnstt_mode_parse("ngawur", &pm) != 0, "parse nama ngawur ditolak");
+    /* Kapasitas tepat bentuk ringan + lantai A/AAAA. AAAA 39 RR
+     * @1400 (wire 1374; RR berikutnya 1402), A 69 RR (1386;
+     * berikutnya 1402): jumlah RR memaksimalkan anggaran EDNS,
+     * tidak ada plafon RR buatan di bawah anggaran byte. */
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_AAAA, 1400) == 585 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_AAAA, 4096) == 2040,
+          "kapasitas AAAA tepat 585/2040");
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_A, 1400) == 207 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_A, 4096) == 714,
+          "kapasitas A tepat 207/714");
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_HTTPS, 1400) == 1099 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_HTTPS, 4096) == 3795 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_SVCB, 1400) == 1099,
+          "kapasitas HTTPS/SVCB ech tepat 1099/3795");
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_OPENPGPKEY, 1400) == 1106 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_OPENPGPKEY, 4096) == 3802,
+          "kapasitas OPENPGPKEY tepat 1106/3802");
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_CAA, 1400) == 1103 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_CAA, 4096) == 3799 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_URI, 1400) == 1102 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_URI, 4096) == 3798,
+          "kapasitas CAA/URI raw tepat");
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_CAA_B32, 1400) == 625 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_CAA_B32, 4096) == 2158 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_URI_B32, 1400) == 617 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_URI_B32, 4096) == 2140,
+          "kapasitas CAA/URI lama tetap");
+    CHECK(dnstt_mode_parse("caa-b32", &pm) == 0 && pm == DNSTT_MODE_CAA_B32 &&
+          dnstt_mode_qtype(pm) == 257 && dnstt_mode_is_legacy_text(pm),
+          "parse caa-b32");
+    CHECK(dnstt_mode_parse("uri-b32", &pm) == 0 && pm == DNSTT_MODE_URI_B32 &&
+          dnstt_mode_qtype(pm) == 256 && dnstt_mode_is_legacy_text(pm),
+          "parse uri-b32");
     printf("kapasitas/MTU: OK\n");
 }
 
@@ -341,14 +374,15 @@ static void test_new_modes(void) {
 }
 
 
-/* CAA/URI: RDATA yang dibangun server harus sah RFC, bukan byte
- * mentah — validator resolver tidak boleh punya alasan membuangnya.
- * Periksa tiap RR jawaban dari response stream besar. */
+/* CAA/URI raw: satu RR besar overhead 3/4 byte. Varian lama:
+ * RDATA sah RFC base32 per potongan 145 byte untuk resolver
+ * yang membuang bentuk raw. Keduanya harus bolak-balik utuh. */
 static void test_caa_uri_rfc(void) {
-    static const struct { dnstt_mode mode; const char *name; } M[2] = {
-        { DNSTT_MODE_CAA, "caa" }, { DNSTT_MODE_URI, "uri" },
+    static const struct { dnstt_mode mode; const char *name; int legacy; } M[4] = {
+        { DNSTT_MODE_CAA, "caa", 0 }, { DNSTT_MODE_URI, "uri", 0 },
+        { DNSTT_MODE_CAA_B32, "caa-b32", 1 }, { DNSTT_MODE_URI_B32, "uri-b32", 1 },
     };
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 4; k++) {
         dnstt_client_id cid = { {4, 4, 4, 4, 4, 4, 4, 4} };
         uint8_t wire[4096];
         int wlen = build_query(M[k].mode, &cid, NULL, 0, wire, sizeof wire);
@@ -361,15 +395,23 @@ static void test_caa_uri_rfc(void) {
         int rlen = dnstt_server_build_response(&qi, M[k].mode, stream, sizeof stream, resp, sizeof resp);
         CHECK(rlen > 0, "build response caa/uri besar");
         int an = (resp[6] << 8) | resp[7];
-        CHECK(an == 7, "1000 byte = 7 RR (potongan 145 byte)");
+        CHECK(an == (M[k].legacy ? 7 : 1),
+              M[k].legacy ? "1000 byte lama = 7 RR (potongan 145 byte)"
+                          : "1000 byte raw = 1 RR");
         size_t o = 12 + qi.question_len;
         for (int i = 0; i < an; i++) {
             CHECK(resp[o] == 0xC0, "nama RR pointer");
             int type = (resp[o+2] << 8) | resp[o+3];
             size_t rdlen = ((size_t)resp[o+10] << 8) | resp[o+11];
             const uint8_t *rd = resp + o + 12;
-            CHECK(type == (int)M[k].mode, "tipe RR cocok");
-            if (M[k].mode == DNSTT_MODE_CAA) {
+            CHECK(type == (int)dnstt_mode_qtype(M[k].mode), "tipe RR cocok");
+            if (!M[k].legacy && M[k].mode == DNSTT_MODE_CAA) {
+                CHECK(rdlen == 1003 && rd[0] == 0 && rd[1] == 1 && rd[2] == 'i' &&
+                      memcmp(rd + 3, stream, 1000) == 0, "CAA raw tag i + stream utuh");
+            } else if (!M[k].legacy && M[k].mode == DNSTT_MODE_URI) {
+                CHECK(rdlen == 1004 && rd[0] == 0 && rd[1] == 0 && rd[2] == 0 && rd[3] == 0 &&
+                      memcmp(rd + 4, stream, 1000) == 0, "URI raw 0/0 + stream utuh");
+            } else if (M[k].mode == DNSTT_MODE_CAA_B32) {
                 CHECK(rd[0] == 0 && rd[1] == 5 && memcmp(rd + 2, "issue", 5) == 0, "CAA flags+tag issue");
                 const uint8_t *v = rd + 7; size_t vl = rdlen - 7;
                 CHECK(vl <= 253 && vl >= 3 && v[vl-2] == '.' && v[vl-1] == 'x', "value CAA domain <=253 berakhir .x");
@@ -412,7 +454,29 @@ static void test_caa_uri_rfc(void) {
         CHECK(dnstt_server_parse_query(wire, (size_t)wlen, "lain.example.org", 1232, 0, &qi) == 0 && qi.rcode == 3,
               "caa/uri domain lain NXDOMAIN");
     }
-    printf("caa/uri sah RFC: OK\n");
+    printf("caa/uri raw + lama: OK\n");
+}
+
+static void test_legacy_marker(void) {
+    dnstt_client_id cid = { {1, 2, 3, 4, 5, 6, 7, 8} };
+    uint8_t pkt[4] = { 9, 8, 7, 6 };
+    char qname[DNSTT_QNAME_MAX];
+    uint8_t wire[4096];
+    dnstt_query_info qi;
+    int q = dnstt_encode_qname(&cid, pkt, sizeof pkt, "l0.t.example.com",
+                               fixed_rng, qname, sizeof qname);
+    int wlen = q > 0 ? dnstt_build_query_wire_typed(0x1234, qname, 257, wire, sizeof wire) : -1;
+    CHECK(wlen > 0 && dnstt_server_parse_query(wire, (size_t)wlen, DOMAIN, 1232, 0, &qi) == 0 &&
+          qi.rcode == 0 && qi.legacy_text && !qi.is_dgram &&
+          qi.payload_len == 8 + 1 + 3 + 1 + 4,
+          "marker l0 dikenali, payload tanpa marker");
+    q = dnstt_encode_qname_dgram(&cid, pkt, sizeof pkt, "l0.t.example.com",
+                                 fixed_rng, qname, sizeof qname);
+    wlen = q > 0 ? dnstt_build_query_wire_typed(0x1234, qname, 257, wire, sizeof wire) : -1;
+    CHECK(wlen > 0 && dnstt_server_parse_query(wire, (size_t)wlen, DOMAIN, 1232, 0, &qi) == 0 &&
+          qi.rcode == 0 && qi.legacy_text && qi.is_dgram,
+          "marker d0+l0 dikenali bersama");
+    printf("marker l0: OK\n");
 }
 
 int main(void) {
@@ -470,6 +534,8 @@ int main(void) {
     test_mode_roundtrip(DNSTT_MODE_TKEY, "249/TKEY");
     test_mode_roundtrip(DNSTT_MODE_URI, "256/URI");
     test_mode_roundtrip(DNSTT_MODE_CAA, "257/CAA");
+    test_mode_roundtrip(DNSTT_MODE_URI_B32, "256/URI lama");
+    test_mode_roundtrip(DNSTT_MODE_CAA_B32, "257/CAA lama");
     test_large(DNSTT_MODE_TXT, "txt");
     test_large(DNSTT_MODE_ATXT, "atxt");
     test_large(DNSTT_MODE_NS, "2/NS");
@@ -494,6 +560,7 @@ int main(void) {
     test_capacities();
     test_new_modes();
     test_caa_uri_rfc();
+    test_legacy_marker();
     if (failures) { printf("%d KEGAGALAN\n", failures); return 1; }
     printf("SEMUA TEST SERVER DNS LULUS\n");
     return 0;
