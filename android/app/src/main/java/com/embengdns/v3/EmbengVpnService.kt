@@ -859,7 +859,7 @@ class EmbengVpnService : VpnService() {
             // penanda 0 yang tidak pernah diterapkan apa adanya.
             val windowEff = if (window == 0) 1 else window
             val jalurEff = if (tunnels == 0) 2 else tunnels
-            TunnelLog.add("Memulai EmbengDNS… mode=${mode.ifEmpty { "otomatis" }} resolver=$resolverDisplay domain=$domain edns=$edns socket=$usocks window=$windowEff jalur=$jalurEff decoy=${if (decoyDomain == null) "mati" else "nyala"}")
+            TunnelLog.add("Memulai EmbengDNS… mode=${mode.ifEmpty { "otomatis" }} resolver=$resolverDisplay domain=$domain edns=$edns socket=$usocks window=$windowEff tunnel=$jalurEff decoy=${if (decoyDomain == null) "mati" else "nyala"}")
             val cmd = mutableListOf(embeng.absolutePath, "-udp", queryTarget, "-psk", psk)
             if (mode.isNotEmpty()) { cmd.add("-mode"); cmd.add(mode) }
             // R3: EDNS tersembunyi — hanya diteruskan bila bukan default

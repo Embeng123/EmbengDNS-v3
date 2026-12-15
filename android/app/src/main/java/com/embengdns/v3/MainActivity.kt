@@ -320,13 +320,13 @@ class MainActivity : AppCompatActivity() {
     // "sedang"/"agresif" dibaca sebagai 3/4 jalur (lihat
     // normalizeModeJalur); kosong/tidak dikenal tampil 2 jalur.
     private val modeJalurNames = arrayOf(
-        "1 jalur — paling hemat",
-        "2 jalur — bawaan, paling aman",
-        "3 jalur — lebih ngebut",
-        "4 jalur — ngebut",
-        "5 jalur — sangat ngebut",
-        "6 jalur — sangat ngebut",
-        "7 jalur — paling ngebut"
+        "1 tunnel — paling hemat",
+        "2 tunnel — bawaan, paling aman",
+        "3 tunnel — lebih ngebut",
+        "4 tunnel — ngebut",
+        "5 tunnel — sangat ngebut",
+        "6 tunnel — sangat ngebut",
+        "7 tunnel — paling ngebut"
     )
     private val modeJalurValues = arrayOf("1", "", "3", "4", "5", "6", "7")
 

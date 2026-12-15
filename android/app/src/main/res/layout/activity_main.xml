@@ -629,9 +629,9 @@
     <!-- Panel Pengaturan geser dari kanan, pisah dari Akun (kiri).
          SEMUA pengaturan terbuka terlihat (tidak ada yang dilipat):
          panel digulir ke bawah, urutan tetap — Pilih cepat,
-         Kecepatan jalur, Decoy Query, DNS untuk aplikasi,
+         Pengaturan kecepatan, Decoy Query, DNS untuk aplikasi,
          Aplikasi yang memakai VPN, Sambung ulang & cek koneksi,
-         Log, kembalikan ke bawaan, SIMPAN. -->
+         kembalikan ke bawaan, SIMPAN. -->
     <LinearLayout
         android:id="@+id/panelSettings"
         android:layout_width="312dp"
@@ -795,12 +795,12 @@
                         android:layout_marginTop="8dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Hemat paling irit baterai. Standar paling aman. Ngebut dan Maksimal lebih kencang di jalur longgar, tapi lebih boros dan di jalur ketat bisa gampang putus."
+                        android:text="Hemat paling irit baterai. Standar paling aman. Ngebut dan Maksimal lebih kencang di jaringan longgar, tapi lebih boros dan di jaringan ketat bisa gampang putus."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
 
-                <!-- Kecepatan jalur: empat setelan dalam satu kartu,
+                <!-- Pengaturan kecepatan: empat setelan dalam satu kartu,
                      semua terbuka, urutan tetap. -->
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -814,7 +814,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:paddingStart="4dp"
-                        android:text="Kecepatan jalur"
+                        android:text="Pengaturan kecepatan"
                         android:textColor="@color/embeng_text_primary"
                         android:textSize="16sp"
                         android:textStyle="bold" />
@@ -859,7 +859,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Berapa pintu kirim dipakai bersamaan. Makin banyak makin ngebut, tapi lebih boros. Di jalur ketat bisa gampang putus."
+                        android:text="Berapa socket UDP dipakai tiap tunnel bersamaan. Makin banyak makin ngebut, tapi lebih boros. Di jaringan ketat bisa gampang putus."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -879,7 +879,7 @@
                             android:id="@+id/etModeJalur"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="Jumlah jalur bersamaan"
+                            android:hint="Jumlah tunnel bersamaan"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -893,7 +893,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Berapa jalur dipakai bersamaan, seperti jalan yang dibuka sekaligus. Makin banyak makin ngebut di jalur longgar, tapi lebih boros baterai dan kuota. Di jalur ketat bisa gampang putus. Dua jalur bawaan paling aman."
+                        android:text="Berapa tunnel DNS dipakai bersamaan ke server yang sama. Makin banyak makin ngebut di jaringan longgar, tapi lebih boros baterai dan kuota. Di jaringan ketat bisa gampang putus. Dua tunnel bawaan paling aman."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -927,7 +927,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Besar muatan sekali jalan. Makin besar bisa makin ngebut. Bawaan paling aman karena otomatis mengecil kalau ditolak operator. Pilihan kecil untuk jalur yang rewel."
+                        android:text="Besar muatan sekali jalan. Makin besar bisa makin ngebut. Bawaan 4096 paling aman: kalau tidak dijawab operator, otomatis turun ke 1400. Pilihan kecil untuk jaringan yang rewel."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -947,7 +947,7 @@
                             android:id="@+id/etJendela"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="Window"
+                            android:hint="Window pacer"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -961,7 +961,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Seberapa berani mengirim data sekaligus. Makin berani makin ngebut di jalur longgar. Di jalur ketat bisa boros dan gampang putus. Standar paling aman."
+                        android:text="Pengali batas laju kirim mesin. Makin besar makin ngebut di jaringan longgar. Di jaringan ketat bisa boros dan gampang putus. Standar (1x) paling aman."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -1025,7 +1025,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Otomatis membaca operator dari HP. Pilih sendiri kalau hasil bacanya salah."
+                        android:text="Domain decoy mengikuti operator ini. Hanya dipakai bila Decoy Query aktif. Otomatis membaca operator dari HP; pilih sendiri kalau hasil bacanya salah."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -1304,7 +1304,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Cepat lebih sigap pulih. Santai lebih irit baterai dan kuota saat jalur sedang jelek. Standar bawaan."
+                        android:text="Cepat lebih sigap pulih. Santai lebih irit baterai dan kuota saat jaringan sedang jelek. Standar bawaan."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -1396,7 +1396,7 @@
                     android:paddingStart="4dp"
                     android:paddingEnd="4dp"
                     android:gravity="center"
-                    android:text="Mengembalikan semua pilihan di panel ini ke bawaan. Akun dan daftar aplikasi tidak dihapus. Sesudah itu tekan SIMPAN."
+                    android:text="Mengembalikan pilihan di panel ini dan saklar log ke bawaan. Akun, resolver, dan daftar aplikasi tidak diubah. Sesudah itu tekan SIMPAN."
                     android:textColor="@color/embeng_text_muted"
                     android:textSize="13sp" />
 
