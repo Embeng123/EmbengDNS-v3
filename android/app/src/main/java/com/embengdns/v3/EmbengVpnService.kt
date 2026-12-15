@@ -828,7 +828,21 @@ class EmbengVpnService : VpnService() {
                 val proxy = DoqProxy(client, fallbackHost = fallbackHost)
                 if (proxy.start()) doqByGen[gen] = proxy
             }
-            TunnelLog.add("Memulai EmbengDNS… mode=${mode.ifEmpty { "otomatis" }} resolver=${ResolverSpec.parse(resolverRaw).logLabel} domain=$domain edns=$edns socket=$usocks window=$window jalur=$tunnels decoy=${if (q == null) "mati" else "nyala"}")
+            // Query pendamping hanya nyala bila q domain sah —
+            // kondisi yang sama persis dengan cabang flag -d di
+            // bawah, supaya log tidak pernah beda dari yang
+            // diterapkan mesin. (Saklar mati mengirim q="" —
+            // bukan null — jadi cek q == null saja menulis
+            // "nyala" padahal mesin menerima -x alias mati.)
+            val decoyDomain = q?.takeIf {
+                it.matches(Regex("[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}"))
+            }
+            // window/jalur 0 = bawaan mesin (pengali pacer 1 /
+            // 2 jalur); log menulis angka efektifnya, bukan
+            // penanda 0 yang tidak pernah diterapkan apa adanya.
+            val windowEff = if (window == 0) 1 else window
+            val jalurEff = if (tunnels == 0) 2 else tunnels
+            TunnelLog.add("Memulai EmbengDNS… mode=${mode.ifEmpty { "otomatis" }} resolver=${ResolverSpec.parse(resolverRaw).logLabel} domain=$domain edns=$edns socket=$usocks window=$windowEff jalur=$jalurEff decoy=${if (decoyDomain == null) "mati" else "nyala"}")
             val cmd = mutableListOf(embeng.absolutePath, "-udp", queryTarget, "-psk", psk)
             if (mode.isNotEmpty()) { cmd.add("-mode"); cmd.add(mode) }
             // R3: EDNS tersembunyi — hanya diteruskan bila bukan default
@@ -838,23 +852,21 @@ class EmbengVpnService : VpnService() {
             // default 1; mesin C memvalidasi 1/2/4 (lihat effectiveUsocks).
             if (usocks != 1) { cmd.add("-s"); cmd.add(usocks.toString()) }
             // Jendela kirim — hanya diteruskan bila bukan Standar
-            // (bawaan mesin, tanpa flag). Log tetap ringkas: tanpa
-            // label atau angka jendela.
+            // (bawaan mesin pengali 1, tanpa flag).
             if (window != 0) { cmd.add("-w"); cmd.add(window.toString()) }
             // Mode jalur — hanya diteruskan bila bukan Standar
-            // (bawaan mesin, tanpa flag). Log tetap ringkas: tanpa
-            // label atau angka tunnel.
+            // (bawaan mesin 2 jalur, tanpa flag).
             if (tunnels != 0) { cmd.add("-t"); cmd.add(tunnels.toString()) }
             // Query pendamping berkala: domain datang dari pemetaan
             // operator di MainActivity (disusun dari char array di
             // sana supaya tidak tampil sebagai string utuh di DEX).
-            // q == null: jangan kirim flag — bawaan mesin mati.
-            if (q == null) {
-                // tanpa -d/-x (mati)
-            } else if (q.matches(Regex("[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}"))) {
+            // decoyDomain == null tapi q ada (saklar mati = ""):
+            // mati eksplisit -x. q == null (pemanggil lama): tanpa
+            // flag — bawaan mesin juga mati.
+            if (decoyDomain != null) {
                 cmd.add("-d")
-                cmd.add(q)
-            } else {
+                cmd.add(decoyDomain)
+            } else if (q != null) {
                 cmd.add("-x")
             }
             // S5: arahkan file ingatan mode ke filesDir aplikasi —
