@@ -22,7 +22,14 @@ typedef struct {
     uint64_t last_ms;    /* isi ulang terakhir */
     double rtt_ewma_ms;  /* RTT rata-rata bergerak */
     double rtt_min_ms;   /* RTT terbaik teramati */
-    uint32_t sent;       /* query terkirim sejak penyesuaian terakhir */
+    uint32_t sent;       /* token terpakai sejak penyesuaian terakhir */
+    uint32_t results;    /* hasil terlapor (sukses+hilang) sejak penyesuaian;
+                          * INI penyebut loss — bukan sent: hasil yang
+                          * dilaporkan mencakup query tanpa token (poll
+                          * ekstra/datagram) dan token mencakup paket yang
+                          * hasilnya belum tentu dilaporkan, jadi lost/sent
+                          * tidak sinkron (jitter fix 2026-12-15: loss 50%
+                          * di lapangan tapi QPS tetap naik ke plafon). */
     uint32_t lost;       /* query hilang sejak penyesuaian terakhir */
     uint64_t last_adj_ms;
 } embeng_pacer;

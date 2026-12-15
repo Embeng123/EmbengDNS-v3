@@ -69,12 +69,24 @@
                                            * fragmen (5 byte plaintext/fragmen) —
                                            * plafon 128 akan membuang separuhnya
                                            * sebelum sempat terkirim. */
-#define RECORD_QUEUE_MAX 100              /* chan record Go; tetap 100: record
-                                           * adalah query menunggu respons,
-                                           * mengantre lebih banyak hanya
-                                           * menjawab query basi lebih telat —
-                                           * buang + hitung (drop_record_queue)
-                                           * lebih baik, client poll lagi. */
+#define RECORD_QUEUE_MAX 384              /* query menunggu respons (jitter
+                                           * fix 2026-12-15, dulu 100): client
+                                           * 2 terowongan x cap in-flight 128
+                                           * = 256 query sah bisa berjalan
+                                           * bersamaan, jadi plafon 100
+                                           * membuang query sah di server
+                                           * (drop_record_queue) — client
+                                           * melihatnya sebagai loss, slot
+                                           * in-flight tertahan 2 dtk, cap
+                                           * runtuh, datagram ikut gugur.
+                                           * 384 = 256 + margin sesi lain.
+                                           * Antrean dalam tidak berarti
+                                           * jawaban basi berlama-lama:
+                                           * send_record berhenti menunggu
+                                           * begitu ada record lain antre,
+                                           * dan rq_pop mendahulukan record
+                                           * datagram (batas umur kepala
+                                           * antrean 100 ms anti-kelaparan). */
 #define HANDSHAKE_TIMEOUT_MS 65000        /* audit 2026-12-12: sesi yang
                                            * handshake PSK-nya tidak selesai
                                            * dalam 15 dtk dibunuh (dulu: tanpa
@@ -154,7 +166,8 @@ typedef struct cid_queue {
  * level server (bukan srv_session) supaya send thread tetap bisa
  * mengaksesnya sesudah sesi mati — persis alasan cid_queue. Isinya
  * fragmen-fragmen terenkripsi (siap kirim), bukan datagram utuh. */
-typedef struct dgram_node { uint8_t *data; size_t len; struct dgram_node *next; } dgram_node;
+typedef struct dgram_node { uint8_t *data; size_t len; uint32_t queued_ms;
+                            struct dgram_node *next; } dgram_node;
 typedef struct dgram_queue {
     uint8_t cid[8];
     dgram_node *head, *tail; int count;
@@ -299,6 +312,7 @@ typedef struct record {
     uint8_t addr[64]; size_t addr_len;
     uint8_t cid[8]; int cid_valid;
     int is_dgram;                    /* query datagram v2 (label "d0") */
+    uint32_t queued_ms;              /* kapan masuk antrean record */
     struct record *next;
 } record;
 
@@ -374,7 +388,8 @@ static int dgram_queue_push(dnstt_server *sv, const uint8_t cid[8], const uint8_
         dgram_node *n = malloc(sizeof *n);
         if (n) {
             n->data = malloc(len ? len : 1);
-            if (n->data) { memcpy(n->data, frag, len); n->len = len; n->next = NULL;
+            if (n->data) { memcpy(n->data, frag, len); n->len = len;
+                n->queued_ms = dnstt_now_ms(); n->next = NULL;
                 if (q->tail) q->tail->next = n; else q->head = n;
                 q->tail = n; q->count++; rc = 0;
             } else free(n);
@@ -446,6 +461,7 @@ static void dgram_queue_requeue_front(dnstt_server *sv, const uint8_t cid[8],
         dgram_node *node = q ? malloc(sizeof *node) : NULL;
         if (!node) { free(pkts[i]); continue; }
         node->data = pkts[i]; node->len = lens[i];
+        node->queued_ms = stash_mss[i] ? stash_mss[i] : dnstt_now_ms();
         node->next = q->head; q->head = node;
         if (!q->tail) q->tail = node;
         q->count++;
@@ -1278,6 +1294,7 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
         }
     }
     /* antrekan record (buang bila penuh, persis Go) */
+    rec->queued_ms = dnstt_now_ms();
     pthread_mutex_lock(&sv->rq_mu);
     if (sv->rq_count < RECORD_QUEUE_MAX) {
         if (sv->rq_tail) sv->rq_tail->next = rec; else sv->rq_head = rec;
@@ -1290,9 +1307,35 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
 }
 
 /* ---------- send thread (sendLoop Go) ---------- */
+/* Ambil record berikutnya: record DATAGRAM didahulukan dari record
+ * ENet (jitter fix 2026-12-15) — respons datagram membawa media
+ * realtime, antre di belakang puluhan poll/data TCP hanya menambah
+ * jitter, sedangkan TCP tahan tertunda beberapa ms. Anti-kelaparan:
+ * bila kepala antrean sudah menunggu >100 ms, ambil kepala itu apa
+ * pun jenisnya, jadi record ENet tidak pernah tertahan tanpa batas
+ * oleh banjir datagram. */
 static record *rq_pop(dnstt_server *sv) {
     pthread_mutex_lock(&sv->rq_mu);
     record *r = sv->rq_head;
+    if (r && !r->is_dgram &&
+        (int32_t)(dnstt_now_ms() - r->queued_ms) <= 100) {
+        record **pp = &sv->rq_head;
+        while (*pp && !(*pp)->is_dgram) pp = &(*pp)->next;
+        if (*pp) {
+            r = *pp;
+            *pp = r->next;
+            if (sv->rq_tail == r) {
+                sv->rq_tail = sv->rq_head;
+                while (sv->rq_tail && sv->rq_tail->next)
+                    sv->rq_tail = sv->rq_tail->next;
+            }
+            r->next = NULL;
+            sv->rq_count--;
+            pthread_mutex_unlock(&sv->rq_mu);
+            return r;
+        }
+        r = sv->rq_head;
+    }
     if (r) {
         sv->rq_head = r->next;
         if (!sv->rq_head) sv->rq_tail = NULL;
@@ -1330,6 +1373,7 @@ static void send_record(dnstt_server *sv, record *rec) {
     if (!payload) return;
     size_t used = 0;
     uint64_t dgram_packed = 0;   /* fragmen datagram dalam respons ini */
+    uint64_t dgram_stale = 0;    /* fragmen basi dibuang respons ini */
     if (rec->is_dgram) {
         /* Respons datagram: ambil fragmen dari antrean downstream
          * datagram CID itu (stash dulu, lalu antrean — cermin logika
@@ -1367,7 +1411,8 @@ static void send_record(dnstt_server *sv, record *rec) {
             }
             if (!pkt) {
                 dgram_node *n = dgram_queue_pop(sv, rec->cid);
-                if (n) { pkt = n->data; pkt_len = n->len; free(n); }
+                if (n) { pkt = n->data; pkt_len = n->len;
+                         pkt_stash_ms = n->queued_ms; free(n); }
             }
             if (!pkt) {
                 if (!first) break;
@@ -1375,6 +1420,23 @@ static void send_record(dnstt_server *sv, record *rec) {
                 if (rq_nonempty(sv)) break;         /* query baru: kirim yang ada */
                 struct timespec ts = { 0, 2 * 1000 * 1000 };
                 nanosleep(&ts, NULL);
+                continue;
+            }
+            /* Fragmen basi (>1 dtk antre) dibuang, jangan dikirim
+             * (jitter fix 2026-12-15): antrean downstream FIFO 256
+             * fragmen tanpa kedaluwarsa berarti saat jemput client
+             * tersendat, media lama tetap dikirim berurutan di
+             * depan media segar — latensi menumpuk sampai antrean
+             * penuh lalu fragmen BARU yang dibuang (tail-drop).
+             * Datagram realtime yang sudah >1 dtk di antrean tidak
+             * berguna lagi bagi endpoint; membuangnya membebaskan
+             * budget respons untuk fragmen segar. Datagram yang
+             * sebagian fragmennya terbuang memang tidak lengkap —
+             * sama seperti loss biasa, endpoint yang mengulang. */
+            if (pkt_stash_ms &&
+                (uint32_t)(dnstt_now_ms() - pkt_stash_ms) > 1000) {
+                free(pkt);
+                dgram_stale++;
                 continue;
             }
             size_t cost = framed ? pkt_len + 2 : pkt_len;
@@ -1497,7 +1559,7 @@ static void send_record(dnstt_server *sv, record *rec) {
      * memberi makan frame yang utuh. */
     int w = dnstt_server_build_response(&rec->qi, mode, payload, used, wire, sizeof wire);
     free(payload);
-    if (w < 0) { dgram_down_count(sv, rec->cid, 0, dgram_packed); return; }
+    if (w < 0) { dgram_down_count(sv, rec->cid, 0, dgram_packed + dgram_stale); return; }
     if (w > limit) {
         /* JANGAN potong: response terpotong (TC) = frame rusak di client,
          * paket downstream di dalamnya hilang dan KCP harus kirim ulang.
@@ -1506,11 +1568,11 @@ static void send_record(dnstt_server *sv, record *rec) {
          * menganggapnya hilang, KCP kirim ulang) daripada mengirim
          * data rusak. */
         srv_log("response %d byte melebihi batas %d (mode %d): dibuang, bukan dipotong", w, limit, (int)mode);
-        dgram_down_count(sv, rec->cid, 0, dgram_packed);
+        dgram_down_count(sv, rec->cid, 0, dgram_packed + dgram_stale);
         return;
     }
     sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len, wire, (size_t)w);
-    dgram_down_count(sv, rec->cid, dgram_packed, 0);
+    dgram_down_count(sv, rec->cid, dgram_packed, dgram_stale);
 }
 
 static void *send_main(void *arg) {

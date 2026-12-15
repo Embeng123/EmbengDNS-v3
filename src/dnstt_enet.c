@@ -307,15 +307,21 @@ static void *svc_main(void *arg) {
             if (now - last_adj >= 500) {
                 last_adj = now;
                 pthread_mutex_lock(&s->enet_mu);
-                int rtt = -1; uint32_t loss = 0;
-                if (s->peer && s->connected) {
+                int rtt = -1;
+                if (s->peer && s->connected)
                     rtt = (int)s->peer->roundTripTime;
-                    loss = s->peer->packetLoss;
-                }
                 pthread_mutex_unlock(&s->enet_mu);
                 if (rtt >= 0) {
                     dnstt_enet_pace_result(s, rtt);
-                    if (loss > 6553) dnstt_enet_pace_result(s, -1);
+                    /* Loss TIDAK lagi diumpan dari packetLoss ENet:
+                     * statistik itu diperbarui ENet tiap 10 dtk dan
+                     * dulu diterjemahkan jadi SATU laporan hilang
+                     * per 500 ms — encer sekali dibanding hasil
+                     * sukses per-respons, jadi AIMD nyaris tidak
+                     * pernah memotong QPS. Loss sekarang diumpan
+                     * per query kedaluwarsa dari poll_main sesi
+                     * (satu laporan per query hilang, penyebutnya
+                     * hasil terlapor di pacer). */
                     pthread_mutex_lock(&s->pace_mu);
                     double qps = s->pacer.qps;
                     pthread_mutex_unlock(&s->pace_mu);
@@ -360,7 +366,14 @@ dnstt_enet_session *dnstt_enet_new(uint32_t conv, int mtu, int is_server,
     if (is_server)
         pacer_init(&s->pacer, 240, 40, 1920, 64, dnstt_now_ms());
     else
-        pacer_init(&s->pacer, 80, 20, 240.0 * mult, 16, dnstt_now_ms());
+        /* Awal 40 QPS + burst 6 (jitter fix 2026-12-15): dua
+         * terowongan x awal 80 + burst 16 = 160 QPS + ledakan 32
+         * query seketika sebelum AIMD sempat membaca jalur, cukup
+         * memicu throttling resolver by.U yang menghantam datagram
+         * UDP juga. Plafon tidak berubah; jalur bersih tetap naik
+         * ke plafon lewat AIMD, hanya mulai lebih sopan dan
+         * ledakan awalnya kecil (pacing rata). */
+        pacer_init(&s->pacer, 40, 20, 240.0 * mult, 6, dnstt_now_ms());
     ENetAddress addr;
     addr.host = EMBENG_VSOCK_PEER_HOST;
     addr.port = EMBENG_VSOCK_PEER_PORT;

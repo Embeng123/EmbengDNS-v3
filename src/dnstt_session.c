@@ -279,8 +279,13 @@ static void in_flight_window_check(dnstt_session *s) {
  * in_flight >= cap. Sekarang KCP dibatasi di cap - reserve dan
  * datagram memakai cap penuh: in_flight dijamin <= cap dan datagram
  * selalu punya headroom yang tidak bisa dipakai KCP.
- * reserve = min(16, cap/8); batas KCP = max(1, cap - reserve).
- * Contoh: cap 128 -> reserve 16, KCP maks 112, datagram maks 128.
+ * reserve = cap/4 dijepit 4..16; batas ENet = max(1, cap - reserve).
+ * Contoh: cap 128 -> reserve 16, ENet maks 112, datagram maks 128;
+ * cap 16 (lantai saat loss) -> reserve 4, ENet maks 12, sehingga
+ * burst datagram prioritas 4 fragmen tetap muat. Rumus lama
+ * min(16, cap/8) menyisakan cuma 2 slot di cap 16: burst media
+ * 3-13 fragmen tidak pernah muat, menunggu 200 ms lalu dibuang
+ * utuh — pompa tersumbat dan jitter/loss meledak (2026-12-15).
  * Segmen KCP yang di-drop di sini TIDAK hilang: ikcp mengabaikan
  * return value output callback (semua pemanggil ikcp_output di
  * ikcp_flush membuang hasilnya) dan segmen tetap di snd_buf sampai
@@ -288,7 +293,8 @@ static void in_flight_window_check(dnstt_session *s) {
  * dead_link (20x kirim-ulang) pun tidak dibaca di mana pun di
  * ikcp.c (hanya ditulis). */
 static int dnstt_enet_in_flight_limit(int cap) {
-    int reserve = cap / 8;
+    int reserve = cap / 4;
+    if (reserve < 4) reserve = 4;
     if (reserve > 16) reserve = 16;
     int lim = cap - reserve;
     return lim < 1 ? 1 : lim;
@@ -372,7 +378,7 @@ static int session_send_dgram(dnstt_session *s, const uint8_t *fragment, size_t 
  * paket QUIC 1350 byte butuh ~15 round-trip). frags = fragmen yang
  * sudah dienkripsi, berurutan; frag_lens[i] panjang tiap fragmen.
  * Headroom dicek di bawah send_mu SEBELUM fragmen pertama dikirim:
- * bila in_flight + nfrags > cap, tunggu slot kosong maks ~200 ms,
+ * bila in_flight + nfrags > cap, tunggu slot kosong maks ~60 ms,
  * lalu bila tetap tidak cukup BUANG datagram itu UTUH (return -1,
  * tanpa satu pun fragmen terkirim) — jangan biarkan datagram
  * setengah terkirim memenuhi reassembler server dengan sampah yang
@@ -382,7 +388,15 @@ static int session_send_dgram(dnstt_session *s, const uint8_t *fragment, size_t 
  * Catatan: all-or-nothing dijamin untuk alasan cap; bila transport
  * (send_wire) gagal di tengah burst, fragmen yang sudah terkirim
  * tetap terkirim (kasus luar biasa: transport rusak). */
-#define DNSTT_DGRAM_BURST_WAIT_MS 200
+/* 60 ms (jitter fix 2026-12-15, dulu 200): menunggu di sini
+ * memblokir thread pompa — datagram aplikasi berikutnya dan poll
+ * jemput ikut antre di belakangnya (head-of-line), jadi satu burst
+ * yang menunggu penuh menambah ~200 ms jitter ke semua paket
+ * sesudahnya, padahal paket media yang sudah menunggu >60 ms
+ * memang lebih baik dibuang (endpoint kirim ulang / frame basi).
+ * Slot in-flight yang akan bebas biasanya bebas dalam hitungan
+ * ms (respons tiba terus), jadi 60 ms cukup menangkapnya. */
+#define DNSTT_DGRAM_BURST_WAIT_MS 60
 /* Cadangan headroom khusus burst kelas prioritas (3478/5349,
  * 2026-12-12): burst biasa (QUIC/DNS latar) dibatasi
  * cap - cadangan, burst prioritas boleh memakai cap penuh,
@@ -420,7 +434,7 @@ static int session_send_dgram_burst(dnstt_session *s, const uint8_t *frags,
         }
         pthread_mutex_unlock(&s->send_mu);
         if ((int32_t)(dnstt_now_ms() - deadline) >= 0) return -1;
-        struct timespec ts = { 0, 20 * 1000 * 1000 };
+        struct timespec ts = { 0, 5 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
 }
@@ -884,10 +898,12 @@ static void *recv_main(void *arg) {
  * Polling aktif (poll_now / ada data terkirim) tetap rapat seperti Go. */
 #define POLL_INIT_MS 500    /* initPollDelay Go */
 #define POLL_MAX_MS  1500   /* plafon backoff idle (Go: 10000) */
+#define EXTRA_POLL_MIN_MS 40 /* extra poll maks 25/dtk per terowongan */
 static void *poll_main(void *arg) {
     dnstt_session *s = arg;
     uint32_t delay = POLL_INIT_MS;
     uint32_t next_poll = dnstt_now_ms() + delay;
+    uint32_t last_extra_poll_ms = 0;
     while (!s->dead) {
         struct timespec ts = { 0, 20 * 1000 * 1000 };
         nanosleep(&ts, NULL);
@@ -923,11 +939,13 @@ static void *poll_main(void *arg) {
          * sama (membebaskan in_flight supaya pipeline jalan lagi),
          * tapi per-kueri, bukan borongan, dan loss-nya terhitung
          * sehingga pemotong adaptif bisa bereaksi. */
+        int expired = 0;
         pthread_mutex_lock(&s->send_mu);
         while (s->loss_ring_len > 0 &&
                (int32_t)(now - s->loss_ring[s->loss_ring_head]) > DNSTT_IN_FLIGHT_STALE_MS) {
             loss_ring_pop_oldest(s);
             s->loss_win_lost++;
+            expired++;
             if (s->in_flight > 0) s->in_flight--;
         }
         /* Evaluasi jendela loss HANYA saat kirim (regresi #74 §7 #2:
@@ -936,22 +954,33 @@ static void *poll_main(void *arg) {
          * overshoot-nya nyata (cap terjepit ke lantai 16 pulih
          * ~12–22 menit). Perilaku #72 yang terbukti jalan. */
         pthread_mutex_unlock(&s->send_mu);
-        /* Query kedaluwarsa TIDAK diumpan ke pacer sebagai loss:
-         * penyebut loss pacer adalah paket yang lolos token,
-         * sedangkan query yang kedaluwarsa mencakup poll ekstra,
-         * datagram, dan hello yang tidak pernah memakai token —
-         * rasio loss jadi menggelembung dan QPS dipotong 30%
-         * tiap 500 ms sampai lantai. Loss untuk pacer cukup dari
-         * RTT/loss ENet di thread servis; loss_win_lost tetap
-         * mengatur cap in-flight seperti dulu. */
-        if (s->poll_now) {
+        /* Query kedaluwarsa DIUMPAN ke pacer sebagai loss, satu
+         * laporan per query hilang (jitter fix 2026-12-15).
+         * Keberatan lama (penyebut token vs pembilang semua query)
+         * sudah hilang: penyebut pacer sekarang hasil terlapor
+         * (respons sukses + query hilang, keduanya mencakup semua
+         * jenis query), jadi rasionya jujur. Tanpa umpan ini AIMD
+         * buta terhadap loss resolver: simulasi pola produksi
+         * lama menunjukkan QPS naik 80 -> plafon 240 walau 50%
+         * query hilang, membanjiri resolver dan menghantam
+         * datagram UDP (jitter 700 ms / loss 50% di PixelTest).
+         * loss_win_lost tetap mengatur cap in-flight seperti dulu. */
+        for (int i = 0; i < expired; i++)
+            dnstt_enet_pace_result(s->ks, -1);
+        if (s->poll_now && now - last_extra_poll_ms >= EXTRA_POLL_MIN_MS) {
             s->poll_now = 0;
+            last_extra_poll_ms = now;
             /* Extra poll dipicu jawaban data: self-clocking (laju =
              * laju jawaban), bebas pacer supaya pipeline downstream
-             * tidak kering. Poll timer di bawah tetap digerbang. */
+             * tidak kering — tapi dijepit maks 25/dtk per
+             * terowongan (dulu tick poll_main 20 ms = 50/dtk, dua
+             * terowongan 100 QPS tak terpacer di luar pacer).
+             * Bendera poll_now TIDAK dibersihkan bila terlalu
+             * rapat: extra poll berikutnya hanya tertunda sampai
+             * 40 ms, bukan hilang. Poll timer tetap digerbang. */
             session_send_packet(s, NULL, 0);
             delay = POLL_INIT_MS; next_poll = now + delay;
-        } else if ((int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
+        } else if (!s->poll_now && (int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
             /* Poll sebelum terhubung bebas pacer: jawaban
              * handshake/VERIFY_CONNECT hanya bisa turun lewat
              * poll, menggerbangnya memperpanjang connect melewati
@@ -977,28 +1006,18 @@ static void *poll_main(void *arg) {
  * datagram: datagram PERTAMA sesudah sesi up langsung mengalir
  * (peer map + reassembler dibuat malas). Datagram yang
  * payload-nya > 16384, butuh > 255 fragmen, atau anggarannya 0
- * DIBUANG UTUH (bukan dipotong). Poll: tiap ~500 ms bila ada
+ * DIBUANG UTUH (bukan dipotong). Poll: tiap ~150 ms bila ada
  * peer yang masih live (< 30 dtk) — poll HANYA dikirim saat ada
  * peer live, supaya tidak membanjiri resolver saat idle;
  * ditambah jemput instan (Aturan 2) sesudah respons berisi data.
- * Pengecualian: selama peer STUN/TURN (3478/5349) live, poll
- * dirapatkan (lihat DNSTT_DGRAM_POLL_TURN_MS) karena balasan TURN
- * berurutan dan berjendela timeout pendek; peer lain saja tetap
- * 500 ms. */
-#define DNSTT_DGRAM_POLL_MS 500
-#define DNSTT_DGRAM_POLL_TURN_MS 150
-/* 1 bila ada peer STUN/TURN yang masih live. Pemanggil memegang
- * dgram_mu. Peer relay (app_port 0) tidak dihitung: yang dirapatkan
- * hanya peer datagram TURN. */
-static int dgram_turn_peer_live(dnstt_session *s, uint32_t now) {
-    for (int i = 0; i < DNSTT_DGRAM_PEER_MAP_SIZE; i++) {
-        const dnstt_dgram_peer_entry *e = &s->dgram_peers.e[i];
-        if (!e->used || e->app_port == 0) continue;
-        if (e->port != 3478 && e->port != 5349) continue;
-        if ((int32_t)(now - e->last_seen_ms) < DNSTT_DGRAM_PEER_LIVE_MS) return 1;
-    }
-    return 0;
-}
+ * Dulu poll 500 ms dan hanya peer STUN/TURN (3478/5349) yang
+ * dirapatkan ke 150 ms: media WebRTC langsung (srflx, port acak)
+ * dan UDP realtime lain kena kuantisasi jemput 500 ms — satu
+ * poll hilang/tertunda cap langsung jadi lonjakan jitter
+ * ratusan ms. Sekarang semua peer live 150 ms: biayanya cuma
+ * ~6,7 QPS selama peer live, kecil dibanding pacer ENet.
+ * Prioritas burst tetap khusus 3478/5349 (dgram_cls_port). */
+#define DNSTT_DGRAM_POLL_MS 150
 /* Jeda heartbeat pompa (tes boleh menimpa lewat
  * -DDNSTT_DGRAM_HEARTBEAT_MS=... supaya heartbeat cepat tercetak;
  * produksi tetap 60 detik). */
@@ -1259,15 +1278,16 @@ static void *dgram_pump_main(void *arg) {
         memset(&sender, 0, sizeof sender);
         int r = -1;
         if (!s->dgram_io.recv) break; /* io tidak ada: pompa tidak bisa jalan */
-        /* Timeout recv mengikuti kerapihan poll: peer TURN live ->
+        /* Timeout recv mengikuti kerapihan poll: peer live ->
          * bangun tiap 100 ms supaya poll 150 ms benar-benar tercapai
          * (recv 200 ms akan menjepitnya ke ~200 ms); selain itu
          * 200 ms seperti semula. */
         pthread_mutex_lock(&s->dgram_mu);
-        int turn_live = dgram_turn_peer_live(s, dnstt_now_ms());
+        int peer_live = dnstt_dgram_peer_map_live_count(&s->dgram_peers,
+                                                        dnstt_now_ms()) > 0;
         pthread_mutex_unlock(&s->dgram_mu);
         r = s->dgram_io.recv(s->dgram_io.ctx, buf, sizeof buf, &len, &sender,
-                             turn_live ? 100 : 200);
+                             peer_live ? 100 : 200);
         if (r < 0) {
             /* recv gagal: errno dibaca SEGERA (sebelum syscall lain).
              * EINTR (sinyal) = sementara, coba lagi — satu sinyal liar
@@ -1309,6 +1329,13 @@ static void *dgram_pump_main(void *arg) {
                     pthread_mutex_lock(&s->dgram_mu);
                     s->dgram_pump_polls++;
                     pthread_mutex_unlock(&s->dgram_mu);
+                } else {
+                    /* Cap in-flight penuh: jangan hilangkan jemput
+                     * instan ini — pasang lagi benderanya supaya
+                     * putaran pompa berikut (<=100 ms, sesudah
+                     * sebagian respons membebaskan slot) mencoba
+                     * lagi, bukan menunggu timer poll. */
+                    s->dgram_poll_now = 1;
                 }
             }
         }
@@ -1321,14 +1348,8 @@ static void *dgram_pump_main(void *arg) {
         }
         /* Poll HANYA bila ada peer live: server membalas poll dengan
          * fragmen downstream yang antre (atau kosong). Interval
-         * 500 ms, dirapatkan ke DNSTT_DGRAM_POLL_TURN_MS selama peer
-         * STUN/TURN live; kembali 500 ms sesudah peer itu tidak live
-         * lagi (cek ulang tiap putaran, bukan dikunci). */
-        pthread_mutex_lock(&s->dgram_mu);
-        int poll_ms = dgram_turn_peer_live(s, now)
-                          ? DNSTT_DGRAM_POLL_TURN_MS : DNSTT_DGRAM_POLL_MS;
-        pthread_mutex_unlock(&s->dgram_mu);
-        if ((int32_t)(now - last_poll_ms) >= poll_ms) {
+         * DNSTT_DGRAM_POLL_MS (150 ms) untuk semua peer live. */
+        if ((int32_t)(now - last_poll_ms) >= DNSTT_DGRAM_POLL_MS) {
             last_poll_ms = now;
             int live = 0;
             pthread_mutex_lock(&s->dgram_mu);

@@ -15,6 +15,7 @@ void pacer_init(embeng_pacer *p, double qps_awal, double qps_min,
     p->rtt_ewma_ms = 0;
     p->rtt_min_ms = 0;
     p->sent = 0;
+    p->results = 0;
     p->lost = 0;
     p->last_adj_ms = now_ms;
 }
@@ -42,6 +43,7 @@ uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms) {
 }
 
 void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
+    p->results++;
     if (rtt_ms >= 0) {
         if (p->rtt_min_ms == 0 || rtt_ms < p->rtt_min_ms)
             p->rtt_min_ms = rtt_ms;
@@ -52,9 +54,27 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
         p->lost++;
     }
 
-    /* Sesuaikan paling cepat tiap 500 ms dan sesudah >= 8 sampel. */
+    /* Sesuaikan paling cepat tiap 500 ms dan sesudah >= 8 hasil.
+     * Penyebut loss = hasil terlapor (sukses+hilang), BUKAN token
+     * terkirim: pemanggil melaporkan hasil SEMUA query (termasuk
+     * poll ekstra/datagram yang tidak memakai token), sedangkan
+     * token hanya untuk paket ENet/poll timer. Dulu lost/sent
+     * membuat loss 50% terbaca ~2% (lost hanya 1 per 500 ms dari
+     * statistik ENet) sehingga QPS naik terus ke plafon dan
+     * membanjiri resolver — jitter/loss datagram ikut meledak. */
     if (now_ms - p->last_adj_ms < 500) return;
-    uint32_t total = p->sent;
+    if (now_ms - p->last_adj_ms > 2500) {
+        /* Sampel terlalu jarang (idle: cuma laporan RTT berkala
+         * thread servis): jendela basi dibuang tanpa penyesuaian,
+         * supaya QPS tidak merangkak naik ke plafon selama idle
+         * lalu meledak saat trafik mulai lagi. Trafik aktif
+         * menyesuaikan tiap ~500 ms, jadi ambang ini tidak
+         * menyentuhnya. */
+        p->sent = 0; p->results = 0; p->lost = 0;
+        p->last_adj_ms = now_ms;
+        return;
+    }
+    uint32_t total = p->results;
     if (total < 8) return;
     double loss = total ? (double)p->lost / (double)total : 0;
     double bloat = (p->rtt_min_ms > 0)
@@ -73,6 +93,14 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
         p->qps = clampd(p->qps * 1.05 + 1.0, p->qps_min, p->qps_max);
     }
     p->sent = 0;
+    p->results = 0;
     p->lost = 0;
     p->last_adj_ms = now_ms;
+    /* rtt_min jangan membeku seumur sesi: RTT terbaik sesaat di awal
+     * membuat rasio bloat selamanya tinggi sesudah jalur berubah.
+     * Luruhkan 2% per penyesuaian menuju ewma (tidak melewatinya). */
+    if (p->rtt_min_ms > 0 && p->rtt_ewma_ms > p->rtt_min_ms) {
+        double decayed = p->rtt_min_ms * 1.02 + 1.0;
+        p->rtt_min_ms = decayed < p->rtt_ewma_ms ? decayed : p->rtt_ewma_ms;
+    }
 }
