@@ -2,7 +2,8 @@
 <!-- Layar utama EmbengDNS v3 — simpel ala VPN pemula: header tetap
      di atas (ikon garis + siput + judul), satu tombol lingkaran besar
      sebagai satu-satunya aksi utama, status + ping dekat tombol,
-     kartu log mepet di bawah tombol memenuhi sisa layar. Akun masuk panel geser dari kiri (ikon garis),
+     kartu log mepet di bawah tombol memenuhi sisa ruang
+     sampai di atas footer embeng. Akun masuk panel geser dari kiri (ikon garis),
      Pengaturan panel geser dari kanan (ikon gir), pisah. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -120,7 +121,7 @@
          Satu aksi utama saja, target sentuh besar nyaman jempol,
          gaya aplikasi VPN pemula. Tingginya sebatas isi (tanpa
          bobot) supaya kartu log di bawahnya naik mepet tombol
-         dan memenuhi sisa ruang sampai bawah layar. -->
+         dan memenuhi sisa ruang sampai di atas footer embeng. -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -222,7 +223,8 @@
     </LinearLayout>
 
     <!-- Kartu log langsung di bawah tombol konek (jarak tipis) dan
-         memenuhi sisa ruang sampai bawah layar (satu-satunya bobot
+         memenuhi sisa ruang sampai di atas footer embeng
+         (satu-satunya bobot
          di kolom utama; area tengah sebatas isinya). Baris saklar/
          hapus nempel tetap di atas kartu; yang tergulir hanya teks
          log di area gulir internal di bawahnya, jadi di layar kecil
