@@ -85,7 +85,12 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
         return;
     }
     uint32_t total = p->results;
-    if (total < 8) return;
+    /* Sampel jarang (client manual/idle: 1 laporan/500ms) tidak
+     * pernah mencapai 8 dalam jendela 2,5dtk, AIMD membeku di
+     * qps awal selamanya. Sesudah 2dtk, 2 sampel cukup. */
+    if (total < 8 && !(total >= 2 && now_ms - p->last_adj_ms >= 2000 &&
+                       p->rtt_ewma_ms > 0 && p->rtt_ewma_ms < 50))
+        return;
     double loss = total ? (double)p->lost / (double)total : 0;
     double bloat = (p->rtt_min_ms > 0)
         ? p->rtt_ewma_ms / p->rtt_min_ms : 1.0;
@@ -99,8 +104,8 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
          * lagi, lalu naik kembali dari titik aman itu. */
         /* Ingat titik pemicu limit: 85% laju sebelum mundur
          * jadi plafon sementara 30 detik. */
-        if (p->qps > 240) {
-            p->learned_max = p->qps * 0.85;
+        if (p->qps > 60) {
+            p->learned_max = p->qps * 0.70;
             p->learned_until_ms = now_ms + 30000;
         }
         p->qps = clampd(p->qps * 0.60, p->qps_min, p->qps_max);
@@ -114,7 +119,11 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
          * Kenaikan tetap per 500 ms dan hanya sesudah >=8 hasil
          * bersih, jadi loss berikutnya langsung memicu mundur
          * di atas; plafon preset tetap mengikat. */
-        p->qps = clampd(p->qps * 1.25 + 2.0, p->qps_min, p->qps_max);
+        /* Resolver terbukti cepat (RTT <50 ms): ramp agresif
+         * aman. RTT operator seluler: ramp pelan, overshoot
+         * memicu penalty box (regresi 2026-12-15). */
+        double ramp = p->rtt_ewma_ms < 50 ? 1.25 : 1.10;
+        p->qps = clampd(p->qps * ramp + 1.0, p->qps_min, p->qps_max);
     } else {
         /* Bersih biasa: naik pelan +5% + 1 QPS. */
         p->qps = clampd(p->qps * 1.05 + 1.0, p->qps_min, p->qps_max);
@@ -183,6 +192,12 @@ double pacer_shared_qps(embeng_pacer_shared *sp) {
     pthread_mutex_unlock(&sp->mu);
     return qps;
 }
+double pacer_shared_rtt_ewma(embeng_pacer_shared *sp) {
+    pthread_mutex_lock(&sp->mu);
+    double v = sp->initialized ? sp->pacer.rtt_ewma_ms : 0;
+    pthread_mutex_unlock(&sp->mu);
+    return v;
+}
 int pacer_shared_users(embeng_pacer_shared *sp) {
     pthread_mutex_lock(&sp->mu);
     int users = sp->users;
@@ -192,5 +207,10 @@ int pacer_shared_users(embeng_pacer_shared *sp) {
 void pacer_shared_release(embeng_pacer_shared *sp) {
     pthread_mutex_lock(&sp->mu);
     if (sp->users > 0) sp->users--;
+    /* Pengguna terakhir pergi = proses/sesi berikutnya mulai dari
+     * keadaan segar. Dulu qps runtuh/learned_max/rtt_min basi
+     * bertahan seumur proses dan menghukum reconnect berikutnya
+     * (regresi handshake 2026-12-15). */
+    if (sp->users == 0) sp->initialized = 0;
     pthread_mutex_unlock(&sp->mu);
 }

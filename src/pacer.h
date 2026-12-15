@@ -84,6 +84,7 @@ int pacer_shared_try_send_reserve(embeng_pacer_shared *sp, uint64_t now_ms,
 void pacer_shared_on_result(embeng_pacer_shared *sp, int rtt_ms,
                             uint64_t now_ms);
 double pacer_shared_qps(embeng_pacer_shared *sp);
+double pacer_shared_rtt_ewma(embeng_pacer_shared *sp);
 int pacer_shared_users(embeng_pacer_shared *sp);
 void pacer_shared_release(embeng_pacer_shared *sp);
 

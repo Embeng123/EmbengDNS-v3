@@ -167,7 +167,13 @@ static int outq_flush_one_locked(dnstt_enet_session *s, int consume_token) {
         pthread_mutex_unlock(&s->pace_mu);
         return 0;
     }
-    if (consume_token && s->connected && !s->is_server) {
+    /* Paket kontrol kecil (ACK ENet ~<=64 B) bypass token:
+     * menggerbang ACK di qps lantai membuat downstream tidak
+     * pernah ter-ACK, retransmit membanjiri antrean, stream
+     * macet total (test_dgram_server qps<=30). Laju ACK dibatasi
+     * alami oleh laju data masuk. */
+    if (consume_token && s->connected && !s->is_server &&
+        s->out_head->len > 96) {
         /* Client: satu token pacer bersama untuk semua tunnel.
          * Server: TIDAK mengerem (prinsip Slipstream) — output
          * server hanya masuk antrean downstream; yang membatasi
@@ -257,6 +263,14 @@ int dnstt_enet_pace_poll(dnstt_enet_session *s) {
      * menghabiskan semua token dan paket data (CONNECT/ACK/stream)
      * antre di outq — prioritas terbalik (regresi 2026-12-15). */
     return pacer_shared_try_send_reserve(&g_client_pacer, dnstt_now_ms(), 2.0);
+}
+double dnstt_enet_pace_qps(dnstt_enet_session *s) {
+    if (!s || s->is_server) return 0;
+    return pacer_shared_qps(&g_client_pacer);
+}
+double dnstt_enet_pace_rtt_ewma(dnstt_enet_session *s) {
+    if (!s || s->is_server) return 0;
+    return pacer_shared_rtt_ewma(&g_client_pacer);
 }
 void dnstt_enet_pace_result(dnstt_enet_session *s, int rtt_ms) {
     if (!s) return;
@@ -567,7 +581,7 @@ dnstt_enet_session *dnstt_enet_new(uint32_t conv, int mtu, int is_server,
          * (pacer bersama): mulai sopan supaya tidak memicu
          * throttling resolver, ramp bersih AIMD yang menaikkan
          * cepat bila jalur sanggup. */
-        pacer_shared_init(&g_client_pacer, 40, 20,
+        pacer_shared_init(&g_client_pacer, 20, 20,
                           client_pace_ceiling(), 6, dnstt_now_ms());
     ENetAddress addr;
     addr.host = EMBENG_VSOCK_PEER_HOST;

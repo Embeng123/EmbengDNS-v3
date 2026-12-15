@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -1282,6 +1283,17 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         if (total >= MAX_SESSIONS_TOTAL ||
                             unauth >= MAX_UNAUTH_SESSIONS) {
                             pthread_mutex_unlock(&sv->tab_mu);
+                            /* Jangan diam: penolakan cap yang tak
+                             * terlihat membuat diagnosa lapangan
+                             * buta (regresi 2026-12-15). Redam 10 dtk. */
+                            static _Atomic uint32_t last_gate_log_ms;
+                            uint32_t gnow = dnstt_now_ms();
+                            uint32_t gprev = atomic_load(&last_gate_log_ms);
+                            if (gnow - gprev >= 10000 &&
+                                atomic_compare_exchange_strong(
+                                    &last_gate_log_ms, &gprev, gnow))
+                                srv_log("gerbang pra-auth menolak hello: total %d unauth %d",
+                                        total, unauth);
                             continue; /* client sah mengulang hello */
                         }
                     }
@@ -1509,6 +1521,34 @@ static void send_record(dnstt_server *sv, record *rec) {
         limit > 1400 && limit < 4096)
         limit = 1400;
     int budget = mode_capacity_cached(mode, limit);
+    /* Record basi: query sudah lama kedaluwarsa di resolver/client;
+     * mengemas H/VERIFY ke respons ini membuangnya (ID tak cocok /
+     * resolver sudah menyerah) dan mengunci backlog. Lewati tanpa
+     * mengonsumsi antrean downstream. */
+    if (rec->queued_ms &&
+        (uint32_t)(dnstt_now_ms() - rec->queued_ms) > 3000)
+        return;
+    /* Selama handshake sesi CID ini belum selesai, respons dibuat
+     * KECIL (budget <=240 B): backlog H duplikat/retransmit tidak
+     * boleh mengisi respons AAAA sampai penuh (~1400 B wire) yang
+     * hilang di jalur seluler, karena respons penuh yang hilang
+     * menjaga backlog tetap penuh = kunci mati sampai deadline
+     * 65 dtk (regresi 2026-12-15). Sesudah hs_done budget penuh. */
+    if (!rec->is_dgram &&
+        (mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA)) {
+        /* Hanya A/AAAA: paket server mode ini <=~106 B cost, muat
+         * di 240. Mode raw besar (TXT dll) paketnya bisa >240 dan
+         * cap ini akan membuatnya tidak pernah terkirim. */
+        int hs_done = 1, any = 0;
+        pthread_mutex_lock(&sv->tab_mu);
+        for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
+            if (memcmp(s2->cid, rec->cid, 8) == 0) {
+                any = 1;
+                if (!s2->hs_done) hs_done = 0;
+            }
+        pthread_mutex_unlock(&sv->tab_mu);
+        if (any && !hs_done && budget > 240) budget = 240;
+    }
     int framed = dnstt_mode_framed(mode);
     uint8_t *payload = malloc(8192);
     if (!payload) return;
