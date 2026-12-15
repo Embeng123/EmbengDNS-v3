@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Layar utama EmbengDNS v3 — simpel ala VPN pemula: header tetap
      di atas (ikon garis + siput + judul), satu tombol lingkaran besar
-     di tengah sebagai satu-satunya aksi utama, status + ping dekat
-     tombol, log kartu kecil di bawah. Akun masuk panel geser dari kiri (ikon garis),
+     sebagai satu-satunya aksi utama, status + ping dekat tombol,
+     kartu log mepet di bawah tombol memenuhi sisa ruang
+     sampai di atas footer embeng. Akun masuk panel geser dari kiri (ikon garis),
      Pengaturan panel geser dari kanan (ikon gir), pisah. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -118,14 +119,16 @@
 
     <!-- Tengah layar: status + ping + tombol lingkaran besar.
          Satu aksi utama saja, target sentuh besar nyaman jempol,
-         gaya aplikasi VPN pemula. -->
+         gaya aplikasi VPN pemula. Tingginya sebatas isi (tanpa
+         bobot) supaya kartu log di bawahnya naik mepet tombol
+         dan memenuhi sisa ruang sampai di atas footer embeng. -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="2"
-        android:gravity="center"
+        android:layout_height="wrap_content"
+        android:gravity="center_horizontal"
         android:orientation="vertical"
         android:paddingStart="16dp"
+        android:paddingTop="8dp"
         android:paddingEnd="16dp">
 
         <LinearLayout
@@ -183,7 +186,7 @@
         <FrameLayout
             android:layout_width="212dp"
             android:layout_height="212dp"
-            android:layout_marginTop="24dp">
+            android:layout_marginTop="16dp">
 
             <View
                 android:id="@+id/ringConnect"
@@ -212,17 +215,20 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="8dp"
             android:gravity="center"
             android:text="Ketuk tombol untuk sambung / putus"
             android:textColor="@color/embeng_text_muted"
             android:textSize="13sp" />
     </LinearLayout>
 
-    <!-- Kartu log kecil di bawah: kira-kira sepertiga layar (bobot 1
-         lawan bobot 2 area tengah), bukan memenuhi layar. Baris ikon
-         jeda/hapus nempel tetap di atas kartu; yang tergulir hanya
-         teks log di area gulir internal di bawahnya. Margin/padding
+    <!-- Kartu log langsung di bawah tombol konek (jarak tipis) dan
+         memenuhi sisa ruang sampai di atas footer embeng
+         (satu-satunya bobot
+         di kolom utama; area tengah sebatas isinya). Baris saklar/
+         hapus nempel tetap di atas kartu; yang tergulir hanya teks
+         log di area gulir internal di bawahnya, jadi di layar kecil
+         kartu menyusut tanpa menekan elemen lain. Margin/padding
          horizontal sengaja tipis (8dp) supaya baris log selebar
          mungkin dan tidak cepat wrap. -->
     <LinearLayout
@@ -230,6 +236,7 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginStart="8dp"
+        android:layout_marginTop="8dp"
         android:layout_marginEnd="8dp"
         android:layout_marginBottom="8dp"
         android:layout_weight="1"
@@ -265,13 +272,10 @@
                 android:checked="true"
                 android:contentDescription="Tulis log" />
 
-            <TextView
+            <View
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="lengkap"
-                android:textColor="@color/embeng_text_muted"
-                android:textSize="13sp" />
+                android:layout_weight="1" />
 
             <ImageButton
                 android:id="@+id/btnClearLog"
@@ -302,7 +306,6 @@
                 android:fontFamily="monospace"
                 android:gravity="top"
                 android:lineSpacingExtra="1dp"
-                android:minHeight="120dp"
                 android:padding="8dp"
                 android:textColor="@color/embeng_text_secondary"
                 android:textSize="10.5sp" />
@@ -947,7 +950,7 @@
                             android:id="@+id/etJendela"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="Window pacer"
+                            android:hint="Window"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
