@@ -1232,6 +1232,23 @@ class MainActivity : AppCompatActivity() {
         setStatus("Belum terhubung", COLOR_OFF)
         tvLog = findViewById(R.id.tvLog)
         scrollContent = findViewById(R.id.scrollContent)
+        // Lantai tinggi kartu log (jaring pengaman terakhir):
+        // log tidak muncul di HP Daniel pada PR #8/#9/#10 walau
+        // struktur XML tampak benar. Sesudah layout pertama, bila
+        // kartu terukur di bawah 180dp, paksa tinggi tetap 220dp
+        // (bobot dilepas) supaya header + teks log DIJAMIN terlihat
+        // tanpa gulir layar. Footer tetap di bawah kartu.
+        val layoutLog = findViewById<View>(R.id.layoutLog)
+        layoutLog.post {
+            val minPx = (180 * resources.displayMetrics.density).toInt()
+            if (layoutLog.height < minPx) {
+                val lp = layoutLog.layoutParams
+                    as android.widget.LinearLayout.LayoutParams
+                lp.height = (220 * resources.displayMetrics.density).toInt()
+                lp.weight = 0f
+                layoutLog.layoutParams = lp
+            }
+        }
         btnClearLog = findViewById(R.id.btnClearLog)
         btnMenu = findViewById(R.id.btnMenu)
         btnCloseProfiles = findViewById(R.id.btnCloseProfiles)
