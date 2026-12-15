@@ -278,6 +278,18 @@ class EmbengVpnService : VpnService() {
                 // START baru = mulai ulang bersih: generasi naik di
                 // bawah membuat thread lama keluar, mesin lama
                 // dimatikan penjaga generasi di runTunnel.
+                if (running && isConnected) {
+                    // START redundan saat koneksi SEHAT jangan
+                    // membongkar sesi yang jalan. UI hanya mengirim
+                    // START saat belum jalan (ketukan saat jalan =
+                    // STOP), jadi START di sini pasti duplikat —
+                    // tolak DENGAN log, bukan diam-diam (beda dari
+                    // bug START-diabaikan yang diperbaiki Daniel:
+                    // itu saat service macet/retry, jalur di bawah
+                    // tetap mulai ulang bersih).
+                    TunnelLog.add("Sudah terhubung — START duplikat diabaikan.")
+                    return START_STICKY
+                }
                 if (running) TunnelLog.add("Mulai ulang sambungan…")
                 running = true
                 isRunning = true
@@ -547,6 +559,7 @@ class EmbengVpnService : VpnService() {
             // tidak kena TUN lama) — bukan sekali di onStartCommand.
             val (queryTarget, resolverLog) =
                 resolveQueryTarget(resolverRaw, dns, dnsInternet, attempt, preferredResolver)
+            TunnelLog.add("Percobaan ${attempt + 1}: resolver=$resolverLog")
             val connected = try {
                 connectOnce(dns, domain, psk, mode, dnsInternet, queryTarget, myGen, edns, usocks, window, tunnels, q, resolverRaw, appMode, allowedApps, resolverLog)
             } catch (_: Exception) {
@@ -1665,11 +1678,24 @@ class EmbengVpnService : VpnService() {
             TunnelLog.add("Mesin berhenti — sambung ulang…")
             return false
         }
-        if (probeTunnelOnce(5000, 5000) == ProbeResult.OK) {
+        val probe = probeTunnelOnce(5000, 5000)
+        if (probe == ProbeResult.OK) {
+            aliveProbeFailures = 0
+            return true
+        }
+        // Bukti hidup yang lebih kuat dari satu probe (pola
+        // cek80 #1 di Cek 2/3): data Enet segar mengalir berarti
+        // terowongan hidup walau balasan greeting probe hilang /
+        // lewat dari 5 dtk di jalur AAAA yang lambat. Tanpa ini
+        // watchdog membongkar koneksi sehat tiap ~15 dtk
+        // (3 probe gagal x jeda 5 dtk — pola sesi lapangan PR #8:
+        // 27 begin-session / 5 menit).
+        if (System.currentTimeMillis() - lastEnetRxMs < 15_000) {
             aliveProbeFailures = 0
             return true
         }
         aliveProbeFailures++
+        TunnelLog.add("Cek watchdog gagal ($aliveProbeFailures/3, $probe).")
         if (aliveProbeFailures >= 3) {
             TunnelLog.add("Internet tidak ada respons — sambung ulang otomatis.")
             aliveProbeFailures = 0
