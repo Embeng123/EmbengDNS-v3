@@ -45,6 +45,7 @@ class EmbengVpnService : VpnService() {
         const val EXTRA_MODEJALUR = "modejalur"
         const val EXTRA_DNS_INTERNET = "dns_internet"
         const val EXTRA_Q = "q"
+        const val EXTRA_RECONNECT_SPEED = "reconnect_speed"
         const val EXTRA_APP_MODE = "app_mode"
         const val EXTRA_ALLOWED_APPS = "allowed_apps"
         const val EMBENG_LOCAL_PORT = 18080
@@ -308,10 +309,17 @@ class EmbengVpnService : VpnService() {
                 // Absen (pemanggil lama) = tanpa flag = bawaan mesin
                 // MATI; kosong/tidak valid = mati eksplisit (-x).
                 val q = intent.getStringExtra(EXTRA_Q)
-                // Whitelist aplikasi: "selected" + daftar paket =
-                // hanya aplikasi itu yang masuk TUN (hemat
-                // bandwidth); selain itu semua aplikasi seperti
-                // dulu. Divalidasi di buildTun.
+                // Jeda sambung ulang dari Pengaturan (Standar/
+                // Cepat/Santai). Divalidasi sekali di sini — lihat
+                // effectiveReconnectSpeed.
+                val (reconnectMinMs, reconnectMaxMs) =
+                    effectiveReconnectSpeed(
+                        intent.getStringExtra(EXTRA_RECONNECT_SPEED) ?: ""
+                    )
+                // Pilihan aplikasi: "selected" + daftar paket =
+                // hanya aplikasi itu yang masuk TUN; "except" =
+                // semua kecuali daftar itu; selain itu semua
+                // aplikasi seperti dulu. Divalidasi di buildTun.
                 val appMode = intent.getStringExtra(EXTRA_APP_MODE) ?: "all"
                 val allowedApps = intent.getStringArrayListExtra(EXTRA_ALLOWED_APPS)
                     ?.filter { it.isNotBlank() && it != packageName }
@@ -330,7 +338,7 @@ class EmbengVpnService : VpnService() {
                     }
                     tunnelThread = Thread.currentThread()
                     try {
-                        runTunnel(dns, domain, psk, mode, dnsInternet, resolverRaw, edns, usocks, window, tunnels, q, appMode, allowedApps)
+                        runTunnel(dns, domain, psk, mode, dnsInternet, resolverRaw, edns, usocks, window, tunnels, q, appMode, allowedApps, reconnectMinMs, reconnectMaxMs)
                     } finally {
                         if (tunnelThread === Thread.currentThread()) tunnelThread = null
                     }
@@ -354,15 +362,20 @@ class EmbengVpnService : VpnService() {
 
     /**
      * R3: EDNS efektif dari parameter link (&edns=). Default mesin
-     * 4096. Hanya pilihan yang tampil di Profiles (4096/1400/1232/
-     * 512) yang diteruskan; nilai lain dari link lama (mis. 514)
+     * 4096. Hanya pilihan yang tampil di Pengaturan (4096/3072/
+     * 2048/1400/1232/1024/768/512) yang diteruskan; nilai lain
+     * dari link lama (mis. 514)
      * dinormalkan ke bawaan 4096. Dipanggil sekali per START.
      * Nilai 4096 eksplisit = default, tanpa flag -e.
      */
     private fun effectiveEdns(raw: String): Int =
         when (raw.trim()) {
+            "3072" -> 3072
+            "2048" -> 2048
             "1400" -> 1400
             "1232" -> 1232
+            "1024" -> 1024
+            "768" -> 768
             "512" -> 512
             else -> 4096
         }
@@ -397,17 +410,37 @@ class EmbengVpnService : VpnService() {
         }
 
     /**
-     * Mode jalur efektif dari pilihan Profiles: "sedang" dan
-     * "agresif" diteruskan ke mesin sebagai jumlah tunnel paralel;
-     * "standar", kosong, dan nilai lain berarti bawaan mesin
-     * (tanpa flag). Sekali per START. Angka di balik pilihan
+     * Jumlah jalur efektif dari pilihan Pengaturan: angka
+     * "1"/"3".."7" diteruskan ke mesin sebagai jumlah jalur
+     * bersamaan (-t, batas mesin 1-7); nilai lama "sedang" = 3,
+     * "agresif" = 4; "2", kosong, dan nilai lain berarti bawaan
+     * mesin 2 jalur (tanpa flag). Sekali per START. Angka pilihan
      * tidak ditulis ke log.
      */
     private fun effectiveTunnels(raw: String): Int =
         when (raw.trim().lowercase()) {
             "sedang" -> 3
             "agresif" -> 4
+            "1" -> 1
+            "3" -> 3
+            "4" -> 4
+            "5" -> 5
+            "6" -> 6
+            "7" -> 7
             else -> 0
+        }
+
+    /**
+     * Jeda sambung ulang efektif dari pilihan Pengaturan:
+     * "cepat" = 1-10 detik, "santai" = 5-60 detik, selain itu
+     * Standar 2-30 detik (bawaan lama). Mengembalikan pasangan
+     * (jeda awal, jeda terbesar). Sekali per START.
+     */
+    private fun effectiveReconnectSpeed(raw: String): Pair<Long, Long> =
+        when (raw.trim().lowercase()) {
+            "cepat" -> 1000L to 10000L
+            "santai" -> 5000L to 60000L
+            else -> RECONNECT_MIN_MS to RECONNECT_MAX_MS
         }
 
     /**
@@ -468,7 +501,7 @@ class EmbengVpnService : VpnService() {
      * (>= 30 detik sejak benar-benar terhubung), jeda kembali ke
      * lantai.
      */
-    private fun runTunnel(dns: String, domain: String, psk: String, mode: String, dnsInternet: String, resolverRaw: String, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?, appMode: String = "all", allowedApps: List<String> = emptyList()) {
+    private fun runTunnel(dns: String, domain: String, psk: String, mode: String, dnsInternet: String, resolverRaw: String, edns: Int, usocks: Int, window: Int, tunnels: Int, q: String?, appMode: String = "all", allowedApps: List<String> = emptyList(), reconnectMinMs: Long = RECONNECT_MIN_MS, reconnectMaxMs: Long = RECONNECT_MAX_MS) {
         // Generasi thread ini: semua cek loop + teardown memakai myGen —
         // begitu generasi berganti (START baru), thread ini keluar
         // tanpa menyentuh sumber daya generasi baru.
@@ -480,7 +513,7 @@ class EmbengVpnService : VpnService() {
         for ((g, p) in processByGen.entries) {
             if (g < myGen && p.isAlive) killOwnEngine(g)
         }
-        var backoffMs = RECONNECT_MIN_MS
+        var backoffMs = reconnectMinMs
         // Nomor percobaan (mulai 0): dipakai rotasi resolver — tiap
         // percobaan memakai entri DNS operator berikutnya (M2).
         var attempt = 0
@@ -667,8 +700,8 @@ class EmbengVpnService : VpnService() {
             // Naik bertahap (bukan lompat ke maks) supaya jalur
             // lossy yang membaik tidak menunggu 30 detik percuma,
             // sementara lantai 2 detik menahan badai percobaan.
-            backoffMs = if (livedStable) RECONNECT_MIN_MS
-                        else minOf(RECONNECT_MAX_MS, backoffMs * 2)
+            backoffMs = if (livedStable) reconnectMinMs
+                        else minOf(reconnectMaxMs, backoffMs * 2)
         }
         // Keluar loop hanya karena STOP dari pengguna -> matikan service.
         // Jangan panggil stopTunnel bila generasi sudah berganti —
@@ -715,8 +748,8 @@ class EmbengVpnService : VpnService() {
                     builder.addAddress("fd00::2", 128)
                     builder.addRoute("::", 0)
                 }
-                // Whitelist: addAllowedApplication tidak boleh
-                // dicampur addDisallowedApplication. Aplikasi
+                // Pilihan aplikasi: addAllowedApplication tidak
+                // boleh dicampur addDisallowedApplication. Aplikasi
                 // sendiri cukup tidak dimasukkan daftar, trafik
                 // mesin tetap di luar TUN. Paket yang sudah
                 // dihapus/ditolak dilewati satu-satu; bila tidak
@@ -734,6 +767,14 @@ class EmbengVpnService : VpnService() {
                 }
                 if (allowedCount == 0) {
                     try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+                    // Mode "kecuali": semua aplikasi masuk VPN
+                    // kecuali yang dipilih (dan aplikasi sendiri).
+                    // Paket yang sudah dihapus dilewati satu-satu.
+                    if (appMode == "except") {
+                        for (pkg in allowedApps) {
+                            try { builder.addDisallowedApplication(pkg) } catch (_: Exception) {}
+                        }
+                    }
                 }
                 return builder.establish()
             }

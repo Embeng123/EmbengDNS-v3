@@ -67,6 +67,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etAppMode: EditText
     private lateinit var btnPickApps: Button
     private lateinit var tvAppSummary: TextView
+    private lateinit var etDnsInternetMode: EditText
+    private lateinit var layoutDnsInternetManual: View
+    private lateinit var swAutoReconnect: MaterialSwitch
+    private lateinit var etReconnectSpeed: EditText
+    private lateinit var etPingInterval: EditText
+    private lateinit var etPingFailLimit: EditText
+    private lateinit var swLog: MaterialSwitch
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
     private lateinit var scrollContent: ScrollView
@@ -114,23 +121,25 @@ class MainActivity : AppCompatActivity() {
     // Nilai ini cerminan pilihan/akun aktif; disimpan di profil +
     // pref datar saat menyambung, mengikuti pola isian Profiles lain.
     private var ednsValue = ""
-    // Mode jalur tampil di Profiles sebagai pilihan netral
-    // Standar/Sedang/Agresif dan juga bisa datang dari link akun.
-    // ""/1 = Standar (bawaan), 2 = Sedang, 4 = Agresif.
+    // Socket UDP bersamaan tampil di Pengaturan sebagai pilihan
+    // angka 1/2/4 dan juga bisa datang dari link akun.
+    // ""/1 = bawaan, 2 dan 4 lebih ngebut.
     // Disimpan di profil + pref datar, mengikuti pola ednsValue.
     private var usocksValue = ""
-    // Jendela kirim tampil di Profiles sebagai pilihan sederhana
-    // Standar/Cepat/Ngegas dan juga bisa datang dari link akun.
-    // "" = Standar (bawaan, perilaku sekarang), "cepat" dan
-    // "ngegas" pilihan di atasnya. Disimpan per akun + pref datar,
-    // mengikuti pola usocksValue. Angka tampil di label pilihan,
-    // tapi tidak ikut nilai tersimpan/link/log.
+    // Kecepatan kirim (Pacer) tampil di Pengaturan sebagai pilihan
+    // sederhana Standar (1x)/Cepat (2x)/Ngegas (4x) dan juga bisa
+    // datang dari link akun. "" = Standar (bawaan, perilaku
+    // sekarang), "cepat" dan "ngegas" pilihan di atasnya. Disimpan
+    // per akun + pref datar, mengikuti pola usocksValue. Angka
+    // pengali tampil di label pilihan, tapi tidak ikut nilai
+    // tersimpan/link/log.
     private var windowValue = ""
-    // Mode jalur (tunnel paralel) tampil di Profiles sebagai pilihan
-    // netral Standar/Sedang/Agresif, tanpa angka. "" = Standar
-    // (bawaan mesin, perilaku sekarang), "sedang"/"agresif" pilihan
-    // di atasnya. Disimpan per akun + pref datar, mengikuti pola
-    // windowValue. Tidak ikut link hasil bagikan.
+    // Jumlah jalur bersamaan tampil di Pengaturan sebagai pilihan
+    // 1-7 jalur bahasa sederhana. "" = 2 jalur (bawaan mesin,
+    // perilaku sekarang), angka lain pilihan di sekitarnya;
+    // nilai lama "sedang"/"agresif" dibaca 3/4 jalur. Disimpan
+    // per akun + pref datar, mengikuti pola windowValue. Tidak
+    // ikut link hasil bagikan.
     private var modeJalurValue = ""
     // Pilihan Operator di Profiles: "" = Otomatis (deteksi nama
     // operator SIM/jaringan saat menyambung), nilai lain = pilihan
@@ -150,6 +159,16 @@ class MainActivity : AppCompatActivity() {
     // boleh mengosongkannya.
     private var appModeValue = "all"
     private val allowedApps = mutableSetOf<String>()
+    // Pengaturan umum HP (bukan per akun, tidak ikut link bagikan):
+    // sambung ulang otomatis dari cek ping, jeda sambung ulang di
+    // service, seberapa sering ping dicek, dan batas cek gagal
+    // sebelum sambung ulang. Bawaan = perilaku lama persis
+    // (nyala, jeda standar 2-30 detik, ping tiap 10 detik,
+    // 9 kali gagal). Disimpan global seperti whitelist aplikasi.
+    private var autoReconnectValue = true
+    private var reconnectSpeedValue = ""
+    private var pingIntervalSec = 10
+    private var pingFailLimit = 9
 
     // QTYPE (record) ditampilkan sebagai nama DNS asli; yang disimpan
     // & dikirim ke mesin tetap kode teksnya. Dropdown hanya memajang
@@ -268,11 +287,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Pilihan Mode jalur — label netral saja, tanpa penjelasan
-    // mekanisme. Yang disimpan tetap slot nilai akun yang sudah ada:
-    // Standar = "1", Sedang = "2", Agresif = "4". Nilai kosong atau
-    // tidak dikenal tampil sebagai Standar.
-    private val jalurNames = arrayOf("Standar", "Sedang", "Agresif")
+    // Pilihan Socket UDP bersamaan — angka apa adanya (batas mesin
+    // -s hanya 1/2/4). Yang disimpan tetap slot nilai akun yang
+    // sudah ada: "1" bawaan, "2", "4". Nilai kosong atau tidak
+    // dikenal tampil sebagai 1.
+    private val jalurNames = arrayOf(
+        "1 — paling hemat (bawaan)", "2 — lebih ngebut", "4 — paling ngebut"
+    )
     private val jalurValues = arrayOf("1", "2", "4")
 
     private fun setJalurField(value: String) {
@@ -286,16 +307,26 @@ class MainActivity : AppCompatActivity() {
         return if (idx >= 0) jalurValues[idx] else "1"
     }
 
-    // Pilihan Mode jalur — tunnel paralel, label netral saja tanpa
-    // angka. Yang disimpan: Standar = "" (bawaan mesin), Sedang =
-    // "sedang", Agresif = "agresif". Nilai kosong atau tidak dikenal
-    // tampil sebagai Standar.
-    private val modeJalurNames = arrayOf("Standar", "Sedang", "Agresif")
-    private val modeJalurValues = arrayOf("", "sedang", "agresif")
+    // Pilihan Jumlah jalur bersamaan — bahasa sederhana, angka
+    // jalurnya tampil apa adanya (1 sampai 7, batas mesin -t).
+    // Yang disimpan: 2 jalur = "" (bawaan mesin, tanpa flag),
+    // pilihan lain angka teksnya ("1", "3".."7"). Nilai lama
+    // "sedang"/"agresif" dibaca sebagai 3/4 jalur (lihat
+    // normalizeModeJalur); kosong/tidak dikenal tampil 2 jalur.
+    private val modeJalurNames = arrayOf(
+        "1 jalur — paling hemat",
+        "2 jalur — bawaan, paling aman",
+        "3 jalur — lebih ngebut",
+        "4 jalur — ngebut",
+        "5 jalur — sangat ngebut",
+        "6 jalur — sangat ngebut",
+        "7 jalur — paling ngebut"
+    )
+    private val modeJalurValues = arrayOf("1", "", "3", "4", "5", "6", "7")
 
     private fun setModeJalurField(value: String) {
         val idx = modeJalurValues.indexOf(normalizeModeJalur(value))
-        val disp = if (idx >= 0) modeJalurNames[idx] else modeJalurNames[0]
+        val disp = if (idx >= 0) modeJalurNames[idx] else modeJalurNames[1]
         (etModeJalur as? AutoCompleteTextView)?.setText(disp, false) ?: etModeJalur.setText(disp)
     }
 
@@ -304,12 +335,15 @@ class MainActivity : AppCompatActivity() {
         return if (idx >= 0) modeJalurValues[idx] else ""
     }
 
-    // Pilihan Jendela kirim — label sederhana untuk pemula, angka
-    // jendelanya ditampilkan di pilihan. Yang disimpan tetap
+    // Pilihan Kecepatan kirim (Pacer) — label sederhana untuk
+    // pemula, angka pengalinya ditampilkan di pilihan (batas
+    // mesin -w hanya 1/2/4). Yang disimpan tetap
     // netral: Standar = "" (bawaan), Cepat = "cepat", Ngegas =
     // "ngegas". Nilai kosong atau tidak dikenal tampil sebagai
     // Standar.
-    private val jendelaNames = arrayOf("Standar (512)", "Cepat (1024)", "Ngegas (2048)")
+    private val jendelaNames = arrayOf(
+        "Standar (1x) — bawaan", "Cepat (2x)", "Ngegas (4x)"
+    )
     private val jendelaValues = arrayOf("", "cepat", "ngegas")
 
     private fun setJendelaField(value: String) {
@@ -323,14 +357,21 @@ class MainActivity : AppCompatActivity() {
         return if (idx >= 0) jendelaValues[idx] else ""
     }
 
-    // Pilihan ukuran paket DNS (EDNS) — dropdown, bukan isian manual.
-    // Yang disimpan tetap slot nilai akun yang sudah ada: bawaan =
-    // "" (4096, tanpa flag ke mesin), lalu "1400", "1232", "512".
+    // Pilihan ukuran paket DNS (EDNS0) — dropdown bertingkat,
+    // bukan isian manual. Yang disimpan tetap slot nilai akun
+    // yang sudah ada: bawaan = "" (4096, tanpa flag ke mesin),
+    // lalu "3072", "2048", "1400", "1232", "1024", "768", "512"
+    // (mesin -e menerima 512-4096).
     // Nilai "4096" dari link lama tampil sebagai Bawaan; nilai lain
     // di luar pilihan (mis. 514) juga tampil Bawaan dan menjadi
     // bawaan pada simpan berikutnya.
-    private val ednsNames = arrayOf("Bawaan (4096)", "1400", "1232", "512")
-    private val ednsValues = arrayOf("", "1400", "1232", "512")
+    private val ednsNames = arrayOf(
+        "Paling besar (4096) — bawaan", "3072", "2048", "1400",
+        "1232", "1024", "768", "Paling kecil (512)"
+    )
+    private val ednsValues = arrayOf(
+        "", "3072", "2048", "1400", "1232", "1024", "768", "512"
+    )
 
     private fun setEdnsField(value: String) {
         val v = value.trim()
@@ -353,9 +394,9 @@ class MainActivity : AppCompatActivity() {
     private fun normalizeEdns(value: String): String =
         value.trim().takeIf { it in ednsValues && it.isNotEmpty() } ?: ""
 
-    /** Normalkan nilai Mode jalur dari link/profil lama: hanya
+    /** Normalkan nilai Socket UDP dari link/profil lama: hanya
      *  "1"/"2"/"4" yang dipertahankan; nilai lain menjadi ""
-     *  (Standar). Nilai ini tidak pernah ikut link hasil bagikan. */
+     *  (1, bawaan). Nilai ini tidak pernah ikut link hasil bagikan. */
     private fun normalizeUsocks(value: String): String =
         value.trim().takeIf { it in jalurValues } ?: ""
 
@@ -366,18 +407,28 @@ class MainActivity : AppCompatActivity() {
     private fun normalizeWindow(value: String): String =
         value.trim().lowercase().takeIf { it == "cepat" || it == "ngegas" } ?: ""
 
-    /** Normalkan nilai Mode jalur dari profil lama: hanya
-     *  "sedang"/"agresif" yang dipertahankan; kosong dan nilai lain
-     *  menjadi "" (Standar). Nilai ini tidak pernah ikut link hasil
-     *  bagikan. */
+    /** Normalkan nilai Jumlah jalur dari profil lama/link: nilai
+     *  lama "sedang" = 3 jalur, "agresif" = 4 jalur; angka
+     *  "1"/"3"/"4"/"5"/"6"/"7" dipertahankan; "2", "standar",
+     *  kosong, dan nilai lain menjadi "" (2 jalur, bawaan mesin).
+     *  Nilai ini tidak pernah ikut link hasil bagikan. */
     private fun normalizeModeJalur(value: String): String =
-        value.trim().lowercase().takeIf { it == "sedang" || it == "agresif" } ?: ""
+        when (value.trim().lowercase()) {
+            "sedang" -> "3"
+            "agresif" -> "4"
+            "1", "3", "4", "5", "6", "7" -> value.trim()
+            else -> ""
+        }
 
 
     // Pilihan mode aplikasi — label sederhana. Yang disimpan:
-    // "all" / "selected".
-    private val appModeNames = arrayOf("Semua aplikasi", "Hanya aplikasi dipilih")
-    private val appModeValues = arrayOf("all", "selected")
+    // "all" (semua), "selected" (hanya dipilih), "except"
+    // (semua kecuali dipilih).
+    private val appModeNames = arrayOf(
+        "Semua aplikasi", "Hanya aplikasi dipilih",
+        "Semua kecuali aplikasi dipilih"
+    )
+    private val appModeValues = arrayOf("all", "selected", "except")
 
     private fun setAppModeField(value: String) {
         val idx = appModeValues.indexOf(value.trim())
@@ -393,12 +444,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshAppSummary() {
         if (!::tvAppSummary.isInitialized) return
-        val selected = (::etAppMode.isInitialized && appModeFieldValue() == "selected") ||
-            (!::etAppMode.isInitialized && appModeValue == "selected")
+        val mode = if (::etAppMode.isInitialized) appModeFieldValue() else appModeValue
         tvAppSummary.text = when {
-            !selected -> "Semua aplikasi memakai VPN."
-            allowedApps.isEmpty() -> "Belum ada aplikasi dipilih."
-            else -> "${allowedApps.size} aplikasi dipilih memakai VPN."
+            mode == "selected" && allowedApps.isEmpty() ->
+                "Belum ada aplikasi dipilih."
+            mode == "selected" ->
+                "${allowedApps.size} aplikasi dipilih memakai VPN."
+            mode == "except" && allowedApps.isNotEmpty() ->
+                "${allowedApps.size} aplikasi tidak memakai VPN, sisanya memakai."
+            else -> "Semua aplikasi memakai VPN."
         }
         if (::btnPickApps.isInitialized) {
             btnPickApps.text = if (allowedApps.isEmpty()) "PILIH APLIKASI"
@@ -418,7 +472,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadAppWhitelist() {
         val prefs = getSharedPreferences("embengdns", MODE_PRIVATE)
-        appModeValue = if (prefs.getString("app_mode", "all") == "selected") "selected" else "all"
+        appModeValue = when (prefs.getString("app_mode", "all")) {
+            "selected" -> "selected"
+            "except" -> "except"
+            else -> "all"
+        }
         allowedApps.clear()
         try {
             val arr = org.json.JSONArray(prefs.getString("allowed_apps_json", "[]"))
@@ -458,7 +516,10 @@ class MainActivity : AppCompatActivity() {
         val labels = pkgs.map { byPackage[it]!! }.toTypedArray()
         val checked = BooleanArray(pkgs.size) { pkgs[it] in allowedApps }
         android.app.AlertDialog.Builder(this)
-            .setTitle("Aplikasi yang memakai VPN")
+            .setTitle(
+                if (appModeValue == "except") "Aplikasi yang tidak memakai VPN"
+                else "Aplikasi yang memakai VPN"
+            )
             .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                 checked[which] = isChecked
             }
@@ -468,15 +529,19 @@ class MainActivity : AppCompatActivity() {
                 // Memilih aplikasi berarti mode-nya memang hanya
                 // aplikasi dipilih; kosong dikembalikan ke semua
                 // supaya tidak ada keadaan "selected tapi kosong"
-                // yang membingungkan saat menyambung.
-                appModeValue = if (allowedApps.isEmpty()) "all" else "selected"
+                // yang membingungkan saat menyambung. Mode
+                // "kecuali" dipertahankan apa adanya, termasuk
+                // kosong (semua memakai VPN).
+                if (appModeValue != "except") {
+                    appModeValue = if (allowedApps.isEmpty()) "all" else "selected"
+                }
                 setAppModeField(appModeValue)
                 saveAppWhitelist()
                 refreshAppSummary()
             }
             .setNeutralButton("Kosongkan") { _, _ ->
                 allowedApps.clear()
-                appModeValue = "all"
+                if (appModeValue != "except") appModeValue = "all"
                 setAppModeField(appModeValue)
                 saveAppWhitelist()
                 refreshAppSummary()
@@ -489,9 +554,12 @@ class MainActivity : AppCompatActivity() {
     // kode singkatnya; "" (Otomatis) adalah bawaan. Pilihan manual
     // menimpa deteksi otomatis nama operator SIM/jaringan.
     private val operatorNames = arrayOf(
-        "Otomatis", "by.U", "Telkomsel", "XL", "Indosat", "Tri", "Smartfren"
+        "Otomatis", "by.U", "Telkomsel", "XL", "AXIS", "Indosat",
+        "Tri", "Smartfren", "Lainnya"
     )
-    private val operatorValues = arrayOf("", "byu", "tsel", "xl", "isat", "tri", "sf")
+    private val operatorValues = arrayOf(
+        "", "byu", "tsel", "xl", "axis", "isat", "tri", "sf", "netral"
+    )
 
     private fun setOperatorField(value: String) {
         val idx = operatorValues.indexOf(value.trim())
@@ -511,7 +579,7 @@ class MainActivity : AppCompatActivity() {
     private fun operatorDomainFor(code: String): String = when (code) {
         "byu" -> cs('b', 'y', 'u', '.', 'i', 'd')
         "tsel" -> cs('t', 'e', 'l', 'k', 'o', 'm', 's', 'e', 'l', '.', 'c', 'o', 'm')
-        "xl" -> cs('x', 'l', '.', 'c', 'o', '.', 'i', 'd')
+        "xl", "axis" -> cs('x', 'l', '.', 'c', 'o', '.', 'i', 'd')
         "isat" -> cs('i', 'n', 'd', 'o', 's', 'a', 't', 'o', 'o', 'r', 'e', 'd', 'o', 'o', '.', 'c', 'o', 'm')
         "tri" -> cs('t', 'r', 'i', '.', 'c', 'o', '.', 'i', 'd')
         "sf" -> cs('s', 'm', 'a', 'r', 't', 'f', 'r', 'e', 'n', '.', 'c', 'o', 'm')
@@ -570,6 +638,191 @@ class MainActivity : AppCompatActivity() {
         !pendampingValue -> ""
         operatorValue.isEmpty() -> detectedOperatorDomain()
         else -> operatorDomainFor(operatorValue)
+    }
+
+    // Pilihan DNS untuk aplikasi (Fake DNS) — siap pakai + Manual.
+    // Yang disimpan tetap alamat IP teksnya di slot dnsInternet
+    // akun yang sudah ada; kosong dibaca sebagai 1.1.1.1 (bawaan
+    // service). Manual = isi IP sendiri di kolom bawahnya.
+    private val dnsInternetNames = arrayOf(
+        "1.1.1.1 — bawaan", "8.8.8.8", "9.9.9.9", "94.140.14.14",
+        "Manual (isi sendiri)"
+    )
+    private val dnsInternetValues = arrayOf(
+        "1.1.1.1", "8.8.8.8", "9.9.9.9", "94.140.14.14", ""
+    )
+
+    private fun setDnsInternetField(value: String) {
+        val v = value.trim()
+        val idx = dnsInternetValues.indexOf(v)
+        if (v.isEmpty() || idx == 0) {
+            (etDnsInternetMode as? AutoCompleteTextView)
+                ?.setText(dnsInternetNames[0], false)
+                ?: etDnsInternetMode.setText(dnsInternetNames[0])
+            etDnsInternet.setText("")
+            layoutDnsInternetManual.visibility = View.GONE
+        } else if (idx > 0) {
+            (etDnsInternetMode as? AutoCompleteTextView)
+                ?.setText(dnsInternetNames[idx], false)
+                ?: etDnsInternetMode.setText(dnsInternetNames[idx])
+            etDnsInternet.setText("")
+            layoutDnsInternetManual.visibility = View.GONE
+        } else {
+            (etDnsInternetMode as? AutoCompleteTextView)
+                ?.setText(dnsInternetNames[4], false)
+                ?: etDnsInternetMode.setText(dnsInternetNames[4])
+            etDnsInternet.setText(v)
+            layoutDnsInternetManual.visibility = View.VISIBLE
+        }
+    }
+
+    private fun dnsInternetFieldValue(): String {
+        val idx = dnsInternetNames.indexOf(etDnsInternetMode.text.toString().trim())
+        return if (idx == 4) etDnsInternet.text.toString().trim()
+            else if (idx >= 0) dnsInternetValues[idx]
+            else "1.1.1.1"
+    }
+
+    /** True bila Manual dipilih tapi isinya bukan alamat IPv4. */
+    private fun dnsInternetManualInvalid(): Boolean {
+        val idx = dnsInternetNames.indexOf(etDnsInternetMode.text.toString().trim())
+        if (idx != 4) return false
+        val v = etDnsInternet.text.toString().trim()
+        if (v.isEmpty()) return false
+        val parts = v.split(".")
+        return parts.size != 4 || parts.any {
+            it.isEmpty() || it.any { c -> !c.isDigit() } ||
+                (it.toIntOrNull() ?: 256) > 255
+        }
+    }
+
+    // Pilihan jeda sambung ulang — diteruskan ke service sebagai
+    // batas jeda percobaan ulang. Yang disimpan: "" = Standar
+    // (2-30 detik, bawaan lama), "cepat" (1-10 detik),
+    // "santai" (5-60 detik).
+    private val reconnectSpeedNames = arrayOf(
+        "Standar (2–30 detik) — bawaan", "Cepat (1–10 detik)",
+        "Santai (5–60 detik)"
+    )
+    private val reconnectSpeedValues = arrayOf("", "cepat", "santai")
+
+    private fun setReconnectSpeedField(value: String) {
+        val idx = reconnectSpeedValues.indexOf(value.trim().lowercase())
+        val disp = if (idx >= 0) reconnectSpeedNames[idx] else reconnectSpeedNames[0]
+        (etReconnectSpeed as? AutoCompleteTextView)?.setText(disp, false)
+            ?: etReconnectSpeed.setText(disp)
+    }
+
+    private fun reconnectSpeedFieldValue(): String {
+        val idx = reconnectSpeedNames.indexOf(etReconnectSpeed.text.toString().trim())
+        return if (idx >= 0) reconnectSpeedValues[idx] else ""
+    }
+
+    // Pilihan cek ping tiap berapa detik (loop ping layar utama).
+    private val pingIntervalNames = arrayOf(
+        "5 detik", "10 detik — bawaan", "20 detik", "30 detik"
+    )
+    private val pingIntervalValues = arrayOf(5, 10, 20, 30)
+
+    private fun setPingIntervalField(sec: Int) {
+        val idx = pingIntervalValues.indexOf(sec)
+        val disp = if (idx >= 0) pingIntervalNames[idx] else pingIntervalNames[1]
+        (etPingInterval as? AutoCompleteTextView)?.setText(disp, false)
+            ?: etPingInterval.setText(disp)
+    }
+
+    private fun pingIntervalFieldValue(): Int {
+        val idx = pingIntervalNames.indexOf(etPingInterval.text.toString().trim())
+        return if (idx >= 0) pingIntervalValues[idx] else 10
+    }
+
+    // Pilihan batas cek ping gagal berturut-turut sebelum
+    // sambung ulang otomatis / status "Tidak ada internet".
+    private val pingFailLimitNames = arrayOf(
+        "3 kali — cepat tanggap", "6 kali", "9 kali — bawaan",
+        "15 kali — sabar"
+    )
+    private val pingFailLimitValues = arrayOf(3, 6, 9, 15)
+
+    private fun setPingFailLimitField(limit: Int) {
+        val idx = pingFailLimitValues.indexOf(limit)
+        val disp = if (idx >= 0) pingFailLimitNames[idx] else pingFailLimitNames[2]
+        (etPingFailLimit as? AutoCompleteTextView)?.setText(disp, false)
+            ?: etPingFailLimit.setText(disp)
+    }
+
+    private fun pingFailLimitFieldValue(): Int {
+        val idx = pingFailLimitNames.indexOf(etPingFailLimit.text.toString().trim())
+        return if (idx >= 0) pingFailLimitValues[idx] else 9
+    }
+
+    /** Baca pilihan umum HP dari kolom Pengaturan ke variabel. */
+    private fun readGeneralSettingsFromFields() {
+        autoReconnectValue = swAutoReconnect.isChecked
+        reconnectSpeedValue = reconnectSpeedFieldValue()
+        pingIntervalSec = pingIntervalFieldValue()
+        pingFailLimit = pingFailLimitFieldValue()
+    }
+
+    /**
+     * Pilih cepat: isi empat pilihan kecepatan sekaligus.
+     * Hanya mengisi kolom — pengguna tetap menekan SIMPAN
+     * (atau langsung SAMBUNGKAN, yang membaca kolom yang sama).
+     */
+    private fun applyPreset(name: String) {
+        when (name) {
+            "hemat" -> {
+                usocksValue = "1"; modeJalurValue = "1"
+                ednsValue = "1400"; windowValue = ""
+            }
+            "ngebut" -> {
+                usocksValue = "4"; modeJalurValue = "4"
+                ednsValue = ""; windowValue = "cepat"
+            }
+            "maksimal" -> {
+                usocksValue = "4"; modeJalurValue = "7"
+                ednsValue = ""; windowValue = "ngegas"
+            }
+            else -> {
+                usocksValue = "1"; modeJalurValue = ""
+                ednsValue = ""; windowValue = ""
+            }
+        }
+        setJalurField(usocksValue)
+        setModeJalurField(modeJalurValue)
+        setEdnsField(ednsValue)
+        setJendelaField(windowValue)
+        Toast.makeText(
+            this, "Pilihan terisi — tekan SIMPAN di bawah",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    /**
+     * Kembalikan semua pilihan panel Pengaturan ke bawaan.
+     * Akun (nama/DNS/domain/kunci/mode) dan daftar aplikasi
+     * pilihan TIDAK dihapus. Hanya mengisi kolom; SIMPAN yang
+     * menyimpannya.
+     */
+    private fun resetSettingsToDefault() {
+        usocksValue = "1"; setJalurField(usocksValue)
+        modeJalurValue = ""; setModeJalurField(modeJalurValue)
+        ednsValue = ""; setEdnsField(ednsValue)
+        windowValue = ""; setJendelaField(windowValue)
+        operatorValue = ""; setOperatorField(operatorValue)
+        pendampingValue = false; swPendamping.isChecked = false
+        setDnsInternetField("1.1.1.1")
+        appModeValue = "all"; setAppModeField(appModeValue)
+        autoReconnectValue = true; swAutoReconnect.isChecked = true
+        reconnectSpeedValue = ""; setReconnectSpeedField(reconnectSpeedValue)
+        pingIntervalSec = 10; setPingIntervalField(pingIntervalSec)
+        pingFailLimit = 9; setPingFailLimitField(pingFailLimit)
+        TunnelLog.enabled = true; swLog.isChecked = true
+        refreshAppSummary()
+        Toast.makeText(
+            this, "Kembali ke bawaan — tekan SIMPAN di bawah",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     /** Warna dari resource aktif (values terang / values-night gelap). */
@@ -714,7 +967,7 @@ class MainActivity : AppCompatActivity() {
         setOperatorField(operatorValue)
         pendampingValue = a.pendamping && a.operator != "off"
         swPendamping.isChecked = pendampingValue
-        etDnsInternet.setText(a.dnsInternet)
+        setDnsInternetField(a.dnsInternet)
         accountName = a.name
         getSharedPreferences("embengdns", MODE_PRIVATE).edit()
             .putString("active_account", a.name).apply()
@@ -857,9 +1110,16 @@ class MainActivity : AppCompatActivity() {
         etOperator = findViewById(R.id.etOperator)
         swPendamping = findViewById(R.id.swPendamping)
         etDnsInternet = findViewById(R.id.etDnsInternet)
+        etDnsInternetMode = findViewById(R.id.etDnsInternetMode)
+        layoutDnsInternetManual = findViewById(R.id.layoutDnsInternetManual)
         etAppMode = findViewById(R.id.etAppMode)
         btnPickApps = findViewById(R.id.btnPickApps)
         tvAppSummary = findViewById(R.id.tvAppSummary)
+        swAutoReconnect = findViewById(R.id.swAutoReconnect)
+        etReconnectSpeed = findViewById(R.id.etReconnectSpeed)
+        etPingInterval = findViewById(R.id.etPingInterval)
+        etPingFailLimit = findViewById(R.id.etPingFailLimit)
+        swLog = findViewById(R.id.swLog)
         (etMode as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(modeNames))
         (etResolver as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(resolverNames))
         (etJalur as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(jalurNames))
@@ -868,12 +1128,39 @@ class MainActivity : AppCompatActivity() {
         (etEdns as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(ednsNames))
         (etOperator as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(operatorNames))
         (etAppMode as? AutoCompleteTextView)?.setAdapter(NoFilterAdapter(appModeNames))
+        (etDnsInternetMode as? AutoCompleteTextView)
+            ?.setAdapter(NoFilterAdapter(dnsInternetNames))
+        (etReconnectSpeed as? AutoCompleteTextView)
+            ?.setAdapter(NoFilterAdapter(reconnectSpeedNames))
+        (etPingInterval as? AutoCompleteTextView)
+            ?.setAdapter(NoFilterAdapter(pingIntervalNames))
+        (etPingFailLimit as? AutoCompleteTextView)
+            ?.setAdapter(NoFilterAdapter(pingFailLimitNames))
         (etAppMode as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
             appModeValue = appModeValues.getOrElse(pos) { "all" }
             refreshAppSummary()
-            if (appModeValue == "selected" && allowedApps.isEmpty()) showPickAppsDialog()
+            if (appModeValue != "all" && allowedApps.isEmpty()) showPickAppsDialog()
+        }
+        // Kolom isi IP DNS sendiri hanya muncul kalau Manual dipilih.
+        (etDnsInternetMode as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
+            layoutDnsInternetManual.visibility =
+                if (pos == dnsInternetNames.lastIndex) View.VISIBLE else View.GONE
         }
         btnPickApps.setOnClickListener { showPickAppsDialog() }
+        findViewById<Button>(R.id.btnPresetHemat)
+            .setOnClickListener { applyPreset("hemat") }
+        findViewById<Button>(R.id.btnPresetStandar)
+            .setOnClickListener { applyPreset("standar") }
+        findViewById<Button>(R.id.btnPresetNgebut)
+            .setOnClickListener { applyPreset("ngebut") }
+        findViewById<Button>(R.id.btnPresetMaksimal)
+            .setOnClickListener { applyPreset("maksimal") }
+        findViewById<Button>(R.id.btnResetSettings)
+            .setOnClickListener { resetSettingsToDefault() }
+        // Saklar log sama dengan ikon jeda di layar utama.
+        swLog.setOnCheckedChangeListener { _, isChecked ->
+            TunnelLog.enabled = isChecked
+        }
         // Kolom ketik IP DNS hanya muncul kalau "Manual" dipilih (indeks 3).
         (etResolver as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
             layoutResolverManual.visibility = if (pos == 5) View.VISIBLE else View.GONE
@@ -923,7 +1210,7 @@ class MainActivity : AppCompatActivity() {
         etDomain.setText(prefs.getString("domain", ""))
         etPsk.setText(prefs.getString("psk", "")?.ifEmpty { prefs.getString("pubkey", "") })
         setModeField(prefs.getString("mode", "") ?: "")
-        etDnsInternet.setText(prefs.getString("dns_internet", "1.1.1.1"))
+        setDnsInternetField(prefs.getString("dns_internet", "1.1.1.1") ?: "1.1.1.1")
         accountName = prefs.getString("account_name", "") ?: ""
         etAccountName.setText(accountName)
         ednsValue = normalizeEdns(prefs.getString("edns", "") ?: "")
@@ -945,6 +1232,19 @@ class MainActivity : AppCompatActivity() {
         swPendamping.isChecked = pendampingValue
         loadAppWhitelist()
         setAppModeField(appModeValue)
+        autoReconnectValue = prefs.getBoolean("auto_reconnect", true)
+        swAutoReconnect.isChecked = autoReconnectValue
+        reconnectSpeedValue =
+            (prefs.getString("reconnect_speed", "") ?: "").trim().lowercase()
+                .takeIf { it == "cepat" || it == "santai" } ?: ""
+        setReconnectSpeedField(reconnectSpeedValue)
+        pingIntervalSec = prefs.getInt("ping_interval_sec", 10)
+            .takeIf { it in pingIntervalValues } ?: 10
+        setPingIntervalField(pingIntervalSec)
+        pingFailLimit = prefs.getInt("ping_fail_limit", 9)
+            .takeIf { it in pingFailLimitValues } ?: 9
+        setPingFailLimitField(pingFailLimit)
+        swLog.isChecked = TunnelLog.enabled
 
         tvLog.text = TunnelLog.text()
         TunnelLog.listener = { full -> runOnUiThread { if (!isFinishing) setLogText(full) } }
@@ -974,7 +1274,7 @@ class MainActivity : AppCompatActivity() {
                 etDns.text.toString().trim(), etDomain.text.toString().trim(),
                 etPsk.text.toString().trim().lowercase(),
                 modeDisplayToCode(etMode.text.toString()),
-                etDnsInternet.text.toString().trim(),
+                dnsInternetFieldValue(),
                 resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
                 windowValue, modeJalurValue
             ))
@@ -1012,7 +1312,7 @@ class MainActivity : AppCompatActivity() {
             val domain = cleanDomainInput(etDomain.text.toString())
             val psk = etPsk.text.toString().trim().lowercase()
             val mode = modeDisplayToCode(etMode.text.toString())
-            val dnsInternet = etDnsInternet.text.toString().trim()
+            val dnsInternet = dnsInternetFieldValue()
             ednsValue = ednsFieldValue()
             usocksValue = jalurFieldValue()
             windowValue = jendelaFieldValue()
@@ -1020,6 +1320,13 @@ class MainActivity : AppCompatActivity() {
             operatorValue = operatorFieldValue()
             pendampingValue = swPendamping.isChecked
             appModeValue = appModeFieldValue()
+            readGeneralSettingsFromFields()
+            if (dnsInternetManualInvalid()) {
+                TunnelLog.add("IP DNS untuk aplikasi tidak benar. Periksa lagi di Pengaturan.")
+                Toast.makeText(this, "IP DNS tidak benar", Toast.LENGTH_SHORT).show()
+                openSettings()
+                return@setOnClickListener
+            }
             if (appModeValue == "selected" && allowedApps.isEmpty()) {
                 TunnelLog.add("Pilih minimal satu aplikasi dulu di Pengaturan.")
                 Toast.makeText(this, "Pilih minimal satu aplikasi dulu", Toast.LENGTH_SHORT).show()
@@ -1092,6 +1399,8 @@ class MainActivity : AppCompatActivity() {
     private fun openSettings() {
         if (settingsOpen) return
         settingsOpen = true
+        // Samakan saklar log dengan ikon jeda layar utama.
+        if (::swLog.isInitialized) swLog.isChecked = TunnelLog.enabled
         scrimSettings.alpha = 0f
         scrimSettings.visibility = View.VISIBLE
         scrimSettings.animate().alpha(1f).setDuration(200).start()
@@ -1188,7 +1497,7 @@ class MainActivity : AppCompatActivity() {
         val domain = cleanDomainInput(etDomain.text.toString())
         val psk = etPsk.text.toString().trim().lowercase()
         val mode = modeDisplayToCode(etMode.text.toString())
-        val dnsInternet = etDnsInternet.text.toString().trim()
+        val dnsInternet = dnsInternetFieldValue()
         if (dns.isNotEmpty() && ':' !in dns) dns = "$dns:53"
         val dnsOk = dns.matches(Regex("[A-Za-z0-9.-]+:[0-9]{1,5}")) &&
             (dns.substringAfter(':').toIntOrNull() ?: 0) in 1..65535
@@ -1205,6 +1514,11 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Nama sudah dipakai akun lain", Toast.LENGTH_SHORT).show()
             return
         }
+        if (dnsInternetManualInvalid()) {
+            TunnelLog.add("IP DNS untuk aplikasi tidak benar. Periksa lagi di Pengaturan.")
+            Toast.makeText(this, "IP DNS tidak benar", Toast.LENGTH_SHORT).show()
+            return
+        }
         ednsValue = ednsFieldValue()
         usocksValue = jalurFieldValue()
         windowValue = jendelaFieldValue()
@@ -1212,6 +1526,7 @@ class MainActivity : AppCompatActivity() {
         operatorValue = operatorFieldValue()
         pendampingValue = swPendamping.isChecked
         appModeValue = appModeFieldValue()
+        readGeneralSettingsFromFields()
         etDns.setText(dns)
         etDomain.setText(domain)
         etPsk.setText(psk)
@@ -1242,6 +1557,10 @@ class MainActivity : AppCompatActivity() {
             .putBoolean("pendamping", pendamping)
             .putString("window", normalizeWindow(window))
             .putString("modejalur", normalizeModeJalur(modejalur))
+            .putBoolean("auto_reconnect", autoReconnectValue)
+            .putString("reconnect_speed", reconnectSpeedValue)
+            .putInt("ping_interval_sec", pingIntervalSec)
+            .putInt("ping_fail_limit", pingFailLimit)
             .putString("account_name", accountName).apply()
         saveAppWhitelist()
     }
@@ -1294,12 +1613,12 @@ class MainActivity : AppCompatActivity() {
         // tidak direset, nilai lama akan menempel ke profil baru).
         ednsValue = normalizeEdns(found["edns"] ?: "")
         setEdnsField(ednsValue)
-        // Aturan yang sama untuk parameter Mode jalur di link — tanpa
-        // parameter berarti Standar (""), BUKAN mewarisi pilihan lama.
-        // Nilai 1 tampil Standar; 2 tampil Sedang; 4 tampil Agresif.
+        // Aturan yang sama untuk parameter Socket UDP di link —
+        // tanpa parameter berarti bawaan (""), BUKAN mewarisi
+        // pilihan lama. Nilai 1/2/4 tampil apa adanya.
         usocksValue = normalizeUsocks(found["usocks"] ?: "")
         setJalurField(usocksValue)
-        // Aturan yang sama untuk Jendela kirim di link — tanpa
+        // Aturan yang sama untuk Kecepatan kirim di link — tanpa
         // parameter berarti Standar (""), BUKAN mewarisi pilihan
         // lama. "standar" juga berarti Standar.
         windowValue = normalizeWindow(found["window"] ?: "")
@@ -1321,7 +1640,7 @@ class MainActivity : AppCompatActivity() {
         saveFields(
             etDns.text.toString().trim(), etDomain.text.toString().trim(),
             etPsk.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
-            etDnsInternet.text.toString().trim(), resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
+            dnsInternetFieldValue(), resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
             windowValue, modeJalurValue
         )
         // Simpan sebagai akun tersimpan (maks 5; nama sama = timpa, baru
@@ -1330,7 +1649,7 @@ class MainActivity : AppCompatActivity() {
             accountName.ifEmpty { "Akun 1" },
             etDns.text.toString().trim(), etDomain.text.toString().trim(),
             etPsk.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
-            etDnsInternet.text.toString().trim(),
+            dnsInternetFieldValue(),
             resolverFieldValue(), ednsValue, usocksValue, operatorValue, pendampingValue,
             windowValue, modeJalurValue
         )
@@ -1409,10 +1728,10 @@ class MainActivity : AppCompatActivity() {
      *  (auth=psk penanda format baru; link lama tanpa auth tetap
      *  terbaca, hex yang sama dipakai sebagai PSK.)
      *  (+ &resolver= dan &edns= bila ada; edns memang tampil di
-     *  Profiles, jadi menyertakannya menjaga link tetap konsisten.
-     *  Pilihan Mode jalur dan Jendela kirim sengaja TIDAK ditulis ke
-     *  link hasil bagikan: penerima mulai dari Standar dan dapat
-     *  memilih sendiri di Profiles.)
+     *  Pengaturan, jadi menyertakannya menjaga link tetap konsisten.
+     *  Pilihan Socket UDP, Jumlah jalur, dan Kecepatan kirim
+     *  sengaja TIDAK ditulis ke link hasil bagikan: penerima mulai
+     *  dari bawaan dan dapat memilih sendiri di Pengaturan.)
      *  TANPA user/pass — proxy v2 tanpa login. */
     private fun shareAccount(a: Acct) {
         val dns = a.dns.trim()
@@ -1454,7 +1773,7 @@ class MainActivity : AppCompatActivity() {
             startTunnel(
                 etDns.text.toString().trim(), etDomain.text.toString().trim(),
                 etPsk.text.toString().trim().lowercase(), modeDisplayToCode(etMode.text.toString()),
-                etDnsInternet.text.toString().trim(), resolverFieldValue(), ednsValue, usocksValue,
+                dnsInternetFieldValue(), resolverFieldValue(), ednsValue, usocksValue,
                 windowValue, modeJalurValue
             )
         } else if (requestCode == 100 && pendingStart) {
@@ -1567,6 +1886,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(EmbengVpnService.EXTRA_WINDOW, normalizeWindow(window))
             putExtra(EmbengVpnService.EXTRA_MODEJALUR, normalizeModeJalur(modejalur))
             putExtra(EmbengVpnService.EXTRA_Q, operatorDomain())
+            putExtra(EmbengVpnService.EXTRA_RECONNECT_SPEED, reconnectSpeedValue)
             putExtra(EmbengVpnService.EXTRA_APP_MODE, appModeValue)
             putStringArrayListExtra(
                 EmbengVpnService.EXTRA_ALLOWED_APPS,
@@ -1588,7 +1908,8 @@ class MainActivity : AppCompatActivity() {
      * Cek ping berkala LEWAT tunnel (koneksi lokal -> terowongan -> internet):
      * minta halaman 204 kecil dari Google; kalau dijawab, tampilkan ms-nya.
      * Status "Terhubung" MENGIKUTI ping: baru terhubung bila ping dijawab;
-     * bila 9x berturut-turut (≈90 detik) tak ada respons, status jadi
+     * bila gagal berturut-turut sampai batas pilihan (bawaan 9x,
+     * ≈90 detik) tak ada respons, status jadi
      * "Tidak ada internet" — jadi status tidak pernah berbohong lagi.
      * Kalau tunnel pulih, ping yang dijawab mengembalikan "Terhubung".
      */
@@ -1646,7 +1967,7 @@ class MainActivity : AppCompatActivity() {
                                     TunnelLog.add("Internet tidak ada respons.")
                                     lastDiag = diag
                                 }
-                                if (pingFailures >= 9) setStatus("Tidak ada internet", COLOR_OFF)
+                                if (pingFailures >= pingFailLimit) setStatus("Tidak ada internet", COLOR_OFF)
                                 else if (!EmbengVpnService.isConnected) {
                                     // Fase connect (cek77 #3b): selama
                                     // masih menyambung, tampilkan fase
@@ -1670,8 +1991,8 @@ class MainActivity : AppCompatActivity() {
                                     // ("tidak ada respons") kalau gagal.
                                     setStatus("Terhubung", COLOR_ON)
                                 }
-                                if (pingFailures >= 9 && !pingReconnectSent) {
-                                    // Internet sudah mati ~90 detik — jangan
+                                if (pingFailures >= pingFailLimit && !pingReconnectSent && autoReconnectValue) {
+                                    // Internet sudah mati sampai batas cek — jangan
                                     // cuma ganti status: minta service sambung
                                     // ulang otomatis lewat flag (dibaca loop
                                     // runTunnel; menghormati backoff 1–30 dtk).
@@ -1686,7 +2007,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }.start()
-                pingHandler.postDelayed(this, 10_000)
+                pingHandler.postDelayed(this, pingIntervalSec * 1000L)
             }
         }
         pingRunnable = r
