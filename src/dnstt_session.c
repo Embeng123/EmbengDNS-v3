@@ -1129,8 +1129,21 @@ static void *poll_main(void *arg) {
             int fr = dnstt_enet_flush_queued(s->ks,
                                              self_clock ? 0 : 1);
             if (fr == 0 && (self_clock ||
-                            dnstt_enet_pace_poll(s->ks)))
+                            dnstt_enet_pace_poll(s->ks))) {
                 session_send_packet(s, NULL, 0);
+            } else if (fr == 0) {
+                /* Lantai pickup downstream agregat 5/dtk: tanpa
+                 * ini poll kosong selalu kalah reserve token dari
+                 * retransmit data dan echo stream macet total
+                 * (test_dgram_server). 5/dtk cukup menjemput,
+                 * jauh di bawah banjir extra-poll lama 25/dtk/tunnel. */
+                static _Atomic uint32_t last_pickup_ms;
+                uint32_t prev = atomic_load(&last_pickup_ms);
+                if (now - prev >= 200 &&
+                    atomic_compare_exchange_strong(&last_pickup_ms,
+                                                   &prev, now))
+                    session_send_packet(s, NULL, 0);
+            }
             delay = POLL_INIT_MS; next_poll = now + delay;
         } else if (!s->poll_now && (int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
             /* Poll sebelum terhubung bebas pacer: jawaban

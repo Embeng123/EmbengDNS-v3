@@ -167,7 +167,13 @@ static int outq_flush_one_locked(dnstt_enet_session *s, int consume_token) {
         pthread_mutex_unlock(&s->pace_mu);
         return 0;
     }
-    if (consume_token && s->connected && !s->is_server) {
+    /* Paket kontrol kecil (ACK ENet ~<=64 B) bypass token:
+     * menggerbang ACK di qps lantai membuat downstream tidak
+     * pernah ter-ACK, retransmit membanjiri antrean, stream
+     * macet total (test_dgram_server qps<=30). Laju ACK dibatasi
+     * alami oleh laju data masuk. */
+    if (consume_token && s->connected && !s->is_server &&
+        s->out_head->len > 96) {
         /* Client: satu token pacer bersama untuk semua tunnel.
          * Server: TIDAK mengerem (prinsip Slipstream) — output
          * server hanya masuk antrean downstream; yang membatasi

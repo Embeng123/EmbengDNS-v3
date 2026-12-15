@@ -85,7 +85,12 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
         return;
     }
     uint32_t total = p->results;
-    if (total < 8) return;
+    /* Sampel jarang (client manual/idle: 1 laporan/500ms) tidak
+     * pernah mencapai 8 dalam jendela 2,5dtk, AIMD membeku di
+     * qps awal selamanya. Sesudah 2dtk, 2 sampel cukup. */
+    if (total < 8 && !(total >= 2 && now_ms - p->last_adj_ms >= 2000 &&
+                       p->rtt_ewma_ms > 0 && p->rtt_ewma_ms < 50))
+        return;
     double loss = total ? (double)p->lost / (double)total : 0;
     double bloat = (p->rtt_min_ms > 0)
         ? p->rtt_ewma_ms / p->rtt_min_ms : 1.0;
