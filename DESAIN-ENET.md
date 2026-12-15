@@ -32,6 +32,22 @@ ENet, APK lama (KCP/smux) tidak bisa ke server ENet. Link akun
 tidak berubah (hex PSK sama, auth=psk). Deploy APK + server
 harus bersamaan.
 
+## Perbaikan handshake 2026-12-15 (lapangan: tidak mau konek)
+
+Log server: satu sesi hidup, sesi lain `handshake/enet gagal`
+beruntun tiap 15 dtk. Penyebab: deadline handshake server
+15 dtk vs client 60 dtk; sesudah PSK lolos client berhenti
+mengirim hello, jadi sesi server yang mati/dibuat ulang di
+tengah connect menunggu hello yang tidak pernah datang dan
+menolak semua paket 'E' berkunci lama — siklus gagal permanen.
+Perbaikan: hello/reply diulang tiap 1 dtk sampai ENet
+terhubung; salt lawan beda = turunkan ulang kunci + reset
+counter/replay (PSK disimpan di state sesi, di-nol-kan saat
+bebas); deadline server 65 dtk selaras client; pacer tidak
+menggerbang paket/poll sebelum terhubung; umpan loss/RTT
+pacer dari query diperbaiki (denominator salah + umur FIFO
+bukan RTT).
+
 ## Batas jujur
 
 - Belum tes lapangan operator. Kecepatan by.U/XL/ilped belum
