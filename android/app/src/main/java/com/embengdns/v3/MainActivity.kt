@@ -85,6 +85,11 @@ class MainActivity : AppCompatActivity() {
     // muncul memakai penggabungan ini; salvage PR #8 membuangnya.
     @Volatile private var pendingLogText = ""
     @Volatile private var logFlushScheduled = false
+    // Flush lewat Handler looper utama, BUKAN tvLog.postDelayed:
+    // postDelayed pada view yang belum/tidak ter-attach masuk antrean
+    // view dan baru jalan saat attach — bila kartu log gagal attach
+    // normal, flush tidak pernah jalan dan log tampak kosong.
+    private val logFlushHandler = Handler(Looper.getMainLooper())
     // Satu ping pada satu waktu: timeout ping 15 dtk > interval
     // bawaan 10 dtk, tanpa penjaga ini thread ping menumpuk dan
     // kegagalan yang sama terhitung berkali-kali.
@@ -1105,14 +1110,25 @@ class MainActivity : AppCompatActivity() {
         if (TunnelLog.text().isEmpty()) {
             TunnelLog.add("EmbengDNS siap. Ketuk SAMBUNGKAN.")
         }
-        tvLog.text = TunnelLog.text().let {
-            if (it.length > 20000) it.substring(it.length - 20000) else it
+        val stored = TunnelLog.text()
+        tvLog.text = if (stored.isNotEmpty()) {
+            if (stored.length > 20000) stored.substring(stored.length - 20000) else stored
+        } else {
+            // Diagnostik render: ditulis LANGSUNG ke tvLog, tidak lewat
+            // TunnelLog (yang bisa membuang baris bila enabled=false).
+            // Bila baris ini terlihat di screenshot, kartu+tvLog
+            // me-render dan masalahnya di jalur data; bila tidak,
+            // masalahnya layout. Versi membuktikan APK yang terpasang.
+            val ver = try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+            } catch (e: Exception) { "?" }
+            "EmbengDNS v$ver — log siap. Ketuk SAMBUNGKAN."
         }
         TunnelLog.listener = { full ->
             pendingLogText = full
             if (!logFlushScheduled) {
                 logFlushScheduled = true
-                tvLog.postDelayed({
+                logFlushHandler.postDelayed({
                     logFlushScheduled = false
                     if (!isFinishing) setLogText(pendingLogText)
                 }, 250)
@@ -1241,12 +1257,11 @@ class MainActivity : AppCompatActivity() {
                 // Tidak ada penangan link; abaikan tanpa crash.
             }
         }
-        // Kartu log (RelativeLayout): header dipaku di atas, area
-        // gulir membentang sampai dasar kartu; latar log memenuhi
-        // area gulir lewat fillViewport. Tanpa hack minHeight
-        // runtime — hack lama (tvLog.minHeight = tinggi ScrollView)
-        // ikut menyumbang log tidak ter-render di HP Daniel
-        // (2026-12-15) bersama bobot LinearLayout bersarang.
+        // Kartu log LinearLayout (header anak pertama, ScrollView
+        // bobot 1) — struktur terbukti me-render di HP Daniel pada
+        // build 7dc3432; kartu RelativeLayout PR #6 log-nya tetap
+        // tidak muncul saat benar-benar terpasang (PR #8/#9).
+        // Tanpa hack minHeight runtime.
 
         val prefs = getSharedPreferences("embengdns", MODE_PRIVATE)
         TunnelLog.enabled = prefs.getBoolean("log_enabled", true)
@@ -1409,6 +1424,12 @@ class MainActivity : AppCompatActivity() {
             // supaya kegagalan apa pun terlihat, bukan kartu kosong.
             TunnelLog.enabled = true
             if (::swLog.isInitialized && !swLog.isChecked) swLog.isChecked = true
+            // Simpan eksplisit: saveFields di atas menulis log_enabled
+            // nilai LAMA, dan listener saklar hanya jalan bila keadaan
+            // saklar berubah — tanpa ini pref bisa tetap false lalu
+            // onResume berikutnya mematikan log lagi.
+            getSharedPreferences("embengdns", MODE_PRIVATE).edit()
+                .putBoolean("log_enabled", true).apply()
             TunnelLog.add("Menyambung…")
             setStatus("Menghubungkan…", COLOR_WAIT)
             val prepare = VpnService.prepare(this)
@@ -1854,8 +1875,14 @@ class MainActivity : AppCompatActivity() {
         // jadi activity yang dibuat ulang atau listener yang
         // terlepas di onDestroy tidak membuat log bisu.
         if (::tvLog.isInitialized && ::swLog.isInitialized) {
-            TunnelLog.enabled = getSharedPreferences("embengdns", MODE_PRIVATE)
-                .getBoolean("log_enabled", true)
+            // JANGAN timpa TunnelLog.enabled dari pref di sini: pref
+            // bisa basi (saveFields menulis nilai lama sebelum log
+            // dipaksa nyala saat menyambung), dan menimpanya mematikan
+            // log yang sedang jalan tiap layar kembali terlihat
+            // (mis. sesudah dialog izin VPN). Sumber kebenaran selama
+            // proses hidup = TunnelLog.enabled; pref hanya dibaca
+            // sekali di onCreate. Versi Daniel yang log-nya muncul
+            // tidak punya persistensi ini sama sekali.
             if (swLog.isChecked != TunnelLog.enabled)
                 swLog.isChecked = TunnelLog.enabled
             installLogListener()
