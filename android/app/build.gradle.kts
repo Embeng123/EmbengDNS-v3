@@ -11,11 +11,30 @@ android {
         applicationId = "com.embengdns.v3"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        // versionCode naik tiap build CI (nomor run): dulu tetap 1
+        // selamanya, Android menganggap APK baru bukan update.
+        // Lokal (tanpa env CI) jatuh ke 1.
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionName = "0.1." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
         ndk {
             // Dua arsitektur: arm64 (HP modern) + armeabi-v7a (HP lama/murah).
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    signingConfigs {
+        // Keystore debug STABIL di repo: dulu tiap run CI membuat
+        // debug key baru di runner segar, tanda tangan APK berubah
+        // tiap build, install menimpa APK lama GAGAL konflik tanda
+        // tangan diam-diam (layar tidak berubah walau "sudah
+        // install" — kejadian 2026-12-15). Repo private; pindah ke
+        // secret CI bila nanti perlu kunci rilis sungguhan.
+        getByName("debug") {
+            storeFile = file("../debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+            storeType = "PKCS12"
         }
     }
 

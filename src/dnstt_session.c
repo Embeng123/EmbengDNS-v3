@@ -268,8 +268,14 @@ static int loss_ring_match(dnstt_session *s, uint16_t id, uint32_t now_ms,
         if (s->loss_ring[i].id == id) {
             uint32_t sent = s->loss_ring[i].sent_ms;
             loss_ring_remove(s, i);
-            s->id_unmatched_streak = 0;
-            s->id_fifo_mode = 0;
+            /* Resolver anycast campuran: sebagian node meneruskan
+             * ID, sebagian menulis ulang. Satu cocok tidak boleh
+             * mereset streak/FIFO (dulu pola M-U-U-U menjaga streak
+             * <=3 selamanya, FIFO tidak pernah aktif, in_flight
+             * bocor). Luruhkan satu per cocok; FIFO mati hanya
+             * bila streak habis. */
+            if (s->id_unmatched_streak > 0) s->id_unmatched_streak--;
+            if (s->id_unmatched_streak == 0) s->id_fifo_mode = 0;
             return (int)(now_ms - sent);
         }
     }
@@ -1098,21 +1104,33 @@ static void *poll_main(void *arg) {
              * pipeline tidak pernah terbentuk sebelum AIMD naik
              * (regresi e2e: in-flight maks 3). Di atas 8, token
              * bersama yang mengatur. */
+            /* Disiplin query (regresi 2026-12-15): extra poll
+             * TIDAK lagi bypass token (dulu shallow <8 bebas
+             * 25/dtk/tunnel + lantai agregat bebas; digabung ramp
+             * AIMD + window besar, laju query agregat jauh di atas
+             * batas resolver operator -> penalty box -> handshake
+             * tunnel berikutnya mati 60 dtk). Batch data antre
+             * tetap prioritas: flush token=1 (pra-konek bypass di
+             * lapisan ENet supaya CONNECT/ACK tidak kelaparan),
+             * poll kosong hanya bila token pacer tersedia
+             * (reserve 2 untuk data). */
+            /* Pipeline self-clocking hanya bila AIMD sudah
+             * membuktikan headroom (qps > 30: resolver cepat &
+             * bersih). Di lantai qps (jalur operator sempit /
+             * penalty), extra poll wajib token supaya laju query
+             * agregat tidak melewati batas resolver. */
             pthread_mutex_lock(&s->send_mu);
             int shallow = s->in_flight < 8;
             pthread_mutex_unlock(&s->send_mu);
-            int fr = dnstt_enet_flush_queued(s->ks, shallow ? 0 : 1);
-            if (fr == 0 && (shallow || dnstt_enet_pace_poll(s->ks)))
+            double pace_ewma = dnstt_enet_pace_rtt_ewma(s->ks);
+            int self_clock = shallow &&
+                (dnstt_enet_pace_qps(s->ks) > 30 ||
+                 (pace_ewma > 0 && pace_ewma < 50));
+            int fr = dnstt_enet_flush_queued(s->ks,
+                                             self_clock ? 0 : 1);
+            if (fr == 0 && (self_clock ||
+                            dnstt_enet_pace_poll(s->ks)))
                 session_send_packet(s, NULL, 0);
-            else if (fr != 1) {
-                static _Atomic uint32_t last_floor_ms;
-                uint32_t prev = atomic_load(&last_floor_ms);
-                if (now - prev >= EXTRA_POLL_MIN_MS &&
-                    atomic_compare_exchange_strong(&last_floor_ms, &prev, now)) {
-                    if (dnstt_enet_flush_queued(s->ks, 0) == 0)
-                        session_send_packet(s, NULL, 0);
-                }
-            }
             delay = POLL_INIT_MS; next_poll = now + delay;
         } else if (!s->poll_now && (int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
             /* Poll sebelum terhubung bebas pacer: jawaban

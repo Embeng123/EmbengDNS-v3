@@ -113,8 +113,12 @@ static int tp_send(void *ctx, const uint8_t *w, size_t n) {
     struct pipe_tp *pt = ctx;
     pthread_mutex_lock(&cnt_mu); g_queries++; pthread_mutex_unlock(&cnt_mu);
     if (rnd_pct(15)) return 0; /* loss uplink */
-    /* Resolver operator membatasi laju query agregat ~25/dtk:
-     * kelebihan dibuang diam-diam. */
+    /* Resolver operator membatasi laju query agregat ~25/dtk.
+     * Melewati batas = penalty box: SEMUA query dibuang 15 dtk
+     * dan tiap query selama hukuman memperpanjangnya (perilaku
+     * rate-limiter operator yang mengunci handshake 2026-12-15;
+     * model lama yang hanya membuang kelebihan tidak bisa
+     * mereproduksi kegagalan lapangan). */
     {
         static pthread_mutex_t rl_mu = PTHREAD_MUTEX_INITIALIZER;
         static double rl_tokens = 10;
@@ -126,10 +130,15 @@ static int tp_send(void *ctx, const uint8_t *w, size_t n) {
             if (rl_tokens > 10) rl_tokens = 10;
         }
         rl_last = now;
+        static uint32_t blackhole_until = 0;
         int ok = rl_tokens >= 1;
         if (ok) rl_tokens -= 1;
+        if (!ok || (int32_t)(now - blackhole_until) < 0) {
+            blackhole_until = now + 15000;
+            pthread_mutex_unlock(&rl_mu);
+            return 0;
+        }
         pthread_mutex_unlock(&rl_mu);
-        if (!ok) return 0;
     }
     /* Jepit EDNS ke 1472 seperti resolver operator. */
     uint8_t *copy = malloc(n); memcpy(copy, w, n);
@@ -198,6 +207,17 @@ static void *echo_main(void *arg) {
     return NULL;
 }
 
+static dnstt_enet_stream *g_bulk_st;
+static void *bulk_writer(void *arg) {
+    (void)arg;
+    static uint8_t buf[4096];
+    memset(buf, 'x', sizeof buf);
+    /* Trafik bulk tunnel 0 (aplikasi HP) berjalan saat tunnel 1
+     * handshake: inilah yang dulu memicu banjir query. */
+    for (int i = 0; i < 2000; i++)
+        if (dnstt_enet_write(g_bulk_st, buf, sizeof buf) != 0) break;
+    return NULL;
+}
 int main(void) {
     uint8_t psk[32];
     for (int i = 0; i < 32; i++) psk[i] = (uint8_t)(i * 7 + 1);
@@ -253,6 +273,12 @@ int main(void) {
         uint32_t echo_ms = dnstt_now_ms() - t0;
         fprintf(stderr, "tunnel %d echo %zu/16 in %u ms\n", t, got, echo_ms);
         CHECK(got == 16 && memcmp(buf, msg, 16) == 0, "echo utuh");
+        if (t == 0) {
+            g_bulk_st = st;
+            pthread_t bt;
+            pthread_create(&bt, NULL, bulk_writer, NULL);
+            pthread_detach(bt);
+        }
         CHECK(echo_ms < 25000, "echo jauh sebelum deadline");
     }
     fprintf(stderr, "queries=%ld responses=%ld big=%ld\n",

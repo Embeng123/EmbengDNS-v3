@@ -80,6 +80,9 @@ void dnstt_enet_set_batch_output(dnstt_enet_session *s,
 int dnstt_enet_flush_queued(dnstt_enet_session *s, int consume_token);
 /* Gerbang poll kosong client: 1 = boleh kirim poll sekarang. */
 int dnstt_enet_pace_poll(dnstt_enet_session *s);
+/* QPS pacer bersama client saat ini (0 di server). */
+double dnstt_enet_pace_qps(dnstt_enet_session *s);
+double dnstt_enet_pace_rtt_ewma(dnstt_enet_session *s);
 /* Lapor hasil query: rtt_ms >=0 dibalas, -1 hilang. */
 void dnstt_enet_pace_result(dnstt_enet_session *s, int rtt_ms);
 uint32_t dnstt_now_ms(void);
