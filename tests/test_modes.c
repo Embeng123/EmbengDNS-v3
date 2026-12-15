@@ -126,7 +126,7 @@ static void test_dnskey_mode(void) {
 
 static void test_svcb_https_mode(void) {
     printf("Mode 64/65 (SVCB/HTTPS, priority + nama base32):\n");
-    for (int m = 0; m < 2; m++) {
+    for (int m = 0; m < 4; m++) {
         uint16_t qt = m == 0 ? 64 : 65;
         dnstt_mode mode = m == 0 ? DNSTT_MODE_SVCB : DNSTT_MODE_HTTPS;
         uint8_t stream[4] = { 0, 2, 's', 'v' };
@@ -447,6 +447,72 @@ static void test_px_mode(void) {
     CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "px") && !strcmp(got[1], "ok"), "2 paket dari PX");
 }
 
+
+static void test_mx_srv_light(void) {
+    printf("Mode 15/33 bentuk ringan (tanpa suffix, pref=nomor):\n");
+    /* kapasitas harus mengalahkan AAAA 585/2040 */
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_MX, 1400) > 585 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_SRV, 1400) > 585 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_PTR, 1400) > 585 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1400) > 1000 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_MX, 4096) > 2040 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_SRV, 4096) > 2040 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_PTR, 4096) > 2040 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 4096) > 3500,
+          "kapasitas MX/SRV/PTR/NAPTR > AAAA @1400 dan @4096");
+    static uint8_t payload[1000];
+    for (int i = 0; i < 1000; i++) payload[i] = (uint8_t)(i * 37 + 11);
+    dnstt_mode modes[4] = { DNSTT_MODE_MX, DNSTT_MODE_SRV, DNSTT_MODE_PTR, DNSTT_MODE_NAPTR };
+    for (int m = 0; m < 4; m++) {
+        dnstt_query_info qi; memset(&qi, 0, sizeof qi);
+        /* question: x.t.example.com + qtype/qclass */
+        size_t o = 0;
+        const char *qn = "x.t.example.com";
+        const char *pp = qn;
+        while (*pp) { const char *dot = strchr(pp, '.');
+            size_t l = dot ? (size_t)(dot - pp) : strlen(pp);
+            qi.question[o++] = (uint8_t)l; memcpy(qi.question + o, pp, l); o += l;
+            if (!dot) break; pp = dot + 1; }
+        qi.question[o++] = 0;
+        qi.qname_wire_len = o; qi.domain_wire_off = 2;
+        qi.question[o++] = 0; qi.question[o++] = (uint8_t)modes[m];
+        qi.question[o++] = 0; qi.question[o++] = 1;
+        qi.question_len = o; qi.qclass = 1; qi.has_opt = 1; qi.id = 0x1234;
+        static uint8_t w[8192];
+        int wl = dnstt_server_build_response(&qi, modes[m], payload, 1000, w, sizeof w);
+        static uint8_t out[4096];
+        int ol = wl > 0 ? dnstt_extract_downstream(w, (size_t)wl, "t.example.com",
+                                                    modes[m], out, sizeof out) : -1;
+        CHECK(ol == 1000 && memcmp(out, payload, 1000) == 0,
+              m == 0 ? "MX ringan round-trip 1000 byte" :
+              m == 1 ? "SRV ringan round-trip 1000 byte" :
+              m == 2 ? "PTR ringan round-trip 1000 byte" :
+                       "NAPTR ringan round-trip 1000 byte");
+        /* randomisasi case 0x20: huruf label dibalik case-nya */
+        /* hanya byte label nama yang diacak case-nya resolver;
+         * field numerik (pref/weight/port) tidak disentuh */
+        {
+            size_t p2 = 12 + qi.question_len;
+            int an = (w[6] << 8) | w[7];
+            for (int i = 0; i < an; i++) {
+                size_t rdlen = ((size_t)w[p2 + 10] << 8) | w[p2 + 11];
+                size_t q = p2 + 12 + (modes[m] == DNSTT_MODE_MX ? 2 : modes[m] == DNSTT_MODE_SRV ? 6 : 0);
+                while (w[q]) { for (int j = 1; j <= w[q]; j++)
+                    if (w[q + j] >= 'a' && w[q + j] <= 'z') w[q + j] -= 32;
+                    q += 1 + w[q]; }
+                p2 += 12 + rdlen;
+            }
+        }
+        if (modes[m] == DNSTT_MODE_NAPTR) continue; /* string mentah: case bukan urusan resolver */
+        ol = dnstt_extract_downstream(w, (size_t)wl, "t.example.com",
+                                      modes[m], out, sizeof out);
+        CHECK(ol == 1000 && memcmp(out, payload, 1000) == 0,
+              m == 0 ? "MX selamat case-randomisasi" :
+              m == 1 ? "SRV selamat case-randomisasi" :
+                       "PTR selamat case-randomisasi");
+    }
+}
+
 int main(void) {
     test_a_mode();
     test_aaaa_mode();
@@ -466,6 +532,7 @@ int main(void) {
     test_minfo_mode();
     test_srv_mode();
     test_px_mode();
+    test_mx_srv_light();
     printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
     return failures != 0;
 }

@@ -60,6 +60,11 @@ void dnstt_enet_session_free(dnstt_enet_session *s);
 void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans);
 /* Pacer: pengali plafon QPS (flag -w 1/2/4, global proses). */
 int dnstt_enet_set_pace_mult(int mult);
+/* Jumlah tunnel client (1-7): menskalakan plafon pacer bersama. */
+int dnstt_enet_set_tunnel_count(int n);
+/* Byte payload downstream per respons DNS mode+EDNS saat ini;
+ * dipakai menghitung window ENet (BDP). */
+void dnstt_enet_set_response_budget(dnstt_enet_session *s, int bytes);
 /* 1 = peer ENet sudah terhubung (handshake selesai). */
 int dnstt_enet_is_connected(dnstt_enet_session *s);
 /* Pasang output batch client. max_unit_bytes = anggaran total

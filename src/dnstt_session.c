@@ -8,6 +8,7 @@
 #include <string.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <poll.h>
 #include <unistd.h>
@@ -43,6 +44,7 @@ struct dnstt_session {
     int max_in_flight;           /* tertinggi yang tercatat (buat test) */
     uint32_t sent_win;           /* kiriman dalam jendela hitung loss */
     uint32_t loss_win_lost;      /* kueri kedaluwarsa dalam jendela hitung loss */
+    int in_flight_clean_streak;  /* jendela bersih beruntun (gerbang cap >128) */
     uint32_t window_eval_count;  /* jumlah evaluasi jendela (sent_win >= 100);
                                   * telemetri heartbeat — naik tiap kali
                                   * in_flight_window_check benar-benar
@@ -54,10 +56,9 @@ struct dnstt_session {
      * DNSTT_IN_FLIGHT_STALE_MS dan menghitungnya hilang. Bounded 256
      * entri — in_flight <= 128, jadi tidak pernah penuh. Semua operasi
      * di bawah send_mu; panjang ring == in_flight (invarian). */
-#define DNSTT_LOSS_RING 256
-    uint32_t loss_ring[DNSTT_LOSS_RING];
-    int loss_ring_head;          /* indeks entri tertua */
-    int loss_ring_len;           /* jumlah entri */
+#define DNSTT_LOSS_RING 512
+    struct { uint16_t id; uint32_t sent_ms; } loss_ring[DNSTT_LOSS_RING];
+    int loss_ring_len;           /* jumlah entri; array rapat urut kirim */
     uint32_t responses;          /* jawaban DNS yang masuk sejak sesi dibuat */
     /* EDNS 4096 + fallback. edns_size = ukuran OPT yang diiklankan
      * (default 4096). Turun ke 1400 hanya bila probe membuktikan
@@ -93,6 +94,13 @@ struct dnstt_session {
      * Hanya recv_main yang menyentuhnya. */
     uint8_t dgram_hold[8192];
     size_t dgram_hold_len;
+    /* Buffer kerja downstream datagram PER SESI. Dulu static
+     * bersama: tiap tunnel punya recv_main sendiri, jadi dua sesi
+     * bisa saling menimpa plaintext/reassembly/combined. */
+    uint8_t dgram_pt[DNSTT_DGRAM_MAX_PLAINTEXT];
+    uint8_t dgram_out[DNSTT_DGRAM_MAX_PLAINTEXT + 6];
+    uint8_t dgram_dg[DNSTT_DGRAM_MAX_PLAINTEXT + 6];
+    uint8_t dgram_combined[16384];
     /* Pompa datagram (satu thread per sesi). */
     pthread_t dgram_thread;
     int dgram_started;
@@ -186,7 +194,10 @@ struct dnstt_session {
  * paling sering tiap DNSTT_SIGNAL_MS — cukup segar untuk fail-fast
  * dan cek terowongan, tanpa membanjiri pipa log. */
 #define DNSTT_SIGNAL_MS 5000
-#define DNSTT_MAX_IN_FLIGHT 128      /* plafon query berjalan */
+#define DNSTT_MAX_IN_FLIGHT 256      /* plafon query berjalan per sesi;
+                                      * awal 128, naik hanya sesudah
+                                      * jendela loss bersih berulang */
+#define DNSTT_IN_FLIGHT_INIT 128
 /* Lantai cap 16 (perbaikan #2, 2026-12-11): cap tidak boleh ciut di
  * bawah 16 — 16 pernah jadi nilai cap yang jalan (riwayat
  * "16 -> 64"). Dijepit di AKHIR tiap evaluasi jendela, jadi sesudah
@@ -209,6 +220,7 @@ struct dnstt_session {
  * 09 Des) -> 128 (eksperimen ini). */
 #define DNSTT_LOSS_WINDOW 100        /* kiriman per jendela hitung loss */
 #define DNSTT_IN_FLIGHT_STALE_MS 2000 /* query tak dijawab selama ini = hilang */
+static void session_update_response_budget(dnstt_session *s);
 static void sys_rng(uint8_t *buf, size_t n) {
     FILE *f = fopen("/dev/urandom", "rb");
     if (f) { size_t r = fread(buf, 1, n, f); fclose(f); if (r == n) return; }
@@ -220,18 +232,32 @@ static void sys_rng(uint8_t *buf, size_t n) {
 static uint32_t rand_u32(void) { uint8_t b[4]; sys_rng(b, 4); return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24); }
 /* Ring stempel kirim: dorong saat kirim berhasil, keluarkan entri
  * tertua saat jawaban masuk. Panggil dengan send_mu terkunci. */
-static void loss_ring_push(dnstt_session *s, uint32_t now_ms) {
-    /* in_flight <= 128 < 256: tidak pernah penuh; cek defensif supaya
-     * ring tidak menimpa entri lama bila invarian suatu saat pecah. */
+static void loss_ring_push(dnstt_session *s, uint16_t id, uint32_t now_ms) {
     if (s->loss_ring_len >= DNSTT_LOSS_RING) return;
-    int idx = (s->loss_ring_head + s->loss_ring_len) % DNSTT_LOSS_RING;
-    s->loss_ring[idx] = now_ms;
+    s->loss_ring[s->loss_ring_len].id = id;
+    s->loss_ring[s->loss_ring_len].sent_ms = now_ms;
     s->loss_ring_len++;
 }
-static void loss_ring_pop_oldest(dnstt_session *s) {
-    if (s->loss_ring_len <= 0) return;
-    s->loss_ring_head = (s->loss_ring_head + 1) % DNSTT_LOSS_RING;
+static void loss_ring_remove(dnstt_session *s, int idx) {
+    if (idx < 0 || idx >= s->loss_ring_len) return;
+    memmove(&s->loss_ring[idx], &s->loss_ring[idx + 1],
+            (size_t)(s->loss_ring_len - idx - 1) * sizeof s->loss_ring[0]);
     s->loss_ring_len--;
+}
+/* Cocokkan respons dengan query-nya lewat DNS ID. Return RTT ms
+ * atau -1 bila tidak ada entri (duplikat/telat sesudah kedaluwarsa/
+ * bukan query kita): respons seperti itu TIDAK boleh mengurangi
+ * in_flight, mengeluarkan entri loss tertua, atau mengumpan RTT
+ * palsu ke pacer. Panggil dengan send_mu terkunci. */
+static int loss_ring_match(dnstt_session *s, uint16_t id, uint32_t now_ms) {
+    for (int i = 0; i < s->loss_ring_len; i++) {
+        if (s->loss_ring[i].id == id) {
+            uint32_t sent = s->loss_ring[i].sent_ms;
+            loss_ring_remove(s, i);
+            return (int)(now_ms - sent);
+        }
+    }
+    return -1;
 }
 /* Evaluasi jendela loss; panggil dengan send_mu terkunci.
  * LOSS DIUKUR DARI KEDALUWARSA PER-KUERI (2026-12-11, perbaikan #2):
@@ -263,8 +289,22 @@ static void in_flight_window_check(dnstt_session *s) {
      * loss reda jadi lebih lambat — diterima, stabil > cepat-sesaat. */
     if (lost * 20 > (int)s->sent_win) {   /* >5% tidak terjawab: ciutkan */
         s->in_flight_cap /= 2;
+        s->in_flight_clean_streak = 0;
     } else if (lost * 50 < (int)s->sent_win && s->in_flight_cap < DNSTT_MAX_IN_FLIGHT) {
-        s->in_flight_cap += 1;                /* loss <2%: pulihkan */
+        /* Loss <2%: pulih +1. Di atas 128 (plafon lama yang
+         * terbukti stabil di by.U) naik hanya sesudah 8 jendela
+         * bersih beruntun: jalur yang benar-benar sanggup laju
+         * tinggi membuktikannya dulu, resolver sempit tidak
+         * dibanjiri cap besar. */
+        s->in_flight_clean_streak++;
+        if (s->in_flight_cap < DNSTT_IN_FLIGHT_INIT ||
+            s->in_flight_clean_streak >= 8) {
+            s->in_flight_cap += 1;
+            if (s->in_flight_cap > DNSTT_IN_FLIGHT_INIT)
+                s->in_flight_clean_streak = 0;
+        }
+    } else {
+        s->in_flight_clean_streak = 0;
     }
     /* Jepit akhir tiap evaluasi: lantai 16 (pengganti clamp lama
      * "cap < 1 -> 1" di cabang ciut) + plafon 128. */
@@ -341,7 +381,8 @@ static int session_send_packets(dnstt_session *s, const uint8_t *const *pkts,
         pthread_mutex_unlock(&s->send_mu);
         return -1;
     }
-    int w = dnstt_build_query_wire_typed_edns(++s->dns_id, qname, dnstt_mode_qtype(s->mode), s->edns_size, wire, sizeof wire);
+    uint16_t qid = ++s->dns_id;
+    int w = dnstt_build_query_wire_typed_edns(qid, qname, dnstt_mode_qtype(s->mode), s->edns_size, wire, sizeof wire);
     int rc = -1;
     if (w > 0) {
         rc = s->tp.send_wire(s->tp.ctx, wire, (size_t)w);
@@ -350,7 +391,7 @@ static int session_send_packets(dnstt_session *s, const uint8_t *const *pkts,
             s->in_flight++;
             if (s->in_flight > s->max_in_flight) s->max_in_flight = s->in_flight;
             s->sent_win++;
-            loss_ring_push(s, s->last_send_ms);
+            loss_ring_push(s, qid, s->last_send_ms);
             in_flight_window_check(s);
         }
     }
@@ -390,7 +431,7 @@ static int send_dgram_query_locked(dnstt_session *s, const uint8_t *frag, size_t
     s->in_flight++;
     if (s->in_flight > s->max_in_flight) s->max_in_flight = s->in_flight;
     s->sent_win++;
-    loss_ring_push(s, s->last_send_ms);
+    loss_ring_push(s, id, s->last_send_ms);
     in_flight_window_check(s);
     int slot = s->dgram_ring_next;
     s->dgram_ring[slot].id = id;
@@ -679,17 +720,15 @@ static void dgram_fb_note_relay_reply(dnstt_session *s,
 static int dgram_handle_fragment(dnstt_session *s, const uint8_t *frag, size_t frag_len) {
     if (!s->dgram_ready || !s->dgram_down || !frag) return 0;
     if (dnstt_dgram_is_poll(frag, frag_len)) return 0; /* poll tidak masuk reassembly */
-    /* Plaintext satu fragmen downstream <= 16384; buffer statis aman
-     * karena hanya recv_main yang memanggil fungsi ini. */
-    static uint8_t pt[DNSTT_DGRAM_MAX_PLAINTEXT];
+    uint8_t *pt = s->dgram_pt; /* per sesi, bukan static bersama */
     uint32_t id = 0;
     uint8_t fi = 0, ft = 0, ip[4] = {0, 0, 0, 0};
     uint16_t pp = 0, ap = 0;
     long plen = dnstt_dgram_decrypt(s->dgram_down, frag, frag_len, &id, &fi, &ft,
-                                    ip, &pp, &ap, pt, sizeof pt);
+                                    ip, &pp, &ap, pt, DNSTT_DGRAM_MAX_PLAINTEXT);
     if (plen < 0 || ft == 0) return 0;
     uint32_t now = dnstt_now_ms();
-    static uint8_t out[DNSTT_DGRAM_MAX_PLAINTEXT + 6];
+    uint8_t *out = s->dgram_out;
     uint8_t rip[4];
     uint16_t rpp = 0, rap = 0;
     size_t olen = 0;
@@ -700,7 +739,7 @@ static int dgram_handle_fragment(dnstt_session *s, const uint8_t *frag, size_t f
     dnstt_dgram_reasm_sweep(s->dgram_reasm, now);
     int rc = dnstt_dgram_reasm_feed(s->dgram_reasm, id, fi, ft, ip, pp, ap,
                                     pt, (size_t)plen, now,
-                                    out + 6, sizeof out - 6,
+                                    out + 6, DNSTT_DGRAM_MAX_PLAINTEXT,
                                     rip, &rpp, &rap, &olen);
     if (rc == 1) {
         have_sender = dnstt_dgram_peer_map_get(&s->dgram_peers, rip, rpp, rap, &sender) == 0;
@@ -723,8 +762,8 @@ static int dgram_handle_fragment(dnstt_session *s, const uint8_t *frag, size_t f
     /* Bangun datagram aplikasi [IP sumber][port sumber][payload]
      * (format 18081, sama seperti relay) lalu kirim ke pengirim.
      * Payload reassembly ada di out+6; bangun ke buffer terpisah. */
-    static uint8_t dg[DNSTT_DGRAM_MAX_PLAINTEXT + 6];
-    long n = dnstt_udp_app_build(rip, rpp, out + 6, olen, dg, sizeof dg);
+    uint8_t *dg = s->dgram_dg;
+    long n = dnstt_udp_app_build(rip, rpp, out + 6, olen, dg, DNSTT_DGRAM_MAX_PLAINTEXT + 6);
     if (n < 0) return 1; /* fragmen tetap terdekripsi + masuk reassembly */
     if (s->dgram_io.send)
         s->dgram_io.send(s->dgram_io.ctx, &sender, dg, (size_t)n);
@@ -741,11 +780,12 @@ static int dgram_handle_fragment(dnstt_session *s, const uint8_t *frag, size_t f
  * (0 bila respons hanya berisi bantalan / tanpa fragmen utuh). */
 static int dgram_scan_downstream(dnstt_session *s, const uint8_t *payload, size_t plen) {
     if (!s->dgram_ready || !payload) return 0;
-    /* Gabung sisa tahan + payload baru (keduanya <= 8192). */
-    static uint8_t combined[16384];
+    /* Gabung sisa tahan + payload baru (keduanya <= 8192).
+     * Buffer per sesi: recv_main tiap tunnel berjalan sendiri. */
+    uint8_t *combined = s->dgram_combined;
     size_t hold = s->dgram_hold_len;
     if (hold > sizeof s->dgram_hold) hold = 0;
-    if (hold + plen > sizeof combined) { /* tahan terlalu besar: buang, mulai baru */
+    if (hold + plen > 16384) { /* tahan terlalu besar: buang, mulai baru */
         hold = 0;
         s->dgram_hold_len = 0;
     }
@@ -758,7 +798,7 @@ static int dgram_scan_downstream(dnstt_session *s, const uint8_t *payload, size_
         while (avail - off >= 2) {
             size_t n = ((size_t)combined[off] << 8) | combined[off + 1];
             if (n == 0) { off += 2; continue; } /* bantalan nol: lewati */
-            if (n > sizeof combined) break;      /* panjang rusak: buang sisa */
+            if (n > 16384) break;      /* panjang rusak: buang sisa */
             if (avail - off - 2 < n) break;      /* unit terpotong: tahan */
             fed += dgram_handle_fragment(s, combined + off + 2, n);
             off += 2 + n;
@@ -775,7 +815,7 @@ static int dgram_scan_downstream(dnstt_session *s, const uint8_t *payload, size_
             off = m;
             if (avail - off < DNSTT_DGRAM_HDR_LEN) break; /* header terpotong: tahan */
             size_t total = ((size_t)combined[off + 2] << 8) | combined[off + 3];
-            if (total < DNSTT_DGRAM_HDR_LEN + DNSTT_DGRAM_TAG_LEN || total > sizeof combined) {
+            if (total < DNSTT_DGRAM_HDR_LEN + DNSTT_DGRAM_TAG_LEN || total > 16384) {
                 off += 2; /* magic palsu / panjang rusak: geser, cari lagi */
                 continue;
             }
@@ -828,6 +868,7 @@ static void *recv_main(void *arg) {
             last_summary_ms = now;
         }
         if (n <= 0) continue;
+        if (n < 2) { rx_extract_fail++; continue; } /* tidak ada DNS ID */
         rx_total++;
         if (!h_signal_sent || (int32_t)(now - last_h_signal_ms) >= DNSTT_SIGNAL_MS) {
             fputs(".h\n", stderr);
@@ -845,10 +886,13 @@ static void *recv_main(void *arg) {
          * keluarkan entri stempel kirim TERTUA (FIFO — jawaban
          * dihitung per urutan kirim). */
         pthread_mutex_lock(&s->send_mu);
-        if (s->in_flight > 0) s->in_flight--;
-        uint32_t pace_rtt = s->loss_ring_len > 0
-            ? now - s->loss_ring[s->loss_ring_head] : 0;
-        loss_ring_pop_oldest(s);
+        /* Cocokkan DNS ID: duplikat/telat tidak mengurangi
+         * in_flight dan tidak mengumpan RTT. Payload tetap
+         * diproses di bawah (data telat yang sah tidak dibuang;
+         * replay ditolak lapisan PSK/reassembler). */
+        int matched_rtt = loss_ring_match(s, rx_id, now);
+        uint32_t pace_rtt = matched_rtt >= 0 ? (uint32_t)(matched_rtt > 0 ? matched_rtt : 1) : 0;
+        if (matched_rtt >= 0 && s->in_flight > 0) s->in_flight--;
         s->responses++;
         for (int i = 0; i < DNSTT_DGRAM_RING; i++) {
             if (s->dgram_ring[i].used && s->dgram_ring[i].id == rx_id) {
@@ -967,6 +1011,7 @@ static void *poll_main(void *arg) {
             if (dnstt_edns_should_fallback(s->edns_size, s->edns_got_valid,
                                            s->edns_probe_start_ms, now, probe_ms)) {
                 s->edns_size = DNSTT_EDNS_FALLBACK;
+                session_update_response_budget(s);
                 fputs(".\n", stderr);
             }
         }
@@ -981,8 +1026,8 @@ static void *poll_main(void *arg) {
         int expired = 0;
         pthread_mutex_lock(&s->send_mu);
         while (s->loss_ring_len > 0 &&
-               (int32_t)(now - s->loss_ring[s->loss_ring_head]) > DNSTT_IN_FLIGHT_STALE_MS) {
-            loss_ring_pop_oldest(s);
+               (int32_t)(now - s->loss_ring[0].sent_ms) > DNSTT_IN_FLIGHT_STALE_MS) {
+            loss_ring_remove(s, 0);
             s->loss_win_lost++;
             expired++;
             if (s->in_flight > 0) s->in_flight--;
@@ -1017,10 +1062,33 @@ static void *poll_main(void *arg) {
              * Bendera poll_now TIDAK dibersihkan bila terlalu
              * rapat: extra poll berikutnya hanya tertunda sampai
              * 40 ms, bukan hilang. Poll timer tetap digerbang. */
-            /* Bila ada paket antre, poll ini membawa paket itu
-             * (batch) — jangan buang query untuk poll kosong. */
-            if (dnstt_enet_flush_queued(s->ks, 0) == 0)
+            /* Extra poll kini memakai token pacer BERSAMA dulu
+             * (akuntansi agregat semua tunnel). Bila token habis,
+             * lantai agregat 25/detik untuk semua tunnel menjaga
+             * pickup downstream tetap hidup tanpa banjir tak
+             * terpacer per tunnel. Bila ada paket antre, poll ini
+             * membawa paket itu — jangan buang query kosong. */
+            /* Pipeline awal (in-flight < 8): extra poll adalah
+             * pengganti query yang baru dijawab (self-clocking),
+             * bukan laju baru; menggerbangnya dengan token membuat
+             * pipeline tidak pernah terbentuk sebelum AIMD naik
+             * (regresi e2e: in-flight maks 3). Di atas 8, token
+             * bersama yang mengatur. */
+            pthread_mutex_lock(&s->send_mu);
+            int shallow = s->in_flight < 8;
+            pthread_mutex_unlock(&s->send_mu);
+            int fr = dnstt_enet_flush_queued(s->ks, shallow ? 0 : 1);
+            if (fr == 0 && (shallow || dnstt_enet_pace_poll(s->ks)))
                 session_send_packet(s, NULL, 0);
+            else if (fr != 1) {
+                static _Atomic uint32_t last_floor_ms;
+                uint32_t prev = atomic_load(&last_floor_ms);
+                if (now - prev >= EXTRA_POLL_MIN_MS &&
+                    atomic_compare_exchange_strong(&last_floor_ms, &prev, now)) {
+                    if (dnstt_enet_flush_queued(s->ks, 0) == 0)
+                        session_send_packet(s, NULL, 0);
+                }
+            }
             delay = POLL_INIT_MS; next_poll = now + delay;
         } else if (!s->poll_now && (int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
             /* Poll sebelum terhubung bebas pacer: jawaban
@@ -1032,9 +1100,17 @@ static void *poll_main(void *arg) {
             if (!dnstt_enet_is_connected(s->ks)) {
                 if (dnstt_enet_flush_queued(s->ks, 0) == 0)
                     session_send_packet(s, NULL, 0);
-            } else if (dnstt_enet_flush_queued(s->ks, 1) == 0 &&
-                       dnstt_enet_pace_poll(s->ks)) {
-                session_send_packet(s, NULL, 0);
+            } else if (dnstt_enet_flush_queued(s->ks, 1) == 0) {
+                /* Cek headroom in-flight SEBELUM memakan token:
+                 * token yang terpotong untuk poll yang lalu
+                 * ditolak gerbang in-flight adalah budget terbuang
+                 * tepat sebelum data tiba. */
+                pthread_mutex_lock(&s->send_mu);
+                int headroom = s->in_flight <
+                    dnstt_enet_in_flight_limit(s->in_flight_cap);
+                pthread_mutex_unlock(&s->send_mu);
+                if (headroom && dnstt_enet_pace_poll(s->ks))
+                    session_send_packet(s, NULL, 0);
             }
             delay = delay * 2 > POLL_MAX_MS ? POLL_MAX_MS : delay * 2;
             next_poll = dnstt_now_ms() + delay;
@@ -1647,7 +1723,7 @@ static void *relay_reply_main(void *arg) {
             continue;
         }
         static __thread uint8_t dg[6 + DNSTT_UDP_RELAY_MAX_PAYLOAD];
-        long n = dnstt_udp_app_build(ip, port, payload, plen, dg, sizeof dg);
+        long n = dnstt_udp_app_build(ip, port, payload, plen, dg, DNSTT_DGRAM_MAX_PLAINTEXT + 6);
         if (n < 0) continue;
         if (s->dgram_io.send)
             s->dgram_io.send(s->dgram_io.ctx, &sender, dg, (size_t)n);
@@ -1673,10 +1749,16 @@ int dnstt_session_relay_alive(dnstt_session *s) {
     if (!s || !s->relay_started) return 0;
     return !s->relay_dead;
 }
+static void session_update_response_budget(dnstt_session *s) {
+    if (!s || !s->ks) return;
+    int cap = dnstt_server_mode_capacity(s->mode, s->edns_size);
+    if (cap > 0) dnstt_enet_set_response_budget(s->ks, cap);
+}
 void dnstt_session_set_mode(dnstt_session *s, dnstt_mode mode) {
     if (!s) return;
     s->mode = mode;
     session_update_batch_budget(s);
+    session_update_response_budget(s);
 }
 
 int dnstt_edns_should_fallback(int edns_size, int got_valid,
@@ -1691,6 +1773,7 @@ void dnstt_session_set_edns(dnstt_session *s, int edns_size) {
     s->edns_size = dnstt_edns_clamp(edns_size);
     s->edns_probe_start_ms = dnstt_now_ms();   /* mulai hitung probe dari sini */
     pthread_mutex_unlock(&s->send_mu);
+    session_update_response_budget(s);
 }
 int dnstt_session_edns(dnstt_session *s) {
     if (!s) return DNSTT_EDNS_FALLBACK;
@@ -1728,13 +1811,14 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     s->ks = dnstt_enet_new(rand_u32(), mtu, 0, enet_output, s);
     if (!s->ks) { free(s); return NULL; }
     session_update_batch_budget(s);
-    s->in_flight_cap = DNSTT_MAX_IN_FLIGHT;
+    s->in_flight_cap = DNSTT_IN_FLIGHT_INIT;
     s->last_send_ms = dnstt_now_ms();
     /* EDNS default 4096; fallback ke 1400 menurut probe dua
      * tingkat di poll_main. */
     s->edns_size = DNSTT_EDNS_DEFAULT;
     s->edns_got_valid = 0;
     s->edns_probe_start_ms = dnstt_now_ms();
+    session_update_response_budget(s);
     if (pthread_create(&s->recv_thread, NULL, recv_main, s) != 0) { dnstt_session_free(s); return NULL; }
     s->recv_started = 1;
     if (pthread_create(&s->poll_thread, NULL, poll_main, s) != 0) { dnstt_session_free(s); return NULL; }

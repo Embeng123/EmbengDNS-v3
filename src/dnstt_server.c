@@ -20,7 +20,7 @@
 
 #define IDLE_TIMEOUT_MS (2 * 60 * 1000)   /* enet idleTimeout Go */
 #define SESSION_TIMEOUT_MS (2 * IDLE_TIMEOUT_MS) /* QueuePacketConn: idleTimeout*2 */
-#define MAX_RESPONSE_DELAY_MS 150         /* maxResponseDelay Go = 1000.
+#define MAX_RESPONSE_DELAY_MS 50         /* maxResponseDelay Go = 1000.
                                            * Dipangkas (tuning 2026-12-06): client kita
                                            * kini polling idle <=1,5 dtk (bukan 10 dtk
                                            * ala Go), jadi menahan response 1 detik
@@ -69,7 +69,7 @@
                                            * fragmen (5 byte plaintext/fragmen) —
                                            * plafon 128 akan membuang separuhnya
                                            * sebelum sempat terkirim. */
-#define RECORD_QUEUE_MAX 384              /* query menunggu respons (jitter
+#define RECORD_QUEUE_MAX 2048              /* query menunggu respons (jitter
                                            * fix 2026-12-15, dulu 100): client
                                            * 2 terowongan x cap in-flight 128
                                            * = 256 query sah bisa berjalan
@@ -108,6 +108,10 @@
                                            * 4 per CID tidak pernah menyentuh
                                            * terowongan sah, hanya menahan
                                            * tumpukan zombie satu CID. */
+#define MAX_SESSIONS_TOTAL 128           /* cap global sesi server */
+#define MAX_UNAUTH_SESSIONS 32           /* cap sesi belum handshake:
+                                           * paket sampah tidak boleh
+                                           * memaksa alokasi tanpa batas */
 
 static void srv_log(const char *fmt, ...) {
     char buf[512];
@@ -152,11 +156,12 @@ static int mode_capacity_cached(dnstt_mode mode, int limit) {
 }
 
 /* ---------- antrean downstream per ClientID ---------- */
-typedef struct pkt_node { uint8_t *data; size_t len; struct pkt_node *next; } pkt_node;
+typedef struct pkt_node { uint8_t *data; size_t len; uint32_t queued_ms; struct pkt_node *next; } pkt_node;
 typedef struct cid_queue {
     uint8_t cid[8];
     pkt_node *head, *tail; int count;
     uint8_t *stash; size_t stash_len;         /* 1 paket (ala Stash Go) */
+    uint32_t stash_ms;
     struct cid_queue *next;
 } cid_queue;
 
@@ -212,6 +217,10 @@ typedef struct srv_session {
     uint8_t dgram_key[32];
     int dgram_ready;
     dnstt_dgram_cipher *dgram_up, *dgram_down;
+    pthread_mutex_t dgram_cipher_mu; /* swap cipher re-key vs pakai */
+    pthread_mutex_t dgram_mu;        /* peer map + reassembler sesi ini;
+                                      * urutan kunci tab_mu -> dgram_mu
+                                      * -> dgram_cipher_mu */
     dnstt_dgram_reasm *dgram_reasm;  /* NULL sampai query datagram pertama */
     uint32_t dgram_next_id;          /* counter dgram_id balasan downstream */
     dnstt_udp_transport *dgram_tp;   /* NULL sampai query datagram pertama */
@@ -336,7 +345,8 @@ static int queue_push(dnstt_server *sv, const uint8_t cid[8], const uint8_t *pkt
         pkt_node *n = malloc(sizeof *n);
         if (n) {
             n->data = malloc(len ? len : 1);
-            if (n->data) { memcpy(n->data, pkt, len); n->len = len; n->next = NULL;
+            if (n->data) { memcpy(n->data, pkt, len); n->len = len;
+                n->queued_ms = dnstt_now_ms(); n->next = NULL;
                 if (q->tail) q->tail->next = n; else q->head = n;
                 q->tail = n; q->count++; rc = 0;
             } else free(n);
@@ -357,6 +367,34 @@ static pkt_node *queue_pop(dnstt_server *sv, const uint8_t cid[8]) {
     }
     pthread_mutex_unlock(&sv->dq_mu);
     return n;
+}
+/* Kembalikan paket ENet yang dilewati send_record (tidak muat di
+ * sisa budget, paket lebih kecil di belakangnya dikemas duluan)
+ * ke kepala antrean dengan urutan asal. Cermin
+ * dgram_queue_requeue_front: tanpa ini satu paket besar jadi
+ * head-of-line blocking untuk semua paket di belakangnya. */
+static void queue_requeue_front(dnstt_server *sv, const uint8_t cid[8],
+                                uint8_t **pkts, size_t *lens,
+                                uint32_t *queued_mss, int n) {
+    if (n <= 0) return;
+    pthread_mutex_lock(&sv->dq_mu);
+    cid_queue *q = queue_for(sv, cid, 1);
+    int first = 0;
+    if (q && !q->stash) {
+        q->stash = pkts[0]; q->stash_len = lens[0];
+        q->stash_ms = queued_mss[0] ? queued_mss[0] : dnstt_now_ms();
+        first = 1;
+    }
+    for (int i = n - 1; i >= first; i--) {
+        pkt_node *node = q ? malloc(sizeof *node) : NULL;
+        if (!node) { free(pkts[i]); continue; }
+        node->data = pkts[i]; node->len = lens[i];
+        node->queued_ms = queued_mss[i] ? queued_mss[i] : dnstt_now_ms();
+        node->next = q->head; q->head = node;
+        if (!q->tail) q->tail = node;
+        q->count++;
+    }
+    pthread_mutex_unlock(&sv->dq_mu);
 }
 static int enet_output(const uint8_t *pkt, size_t len, void *user) {
     enet_out_ctx *kc = user;
@@ -730,9 +768,9 @@ static void *dgram_recv_main(void *arg) {
                                     buf, DNSTT_DGRAM_MAX_PLAINTEXT, &n, 200);
         if (rc < 0) break;    /* transport ditutup / error: berhenti */
         if (rc == 0) {        /* timeout: sweep peta peer berkala */
-            pthread_mutex_lock(&sv->tab_mu);
+            pthread_mutex_lock(&ss->dgram_mu);
             dnstt_dgram_peer_map_sweep(&ss->dgram_peers, dnstt_now_ms());
-            pthread_mutex_unlock(&sv->tab_mu);
+            pthread_mutex_unlock(&ss->dgram_mu);
             continue;
         }
         __atomic_add_fetch(&ss->dgram_down_rx, 1, __ATOMIC_RELAXED);
@@ -741,7 +779,7 @@ static void *dgram_recv_main(void *arg) {
          * terbaru yang menang — sama seperti relay lama) + budget
          * fragmen sesi (mode+EDNS query datagram terakhir). */
         uint16_t app_port = 0; int found = 0; size_t max_plain = 0;
-        pthread_mutex_lock(&sv->tab_mu);
+        pthread_mutex_lock(&ss->dgram_mu);
         max_plain = ss->dgram_down_plain;
         uint32_t best = 0;
         for (int i = 0; i < DNSTT_DGRAM_PEER_MAP_SIZE; i++) {
@@ -751,7 +789,7 @@ static void *dgram_recv_main(void *arg) {
             }
         }
         dnstt_dgram_peer_map_sweep(&ss->dgram_peers, dnstt_now_ms());
-        pthread_mutex_unlock(&sv->tab_mu);
+        pthread_mutex_unlock(&ss->dgram_mu);
         if (!found) {
             /* Balasan tak diminta / IP-port sumber tidak cocok peta
              * peer: buang, tapi DIHITUNG (dulu diam-diam — balasan
@@ -772,6 +810,9 @@ static void *dgram_recv_main(void *arg) {
             continue;   /* kebesaran: buang utuh */
         }
         uint32_t did = __atomic_add_fetch(&ss->dgram_next_id, 1, __ATOMIC_RELAXED) - 1;
+        /* Cipher down bisa diganti hs_key_cb saat re-key: pegang
+         * cipher_mu selama enkripsi supaya tidak use-after-free. */
+        pthread_mutex_lock(&ss->dgram_cipher_mu);
         for (size_t idx = 0; idx < total; idx++) {
             size_t off = idx * max_plain;
             size_t chunk = n - off > max_plain ? max_plain : n - off;
@@ -788,6 +829,7 @@ static void *dgram_recv_main(void *arg) {
             else
                 __atomic_add_fetch(&ss->dgram_down_dropped, 1, __ATOMIC_RELAXED);
         }
+        pthread_mutex_unlock(&ss->dgram_cipher_mu);
     }
     free(buf);
     free(frag);
@@ -880,6 +922,7 @@ static void dgram_handle_input(dnstt_server *sv, record *rec) {
     {
         if (!qmode_known) qmode = ss->mode;
         int win_min = dgram_edns_observe(ss, qlimit, now);
+        pthread_mutex_lock(&ss->dgram_mu);
         if (qmode != ss->dgram_mode || win_min != ss->dgram_plain_limit) {
             ss->dgram_mode = qmode;
             ss->dgram_limit = qlimit;
@@ -888,11 +931,20 @@ static void dgram_handle_input(dnstt_server *sv, record *rec) {
                 dnstt_dgram_max_plaintext_down_for_capacity(
                     qmode, mode_capacity_cached(qmode, win_min));
         }
+        pthread_mutex_unlock(&ss->dgram_mu);
     }
     /* State datagram dibuat malas di sini (query pertama untuk CID ini):
      * tanpa ini tidak ada soket/thread/reassembler — datagram pertama
      * tetap diproses langsung, tanpa round-trip setup tambahan. */
     if (dgram_ensure(sv, ss) != 0) { pthread_mutex_unlock(&sv->tab_mu); return; }
+    /* Lepaskan tab_mu untuk loop payload: dekripsi/reassembly/
+     * kirim UDP satu sesi tidak boleh menahan query sesi lain
+     * (jitter antar-sesi). jobs++ menahan pembebasan sesi selama
+     * kita memproses; peer map/reassembler dilindungi dgram_mu
+     * sesi ini, cipher dilindungi dgram_cipher_mu. */
+    ss->jobs++;
+    pthread_mutex_unlock(&sv->tab_mu);
+    pthread_mutex_lock(&ss->dgram_mu);
     /* Buang reassembly tak lengkap yang berumur > 5 dtk (expire bersih,
      * tanpa macet — lihat tes reassembly 1350 byte). */
     dnstt_dgram_reasm_sweep(ss->dgram_reasm, now);
@@ -911,15 +963,19 @@ static void dgram_handle_input(dnstt_server *sv, record *rec) {
         if (flen < DNSTT_DGRAM_HDR_LEN + DNSTT_DGRAM_TAG_LEN) continue;
         uint32_t did = 0; uint8_t fi = 0, ft = 0;
         uint8_t pip[4] = {0, 0, 0, 0}; uint16_t pp = 0, ap = 0;
-        long plen = dnstt_dgram_decrypt(ss->dgram_up, frag, flen, &did, &fi, &ft,
-                                        pip, &pp, &ap, plain, sizeof plain);
+        pthread_mutex_lock(&ss->dgram_cipher_mu);
+        long plen = ss->dgram_up
+            ? dnstt_dgram_decrypt(ss->dgram_up, frag, flen, &did, &fi, &ft,
+                                  pip, &pp, &ap, plain, sizeof plain)
+            : -1;
+        pthread_mutex_unlock(&ss->dgram_cipher_mu);
         if (plen < 0) continue;   /* tag salah: buang diam-diam */
         if (ft == 0) continue;    /* poll: tidak masuk reassembly */
         /* Rate-limit fragmen terdekripsi per sesi: banjir fragmen
          * yang tidak pernah lengkap tetap terpotong di sini,
          * sebelum reassembler. Poll tidak dihitung. */
         if (!dnstt_udp_rate_allow(&ss->frag_rate, 0, now)) continue;
-        ss->dgram_frag++;  /* fragmen data berhasil didekripsi */
+        __atomic_add_fetch(&ss->dgram_frag, 1, __ATOMIC_RELAXED);
         uint8_t oip[4]; uint16_t opp = 0, oap = 0; size_t olen = 0;
         int rc = dnstt_dgram_reasm_feed(ss->dgram_reasm, did, fi, ft, pip, pp, ap,
                                         plain, (size_t)plen, now,
@@ -967,8 +1023,11 @@ static void dgram_handle_input(dnstt_server *sv, record *rec) {
         dst.sin_port = htons(opp);
         dnstt_dgram_peer_map_put(&ss->dgram_peers, oip, opp, oap, &dst, now);
         if (ss->dgram_tp) ss->dgram_tp->send(ss->dgram_tp->ctx, oip, opp, dg, olen);
-        ss->dgram_sent++;  /* datagram utuh dirakit + dikirim ke tujuan */
+        __atomic_add_fetch(&ss->dgram_sent, 1, __ATOMIC_RELAXED);
     }
+    pthread_mutex_unlock(&ss->dgram_mu);
+    pthread_mutex_lock(&sv->tab_mu);
+    ss->jobs--;
     pthread_mutex_unlock(&sv->tab_mu);
 }
 
@@ -1035,6 +1094,7 @@ static void hs_key_cb(const uint8_t dk[32], void *ctx) {
         return;
     }
     pthread_mutex_lock(&c->sv->tab_mu);
+    pthread_mutex_lock(&c->ss->dgram_cipher_mu);
     if (!c->ss->dgram_ready || memcmp(c->ss->dgram_key, dk, 32) != 0) {
         /* Kunci berubah = re-handshake (sesi lawan dibuat ulang):
          * cipher lama harus diganti, kalau tidak datagram .d0.
@@ -1048,6 +1108,7 @@ static void hs_key_cb(const uint8_t dk[32], void *ctx) {
         dnstt_dgram_cipher_free(up);
         dnstt_dgram_cipher_free(down);
     }
+    pthread_mutex_unlock(&c->ss->dgram_cipher_mu);
     pthread_mutex_unlock(&c->sv->tab_mu);
 }
 static void *session_trampoline(void *arg) {
@@ -1136,6 +1197,8 @@ static void *session_trampoline(void *arg) {
      * datagram baru tidak bisa menjangkaunya. */
     dnstt_udp_rate_destroy(&ss->egress_rate);
     dnstt_udp_rate_destroy(&ss->frag_rate);
+    pthread_mutex_destroy(&ss->dgram_cipher_mu);
+    pthread_mutex_destroy(&ss->dgram_mu);
     free(ss);
     pthread_mutex_unlock(&sv->tab_mu);
     return NULL;
@@ -1189,9 +1252,46 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                 for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
                     if (s2->conv == conv && memcmp(s2->cid, rec->cid, 8) == 0) { ss = s2; break; }
                 if (!ss && !sv->dead) {
+                    /* GERBANG PRA-AUTENTIKASI: sesi baru (host ENet
+                     * + thread servis + thread sesi) hanya dibuat
+                     * untuk hello PSK yang proof-nya valid. Dulu
+                     * paket upstream apa pun yang cukup panjang
+                     * memaksa alokasi itu sebelum PSK terbukti:
+                     * banjir CID/conv acak = resource exhaustion +
+                     * sesi zombie tiap trial/reconnect. Verifikasi
+                     * di luar tab_mu (HKDF+AEAD tidak menahan
+                     * pemrosesan query lain), lalu lookup ulang. */
+                    int is_hello = plen == 7 + DNSTT_PSK_HELLO_LEN &&
+                        pkt[4] == 'H' &&
+                        ((size_t)pkt[5] | ((size_t)pkt[6] << 8)) ==
+                            DNSTT_PSK_HELLO_LEN;
+                    pthread_mutex_unlock(&sv->tab_mu);
+                    if (!is_hello ||
+                        dnstt_psk_pkt_server_verify(sv->psk, pkt + 7,
+                                                    DNSTT_PSK_HELLO_LEN) != 0)
+                        continue; /* sampah/PSK salah: diam, tanpa alokasi */
+                    pthread_mutex_lock(&sv->tab_mu);
+                    for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
+                        if (s2->conv == conv && memcmp(s2->cid, rec->cid, 8) == 0) { ss = s2; break; }
+                    if (!ss) {
+                        int total = 0, unauth = 0;
+                        for (srv_session *s2 = sv->sessions; s2; s2 = s2->next) {
+                            total++;
+                            if (!s2->hs_done) unauth++;
+                        }
+                        if (total >= MAX_SESSIONS_TOTAL ||
+                            unauth >= MAX_UNAUTH_SESSIONS) {
+                            pthread_mutex_unlock(&sv->tab_mu);
+                            continue; /* client sah mengulang hello */
+                        }
+                    }
+                }
+                if (!ss && !sv->dead) {
                     ss = calloc(1, sizeof *ss);
                     if (ss) {
                         memcpy(ss->cid, rec->cid, 8); ss->conv = conv;
+                        pthread_mutex_init(&ss->dgram_cipher_mu, NULL);
+                        pthread_mutex_init(&ss->dgram_mu, NULL);
                         dnstt_udp_rate_init(&ss->egress_rate,
                                             DNSTT_UDP_RATE_PKT_PER_SEC,
                                             DNSTT_UDP_RATE_PKT_BURST,
@@ -1242,6 +1342,12 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         if (kc) { kc->sv = sv; memcpy(kc->cid, rec->cid, 8); }
                         ss->kc = kc;
                         ss->ks = kc ? dnstt_enet_new(conv, mtu, 1, enet_output, kc) : NULL;
+                        if (ss->ks) {
+                            int lim = qi.requester_payload < 4096
+                                    ? qi.requester_payload : 4096;
+                            dnstt_enet_set_response_budget(
+                                ss->ks, mode_capacity_cached(smode, lim));
+                        }
                         if (ss->ks) {
                             ss->in_table = 1; ss->last_seen_ms = dnstt_now_ms();
                             ss->created_ms = ss->last_seen_ms;
@@ -1309,7 +1415,18 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
     /* antrekan record (buang bila penuh, persis Go) */
     rec->queued_ms = dnstt_now_ms();
     pthread_mutex_lock(&sv->rq_mu);
-    if (sv->rq_count < RECORD_QUEUE_MAX) {
+    /* Keadilan multi-pengguna: satu CID tidak boleh memenuhi
+     * seluruh antrean record dan membuat query pengguna lain
+     * dibuang. Cap per CID hanya diperiksa saat antrean sudah
+     * dalam (>256), jadi jalur normal tanpa biaya pindai. */
+    int cid_full = 0;
+    if (rec->cid_valid && sv->rq_count > 256) {
+        int same = 0;
+        for (record *r = sv->rq_head; r; r = r->next)
+            if (r->cid_valid && memcmp(r->cid, rec->cid, 8) == 0 &&
+                ++same >= 512) { cid_full = 1; break; }
+    }
+    if (!cid_full && sv->rq_count < RECORD_QUEUE_MAX) {
         if (sv->rq_tail) sv->rq_tail->next = rec; else sv->rq_head = rec;
         sv->rq_tail = rec; sv->rq_count++;
         rec = NULL;
@@ -1514,47 +1631,61 @@ static void send_record(dnstt_server *sv, record *rec) {
     } else {
     int first = 1;
     uint32_t deadline = dnstt_now_ms() + MAX_RESPONSE_DELAY_MS;
-    cid_queue *q = NULL;
+    /* Paket yang tidak muat di sisa budget DILEWATI (cermin jalur
+     * datagram): paket lebih kecil di belakangnya tetap dikemas,
+     * yang dilewati kembali ke kepala antrean urutan asal. Dulu
+     * paket pertama yang tidak muat menghentikan pengemasan
+     * (head-of-line blocking). Paket basi >10 dtk dibuang: ENet
+     * akan retransmit bila masih dibutuhkan, dan paket yang
+     * sudah ter-ACK tidak boleh mencuri budget respons segar. */
+    uint8_t *skip[65]; size_t skip_len[65]; uint32_t skip_ms[65];
+    int nskip = 0, stash_tried = 0;
     for (;;) {
-        /* Ambil satu potongan: stash dulu, lalu antrean. Satu paket KCP
-         * TIDAK PERNAH dipotong: ikcp_input membuang potongan segmen
-         * yang tidak utuh (return -2, tanpa buffer reassembly), jadi
-         * memotong stream mentah (dulu: pend mode NS) merusak segmen
-         * dan KCP kirim ulang selamanya. Paket yang tidak muat di sisa
-         * anggaran disimpan utuh (stash) untuk response berikutnya. */
-        uint8_t *pkt = NULL; size_t pkt_len = 0;
-        pthread_mutex_lock(&sv->dq_mu);
-        q = queue_for(sv, rec->cid, 0);
-        if (q && q->stash) { pkt = q->stash; pkt_len = q->stash_len; q->stash = NULL; q->stash_len = 0; }
-        pthread_mutex_unlock(&sv->dq_mu);
+        uint8_t *pkt = NULL; size_t pkt_len = 0; uint32_t pkt_ms = 0;
+        if (!stash_tried) {
+            stash_tried = 1;
+            pthread_mutex_lock(&sv->dq_mu);
+            cid_queue *q = queue_for(sv, rec->cid, 0);
+            if (q && q->stash) {
+                pkt = q->stash; pkt_len = q->stash_len; pkt_ms = q->stash_ms;
+                q->stash = NULL; q->stash_len = 0; q->stash_ms = 0;
+            }
+            pthread_mutex_unlock(&sv->dq_mu);
+        }
         if (!pkt) {
             pkt_node *n = queue_pop(sv, rec->cid);
-            if (n) { pkt = n->data; pkt_len = n->len; free(n); }
+            if (n) { pkt = n->data; pkt_len = n->len; pkt_ms = n->queued_ms; free(n); }
         }
         if (!pkt) {
             if (!first) break;
             if ((int32_t)(dnstt_now_ms() - deadline) >= 0) break;
-            if (rq_nonempty(sv)) break;         /* query baru: kirim yang ada */
+            if (rq_nonempty(sv)) break;
             struct timespec ts = { 0, 2 * 1000 * 1000 };
             nanosleep(&ts, NULL);
             continue;
         }
+        if (pkt_ms && (uint32_t)(dnstt_now_ms() - pkt_ms) > 10000) {
+            free(pkt); /* basi: ENet retransmit bila masih perlu */
+            continue;
+        }
         size_t cost = framed ? pkt_len + 2 : pkt_len;
         if ((int)(used + cost) > budget) {
-            /* Tidak muat di sisa anggaran: simpan utuh untuk response
-             * berikutnya (Stash Go). Mengirim response melebihi batas =
-             * dulu dipotong server (TC) dan isinya rusak. Bila ini
-             * paket pertama (used == 0), catat — itu satu-satunya
-             * tanda stall downstream: paket tidak pernah terkirim
-             * bila anggaran query berikutnya tetap lebih kecil
-             * (dulu: deadlock stash tanpa log). */
-            if (used == 0) srv_log("stash paket pertama: cost %d > budget %d (mode %d)", (int)cost, budget, (int)mode);
-            pthread_mutex_lock(&sv->dq_mu);
-            q = queue_for(sv, rec->cid, 1);
-            if (q && !q->stash) { q->stash = pkt; q->stash_len = pkt_len; pkt = NULL; }
-            pthread_mutex_unlock(&sv->dq_mu);
-            free(pkt);
-            break;
+            if ((int)cost > budget && pkt_ms &&
+                (uint32_t)(dnstt_now_ms() - pkt_ms) > 2000) {
+                /* Lebih besar dari budget penuh (EDNS turun) dan
+                 * sudah lama menunggu: buang supaya tidak
+                 * menyumbat selamanya; ENet retransmit dengan
+                 * MTU sesi yang memang <= room 512. */
+                free(pkt);
+                continue;
+            }
+            if (used == 0 && (int)cost > budget)
+                srv_log("stash paket pertama: cost %d > budget %d (mode %d)",
+                        (int)cost, budget, (int)mode);
+            skip[nskip] = pkt; skip_len[nskip] = pkt_len;
+            skip_ms[nskip] = pkt_ms; nskip++;
+            if (nskip >= 65) break;
+            continue;
         }
         if (framed) {
             payload[used++] = (uint8_t)(pkt_len >> 8);
@@ -1564,6 +1695,7 @@ static void send_record(dnstt_server *sv, record *rec) {
         free(pkt);
         first = 0;
     }
+    queue_requeue_front(sv, rec->cid, skip, skip_len, skip_ms, nskip);
     } /* else: respons KCP */
     /* Mode A/AAAA chunked: potongan terakhir dibantali nol oleh encoder
      * (di dalam build_response) — kapasitas sudah menghitungnya secara
@@ -1643,8 +1775,8 @@ static void snapshot_streams(dnstt_server *sv) {
         /* blocked/rate relay saja (tanpa kueri datagram) juga
          * harus masuk log server. */
         if ((ss->dgram_q > 0 || blocked > 0 || rate > 0)
-            && (ss->dgram_q != ss->dgram_rep_q || ss->dgram_frag != ss->dgram_rep_frag
-                || ss->dgram_sent != ss->dgram_rep_sent || ss->dgram_qfull != ss->dgram_rep_qfull
+            && (ss->dgram_q != ss->dgram_rep_q || __atomic_load_n(&ss->dgram_frag, __ATOMIC_RELAXED) != ss->dgram_rep_frag
+                || __atomic_load_n(&ss->dgram_sent, __ATOMIC_RELAXED) != ss->dgram_rep_sent || ss->dgram_qfull != ss->dgram_rep_qfull
                 || down_rx != ss->dgram_rep_down_rx
                 || down_unknown != ss->dgram_rep_down_unknown
                 || down_queued != ss->dgram_rep_down_queued
@@ -1659,8 +1791,8 @@ static void snapshot_streams(dnstt_server *sv) {
                 dgrams = nb; capdgrams = nc;
             }
             dgrams[ndgrams].conv = ss->conv;
-            dgrams[ndgrams].q = ss->dgram_q; dgrams[ndgrams].frag = ss->dgram_frag;
-            dgrams[ndgrams].sent = ss->dgram_sent; dgrams[ndgrams].qfull = ss->dgram_qfull;
+            dgrams[ndgrams].q = ss->dgram_q; dgrams[ndgrams].frag = __atomic_load_n(&ss->dgram_frag, __ATOMIC_RELAXED);
+            dgrams[ndgrams].sent = __atomic_load_n(&ss->dgram_sent, __ATOMIC_RELAXED); dgrams[ndgrams].qfull = ss->dgram_qfull;
             dgrams[ndgrams].down_rx = down_rx;
             dgrams[ndgrams].down_unknown = down_unknown;
             dgrams[ndgrams].down_queued = down_queued;
@@ -1669,8 +1801,8 @@ static void snapshot_streams(dnstt_server *sv) {
             dgrams[ndgrams].blocked = blocked;
             dgrams[ndgrams].rate = rate;
             ndgrams++;
-            ss->dgram_rep_q = ss->dgram_q; ss->dgram_rep_frag = ss->dgram_frag;
-            ss->dgram_rep_sent = ss->dgram_sent; ss->dgram_rep_qfull = ss->dgram_qfull;
+            ss->dgram_rep_q = ss->dgram_q; ss->dgram_rep_frag = __atomic_load_n(&ss->dgram_frag, __ATOMIC_RELAXED);
+            ss->dgram_rep_sent = __atomic_load_n(&ss->dgram_sent, __ATOMIC_RELAXED); ss->dgram_rep_qfull = ss->dgram_qfull;
             ss->dgram_rep_down_rx = down_rx;
             ss->dgram_rep_down_unknown = down_unknown;
             ss->dgram_rep_down_queued = down_queued;
@@ -1830,7 +1962,7 @@ int dnstt_server_dgram_egress_stats(dnstt_server *sv, const uint8_t cid[8],
             uint64_t blocked = 0, rate_e = 0, rate_f = 0;
             dnstt_udp_rate_stats(&ss->egress_rate, &blocked, &rate_e);
             dnstt_udp_rate_stats(&ss->frag_rate, NULL, &rate_f);
-            if (sent_out) *sent_out = ss->dgram_sent;
+            if (sent_out) *sent_out = __atomic_load_n(&ss->dgram_sent, __ATOMIC_RELAXED);
             if (blocked_out) *blocked_out = blocked;
             if (rate_out) *rate_out = rate_e + rate_f;
             found = 0;

@@ -262,7 +262,13 @@ static int pkt_derive(dnstt_psk_pkt *st, const uint8_t salt_s[PSK_SALT_LEN]) {
     st->recv_cs = cs_new(st->is_client ? ks : kc);
     memset(kc, 0, sizeof kc); memset(ks, 0, sizeof ks);
     if (!st->send_cs || !st->recv_cs) return -1;
-    st->ready = 1;
+    /* ready TIDAK disetel di sini: pemanggil menyetelnya hanya
+     * sesudah proof lawan terverifikasi (client_finish) atau
+     * proof client sudah terverifikasi sebelum derive (server).
+     * Dulu ready=1 di sini, sebelum proof server dicek, dan
+     * encrypt/decrypt memeriksa ready di luar mutex: paket lain
+     * bisa memakai cipher yang belum terautentikasi / sedang
+     * diganti. */
     return 0;
 }
 int dnstt_psk_pkt_client_hello(const uint8_t psk[32], uint8_t hello[DNSTT_PSK_HELLO_LEN],
@@ -283,6 +289,10 @@ fail:
 }
 int dnstt_psk_pkt_client_finish(dnstt_psk_pkt *st, const uint8_t *reply, size_t len) {
     if (!st || len != DNSTT_PSK_HELLO_LEN) return -1;
+    /* Seluruh transisi re-key di bawah satu mutex yang sama dengan
+     * encrypt/decrypt/dgram_key: tidak ada jendela cipher setengah
+     * diganti atau ready sebelum proof terverifikasi. */
+    pthread_mutex_lock(&st->mu);
     /* Reply duplikat dari sesi server yang sama (salt_s sama):
      * abaikan. Salt_s BEDA = sesi server dibuat ulang di tengah
      * connect (deadline/reaper) — kunci lama tidak akan pernah
@@ -290,8 +300,10 @@ int dnstt_psk_pkt_client_finish(dnstt_psk_pkt *st, const uint8_t *reply, size_t 
      * replay. Tanpa ini client terjebak selamanya mengirim paket
      * 'E' berkunci lama ke sesi yang menunggu hello. */
     if (st->ready && st->have_salt_s &&
-        memcmp(st->salt_s, reply, PSK_SALT_LEN) == 0) return 0;
-    pthread_mutex_lock(&st->mu);
+        memcmp(st->salt_s, reply, PSK_SALT_LEN) == 0) {
+        pthread_mutex_unlock(&st->mu);
+        return 0;
+    }
     if (st->send_cs) { noise_cipherstate_free(st->send_cs); st->send_cs = NULL; }
     if (st->recv_cs) { noise_cipherstate_free(st->recv_cs); st->recv_cs = NULL; }
     st->ready = 0;
@@ -299,15 +311,30 @@ int dnstt_psk_pkt_client_finish(dnstt_psk_pkt *st, const uint8_t *reply, size_t 
     st->recv_max = 0;
     st->recv_any = 0;
     memset(st->recv_win, 0, sizeof st->recv_win);
-    pthread_mutex_unlock(&st->mu);
-    if (pkt_derive(st, reply) != 0) return -1;
+    memset(st->dgram_key, 0, sizeof st->dgram_key);
+    if (pkt_derive(st, reply) != 0) {
+        pthread_mutex_unlock(&st->mu);
+        return -1;
+    }
     uint8_t salt[2 * PSK_SALT_LEN], ks[32];
     memcpy(salt, st->salt_c, PSK_SALT_LEN);
     memcpy(salt + PSK_SALT_LEN, reply, PSK_SALT_LEN);
-    if (hkdf(st->psk, 32, salt, sizeof salt, "embeng-psk-v1 s2c", ks) != 0) return -1;
-    int ok = proof_check(ks, "embeng-psk-v1", reply + PSK_SALT_LEN);
-    memset(ks, 0, sizeof ks);
-    if (ok != 0) { st->ready = 0; return -1; }
+    int ok = -1;
+    if (hkdf(st->psk, 32, salt, sizeof salt, "embeng-psk-v1 s2c", ks) == 0) {
+        ok = proof_check(ks, "embeng-psk-v1", reply + PSK_SALT_LEN);
+        memset(ks, 0, sizeof ks);
+    }
+    if (ok != 0) {
+        /* Proof gagal: cipher turunan dibuang, ready tetap 0. */
+        if (st->send_cs) { noise_cipherstate_free(st->send_cs); st->send_cs = NULL; }
+        if (st->recv_cs) { noise_cipherstate_free(st->recv_cs); st->recv_cs = NULL; }
+        st->have_salt_s = 0;
+        memset(st->dgram_key, 0, sizeof st->dgram_key);
+        pthread_mutex_unlock(&st->mu);
+        return -1;
+    }
+    st->ready = 1; /* hanya sesudah proof terverifikasi */
+    pthread_mutex_unlock(&st->mu);
     return 0;
 }
 int dnstt_psk_pkt_server_hello(const uint8_t psk[32], const uint8_t *hello, size_t len,
@@ -325,6 +352,7 @@ int dnstt_psk_pkt_server_hello(const uint8_t psk[32], const uint8_t *hello, size
     uint8_t salt_s[PSK_SALT_LEN];
     if (sys_rng(salt_s, sizeof salt_s) != 0) goto fail;
     if (pkt_derive(st, salt_s) != 0) goto fail;
+    st->ready = 1; /* proof client sudah terverifikasi di atas */
     {
         uint8_t salt[2 * PSK_SALT_LEN], ks[32];
         memcpy(salt, st->salt_c, PSK_SALT_LEN);
@@ -343,8 +371,9 @@ fail:
 }
 long dnstt_psk_pkt_encrypt(dnstt_psk_pkt *st, const uint8_t *plain, size_t len,
                            uint8_t *out, size_t cap) {
-    if (!st || !st->ready || cap < len + 4 + 16) return -1;
+    if (!st || cap < len + 4 + 16) return -1;
     pthread_mutex_lock(&st->mu);
+    if (!st->ready || !st->send_cs) { pthread_mutex_unlock(&st->mu); return -1; }
     uint32_t ctr = st->send_ctr++;
     out[0] = (uint8_t)ctr; out[1] = (uint8_t)(ctr >> 8);
     out[2] = (uint8_t)(ctr >> 16); out[3] = (uint8_t)(ctr >> 24);
@@ -357,10 +386,11 @@ long dnstt_psk_pkt_encrypt(dnstt_psk_pkt *st, const uint8_t *plain, size_t len,
 }
 long dnstt_psk_pkt_decrypt(dnstt_psk_pkt *st, const uint8_t *pkt, size_t len,
                            uint8_t *out, size_t cap) {
-    if (!st || !st->ready || len < 4 + 16 || cap < len - 4 - 16) return -1;
+    if (!st || len < 4 + 16 || cap < len - 4 - 16) return -1;
     uint32_t ctr = (uint32_t)pkt[0] | ((uint32_t)pkt[1] << 8) |
                    ((uint32_t)pkt[2] << 16) | ((uint32_t)pkt[3] << 24);
     pthread_mutex_lock(&st->mu);
+    if (!st->ready || !st->recv_cs) { pthread_mutex_unlock(&st->mu); return -1; }
     /* Replay window: tolak counter yang sudah pernah diterima. */
     if (st->recv_any) {
         if (ctr <= st->recv_max) {
@@ -398,9 +428,26 @@ long dnstt_psk_pkt_decrypt(dnstt_psk_pkt *st, const uint8_t *pkt, size_t len,
     return (long)b.size;
 }
 int dnstt_psk_pkt_dgram_key(dnstt_psk_pkt *st, uint8_t out32[32]) {
-    if (!st || !st->ready) return -1;
+    if (!st || !out32) return -1;
+    pthread_mutex_lock(&st->mu);
+    if (!st->ready) { pthread_mutex_unlock(&st->mu); return -1; }
     memcpy(out32, st->dgram_key, 32);
+    pthread_mutex_unlock(&st->mu);
     return 0;
+}
+/* Verifikasi proof hello client TANPA mengalokasikan state/sesi:
+ * server memakai ini sebelum membuat sesi ENet+thread, supaya
+ * paket sampah/PSK salah tidak bisa memaksa alokasi (resource
+ * exhaustion + sesi zombie). 0 = proof valid. */
+int dnstt_psk_pkt_server_verify(const uint8_t psk[32],
+                                const uint8_t *hello, size_t len) {
+    if (!psk || !hello || len != DNSTT_PSK_HELLO_LEN) return -1;
+    uint8_t kproof[32];
+    if (hkdf(psk, 32, hello, PSK_SALT_LEN, "embeng-psk-v1 proof-c", kproof) != 0)
+        return -1;
+    int ok = proof_check(kproof, "embeng-psk-v1", hello + PSK_SALT_LEN);
+    memset(kproof, 0, sizeof kproof);
+    return ok;
 }
 void dnstt_psk_pkt_free(dnstt_psk_pkt *st) {
     if (!st) return;

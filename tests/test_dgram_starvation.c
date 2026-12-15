@@ -461,7 +461,6 @@ int main(void) {
             s7->sent_win = 100;       /* jendela penuh */
             s7->loss_win_lost = 50;   /* loss 50% > ambang 5% */
             s7->loss_ring_len = 0;    /* sweep tak bisa mengeringkan */
-            s7->loss_ring_head = 0;
             uint32_t eval0 = s7->window_eval_count;
             pthread_mutex_unlock(&s7->send_mu);
             /* (a) Amati cap tiap 100 ms sampai 6 detik: timer sudah

@@ -234,11 +234,14 @@ static int run_once_srv(dnstt_mode srv_mode, dnstt_mode mode, const char *name, 
     if (stp.max_wire > (size_t)wire_limit) { printf("[%s] GAGAL: response melebihi batas\n", name); return 1; }
     /* Regresi extra polls: tiap jawaban berisi data memicu 1 query
      * tambahan, jadi in-flight tertinggi harus di atas 1 (dulu
-     * client kirim satu-satu). Ambang 4: window ENet + pacer
-     * memang membuat pipeline lebih dangkal dari KCP dulu. */
+     * client kirim satu-satu). Ambang 3: sejak server menjawab
+     * lebih cepat (tahan maks 50 ms, dulu 150 ms) respons pulang
+     * sebelum pipeline menumpuk, jadi in-flight puncak yang
+     * sehat memang lebih rendah — yang diuji extra poll jalan,
+     * bukan menumpuknya antrean. */
     int mif = dnstt_session_max_in_flight(sess);
     printf("[%s] in-flight tertinggi client: %d\n", name, mif);
-    if (mif < 4) { printf("[%s] GAGAL: extra polls tidak jalan (in-flight %d)\n", name, mif); return 1; }
+    if (mif < 3) { printf("[%s] GAGAL: extra polls tidak jalan (in-flight %d)\n", name, mif); return 1; }
     close(c1);
     close(lfd);
     dnstt_server_free(sv);
@@ -360,7 +363,7 @@ int main(void) {
      * -mode atxt (putaran "atxt" di atas). Konsekuensi deploy: APK
      * lama yang memakai mode ATXT akan putus lawan server auto baru —
      * APK baru (mode AAAA + trial) harus disebar bersamaan. */
-    const struct { dnstt_mode srv; dnstt_mode mode; const char *name; } runs[14] = {
+    const struct { dnstt_mode srv; dnstt_mode mode; const char *name; } runs[18] = {
         { DNSTT_MODE_TXT, DNSTT_MODE_TXT, "txt" }, { DNSTT_MODE_NS, DNSTT_MODE_NS, "2/NS" },
         { DNSTT_MODE_CNAME, DNSTT_MODE_CNAME, "5/CNAME" },
         { DNSTT_MODE_ATXT, DNSTT_MODE_ATXT, "atxt" },
@@ -374,9 +377,13 @@ int main(void) {
         { DNSTT_MODE_AUTO, DNSTT_MODE_URI, "256/URI raw via auto" },
         { DNSTT_MODE_AUTO, DNSTT_MODE_URI_B32, "256/URI lama via auto" },
         { DNSTT_MODE_AUTO, DNSTT_MODE_SPF, "99/SPF via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_MX, "15/MX ringan via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_SRV, "33/SRV ringan via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_PTR, "12/PTR ringan via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_NAPTR, "35/NAPTR ringan via auto" },
     };
     int fails = 0;
-    for (int i = 0; i < 14; i++) {
+    for (int i = 0; i < 18; i++) {
         fflush(stdout);
         pid_t pid = fork();
         if (pid == 0) {

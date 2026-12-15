@@ -18,6 +18,8 @@ void pacer_init(embeng_pacer *p, double qps_awal, double qps_min,
     p->results = 0;
     p->lost = 0;
     p->last_adj_ms = now_ms;
+    p->learned_max = 0;
+    p->learned_until_ms = 0;
 }
 
 static void refill(embeng_pacer *p, uint64_t now_ms) {
@@ -84,14 +86,34 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
      * 100-500 ms, rasio saja gampang memotong QPS sampai lantai
      * padahal antrean sendiri yang menaikkan RTT. */
     if (loss > 0.10 || (bloat > 3.0 && p->rtt_ewma_ms > 1000)) {
-        /* Jalur ditahan operator: potong 30%. */
-        p->qps = clampd(p->qps * 0.70, p->qps_min, p->qps_max);
+        /* Jalur ditahan operator: mundur tegas 40%. Sesi TIDAK
+         * diputus; laju diturunkan sampai resolver mau menjawab
+         * lagi, lalu naik kembali dari titik aman itu. */
+        /* Ingat titik pemicu limit: 85% laju sebelum mundur
+         * jadi plafon sementara 30 detik. */
+        if (p->qps > 240) {
+            p->learned_max = p->qps * 0.85;
+            p->learned_until_ms = now_ms + 30000;
+        }
+        p->qps = clampd(p->qps * 0.60, p->qps_min, p->qps_max);
     } else if (loss > 0.03 || (bloat > 2.0 && p->rtt_ewma_ms > 700)) {
-        p->qps = clampd(p->qps * 0.90, p->qps_min, p->qps_max);
+        p->qps = clampd(p->qps * 0.85, p->qps_min, p->qps_max);
+    } else if (loss < 0.01 && bloat < 1.5) {
+        /* Sangat bersih: naik 25% + 2 QPS per penyesuaian.
+         * Ramp lama (+5%+1) butuh puluhan detik dari 40 QPS ke
+         * ribuan QPS yang dibutuhkan mode TXT/HTTPS di operator
+         * longgar (20 Mbps ~2.270 respons/s pada 1.101 B).
+         * Kenaikan tetap per 500 ms dan hanya sesudah >=8 hasil
+         * bersih, jadi loss berikutnya langsung memicu mundur
+         * di atas; plafon preset tetap mengikat. */
+        p->qps = clampd(p->qps * 1.25 + 2.0, p->qps_min, p->qps_max);
     } else {
-        /* Bersih: naik pelan +5% + 1 QPS. */
+        /* Bersih biasa: naik pelan +5% + 1 QPS. */
         p->qps = clampd(p->qps * 1.05 + 1.0, p->qps_min, p->qps_max);
     }
+    if (p->learned_max > 0 && now_ms < p->learned_until_ms &&
+        p->qps > p->learned_max)
+        p->qps = p->learned_max < p->qps_min ? p->qps_min : p->learned_max;
     p->sent = 0;
     p->results = 0;
     p->lost = 0;
@@ -103,4 +125,56 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
         double decayed = p->rtt_min_ms * 1.02 + 1.0;
         p->rtt_min_ms = decayed < p->rtt_ewma_ms ? decayed : p->rtt_ewma_ms;
     }
+}
+
+void pacer_shared_init(embeng_pacer_shared *sp, double qps_awal,
+                       double qps_min, double qps_max, double burst,
+                       uint64_t now_ms) {
+    pthread_mutex_lock(&sp->mu);
+    if (!sp->initialized) {
+        pacer_init(&sp->pacer, qps_awal, qps_min, qps_max, burst, now_ms);
+        sp->initialized = 1;
+    } else {
+        sp->pacer.qps_max = qps_max;
+        if (sp->pacer.qps > qps_max) sp->pacer.qps = qps_max;
+    }
+    sp->users++;
+    pthread_mutex_unlock(&sp->mu);
+}
+void pacer_shared_set_max(embeng_pacer_shared *sp, double qps_max) {
+    pthread_mutex_lock(&sp->mu);
+    if (sp->initialized) {
+        sp->pacer.qps_max = qps_max;
+        if (sp->pacer.qps > qps_max) sp->pacer.qps = qps_max;
+    }
+    pthread_mutex_unlock(&sp->mu);
+}
+int pacer_shared_try_send(embeng_pacer_shared *sp, uint64_t now_ms) {
+    pthread_mutex_lock(&sp->mu);
+    int ok = sp->initialized && pacer_try_send(&sp->pacer, now_ms);
+    pthread_mutex_unlock(&sp->mu);
+    return ok;
+}
+void pacer_shared_on_result(embeng_pacer_shared *sp, int rtt_ms,
+                            uint64_t now_ms) {
+    pthread_mutex_lock(&sp->mu);
+    if (sp->initialized) pacer_on_result(&sp->pacer, rtt_ms, now_ms);
+    pthread_mutex_unlock(&sp->mu);
+}
+double pacer_shared_qps(embeng_pacer_shared *sp) {
+    pthread_mutex_lock(&sp->mu);
+    double qps = sp->initialized ? sp->pacer.qps : 0;
+    pthread_mutex_unlock(&sp->mu);
+    return qps;
+}
+int pacer_shared_users(embeng_pacer_shared *sp) {
+    pthread_mutex_lock(&sp->mu);
+    int users = sp->users;
+    pthread_mutex_unlock(&sp->mu);
+    return users;
+}
+void pacer_shared_release(embeng_pacer_shared *sp) {
+    pthread_mutex_lock(&sp->mu);
+    if (sp->users > 0) sp->users--;
+    pthread_mutex_unlock(&sp->mu);
 }

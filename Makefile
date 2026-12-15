@@ -64,7 +64,7 @@ release: clean embengdns
 test: $(SRC) src/dnstt_decoy.c tests/test_main.c tests/test_decoy.c libnoise.a
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_decoy src/base32.c src/dnstt_dns.c src/dnstt_decoy.c tests/test_decoy.c -lpthread && /tmp/test_decoy
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_slowdns_c src/base32.c src/dnstt_dns.c tests/test_main.c && /tmp/test_slowdns_c
-	$(CC) $(CFLAGS) $(INC) -o /tmp/test_pacer src/pacer.c tests/test_pacer.c && /tmp/test_pacer
+	$(CC) $(CFLAGS) $(INC) -o /tmp/test_pacer src/pacer.c tests/test_pacer.c -lpthread && /tmp/test_pacer
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_settings $(SRC) tests/test_settings.c libnoise.a -lpthread && /tmp/test_settings
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_enet $(SRC) tests/test_enet.c libnoise.a -lpthread && /tmp/test_enet
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_psk src/dnstt_psk.c tests/test_psk.c libnoise.a -lpthread && /tmp/test_psk
@@ -85,6 +85,7 @@ test: $(SRC) src/dnstt_decoy.c tests/test_main.c tests/test_decoy.c libnoise.a
 	# tes ini saja (produksi 4 dtk / 60 dtk, lihat dnstt_session.c).
 	$(CC) $(CFLAGS) $(INC) -DDNSTT_DGRAM_HEARTBEAT_MS=3000 -DDNSTT_DGRAM_COUNTER_MS=3000 -DDNSTT_DGRAM_FB_FAIL_MS=1000 -DDNSTT_DGRAM_FB_PENALTY_MS=3000 -DDNSTT_DGRAM_FB_PENALTY_MAX_MS=6000 -o /tmp/test_dgram_client $(SRV_SRC) tests/test_dgram_client.c libnoise.a -lpthread && /tmp/test_dgram_client
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_dgram_wake $(SRV_SRC) tests/test_dgram_wake.c libnoise.a -lpthread && /tmp/test_dgram_wake
+	$(CC) $(CFLAGS) $(INC) -o /tmp/test_perf_bugfix $(filter-out src/dnstt_server.c,$(SRV_SRC)) tests/test_perf_bugfix.c libnoise.a -lpthread && /tmp/test_perf_bugfix
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_dgram_starvation $(filter-out src/dnstt_session.c,$(SRC)) tests/test_dgram_starvation.c libnoise.a -lpthread && /tmp/test_dgram_starvation
 # Cross-compile Android arm64 (dipakai GitHub Actions; NDK harus terpasang).
 # Hasil: android/app/src/main/jniLibs/arm64-v8a/libembengdns.so (executable PIE)

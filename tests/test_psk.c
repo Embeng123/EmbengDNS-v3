@@ -48,6 +48,48 @@ int main(void) {
     uint8_t dk2[32]; assert(dnstt_psk_dgram_key(arg.out, dk2) == 0);
     assert(memcmp(dk, dk2, 32) == 0); /* kunci datagram sama dua sisi */
     dnstt_psk_free(cli); dnstt_psk_free(arg.out);
+
+    /* PSK per paket: proof server palsu tidak boleh membuat state
+     * ready (encrypt/dgram_key harus gagal), re-key sah mengganti
+     * kunci, reply duplikat diabaikan, dan server_verify menolak
+     * hello sampah tanpa alokasi. */
+    {
+        uint8_t hello[DNSTT_PSK_HELLO_LEN], reply[DNSTT_PSK_HELLO_LEN];
+        dnstt_psk_pkt *cst = NULL, *sst = NULL;
+        assert(dnstt_psk_pkt_client_hello(PSK, hello, &cst) == 0 && cst);
+        assert(dnstt_psk_pkt_server_verify(PSK, hello, sizeof hello) == 0);
+        uint8_t junk[DNSTT_PSK_HELLO_LEN] = {0};
+        assert(dnstt_psk_pkt_server_verify(PSK, junk, sizeof junk) != 0);
+        assert(dnstt_psk_pkt_server_hello(PSK, hello, sizeof hello,
+                                          reply, &sst) == 0 && sst);
+        uint8_t forged[DNSTT_PSK_HELLO_LEN];
+        memcpy(forged, reply, sizeof forged);
+        forged[DNSTT_PSK_HELLO_LEN - 1] ^= 0xFF; /* rusak proof */
+        assert(dnstt_psk_pkt_client_finish(cst, forged, sizeof forged) != 0);
+        uint8_t out[64], dk3[32];
+        assert(dnstt_psk_pkt_encrypt(cst, (const uint8_t *)"x", 1,
+                                     out, sizeof out) < 0);
+        assert(dnstt_psk_pkt_dgram_key(cst, dk3) != 0);
+        /* Reply sah sesudah yang palsu: harus diterima. */
+        assert(dnstt_psk_pkt_client_finish(cst, reply, sizeof reply) == 0);
+        long n = dnstt_psk_pkt_encrypt(cst, (const uint8_t *)"halo", 4,
+                                       out, sizeof out);
+        assert(n > 0);
+        uint8_t plain[64];
+        assert(dnstt_psk_pkt_decrypt(sst, out, (size_t)n,
+                                     plain, sizeof plain) == 4);
+        assert(memcmp(plain, "halo", 4) == 0);
+        /* Duplikat reply yang sama: no-op, kunci tetap jalan. */
+        assert(dnstt_psk_pkt_client_finish(cst, reply, sizeof reply) == 0);
+        n = dnstt_psk_pkt_encrypt(cst, (const uint8_t *)"lagi", 4,
+                                  out, sizeof out);
+        assert(n > 0);
+        assert(dnstt_psk_pkt_decrypt(sst, out, (size_t)n,
+                                     plain, sizeof plain) == 4);
+        dnstt_psk_pkt_free(cst);
+        dnstt_psk_pkt_free(sst);
+        printf("test_psk pkt re-key/proof OK\n");
+    }
     printf("test_psk OK\n");
     return 0;
 }

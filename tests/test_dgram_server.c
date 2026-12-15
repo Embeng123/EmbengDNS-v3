@@ -1145,7 +1145,7 @@ static int run_aaaa_child(const uint8_t priv[32], const uint8_t pub[32]) {
         }
         uint32_t el = dnstt_now_ms() - t0;
         CHECK(wn >= 0, "[aaaa] respons poll tunggu-kosong tidak datang");
-        CHECK(el >= 100 && el < 300, "[aaaa] poll kosong dijawab dalam %u ms (harap 100-300)", el);
+        CHECK(el >= 30 && el < 200, "[aaaa] poll kosong dijawab dalam %u ms (harap 30-200; tahan respons maks 50 ms)", el);
         printf("[aaaa] poll kosong dijawab dalam %u ms: OK\n", el);
     }
     if (fails) { printf("[aaaa] ADA YANG GAGAL\n"); return 1; }

@@ -805,6 +805,7 @@ static int extract_svcb_rr(const uint8_t *wire, size_t len, size_t rd, size_t rd
     return found ? 0 : -1;
 }
 
+static int label_eq_ci(const uint8_t *a, const uint8_t *b, size_t n);
 int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain,
                              dnstt_mode mode, uint8_t *out, size_t out_cap) {
     if (mode == DNSTT_MODE_TXT || mode == DNSTT_MODE_ATXT)
@@ -819,6 +820,12 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
     int width = chunked ? (mode == DNSTT_MODE_AAAA ? 16 : 4) : 0;
     uint8_t chunks[ADDR_CHUNK_MAX][16];
     int nchunk = 0;
+    /* MX/SRV bentuk ringan: kumpulkan dulu (urutan RRset boleh
+     * diacak resolver; preference/priority = nomor potong). */
+    struct mx_rec { int seq; uint8_t hdr[4]; uint8_t labels[512]; int old;
+                    uint8_t naptr_data[765]; size_t naptr_len; };
+    struct mx_rec mx_recs[64];
+    int n_mx = 0;
     size_t o = 12, total = 0;
     for (int i = 0; i < qd; i++) { if (skip_name(wire, len, &o) < 0 || o + 4 > len) return -1; o += 4; }
     for (int i = 0; i < an; i++) {
@@ -864,8 +871,78 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                 if (extract_caa_rr(wire, rd, rdlen, out, out_cap, &total) < 0) return -1;
             } else if (mode == DNSTT_MODE_URI || mode == DNSTT_MODE_URI_B32) {
                 if (extract_uri_rr(wire, rd, rdlen, out, out_cap, &total) < 0) return -1;
+            } else if (mode == DNSTT_MODE_NAPTR) {
+                /* Bentuk ringan: order=nomor, preference=2 byte data,
+                 * flags/service/regexp = character-string mentah,
+                 * replacement=root. Bentuk lama: 3 string kosong +
+                 * nama bersuffix (ditangani jalur old di bawah). */
+                if (rdlen < 7 || n_mx >= 64) return -1;
+                struct mx_rec *mr = &mx_recs[n_mx];
+                mr->seq = (wire[rd] << 8) | wire[rd + 1];
+                memset(mr->hdr, 0, 4);
+                memcpy(mr->hdr, wire + rd + 2, 2);
+                size_t q = rd + 4, end = rd + rdlen;
+                int empty_strs = 1;
+                mr->labels[0] = 0; /* penanda: data di naptr_data */
+                mr->naptr_len = 0;
+                for (int si = 0; si < 3; si++) {
+                    if (q >= end) return -1;
+                    size_t sl = wire[q++];
+                    if (q + sl > end) return -1;
+                    if (sl) empty_strs = 0;
+                    if (mr->naptr_len + sl > sizeof mr->naptr_data) return -1;
+                    memcpy(mr->naptr_data + mr->naptr_len, wire + q, sl);
+                    mr->naptr_len += sl;
+                    q += sl;
+                }
+                size_t cons = 0;
+                uint8_t labels[512];
+                if (read_name(wire, len, q, labels, sizeof labels, &cons) < 0) return -1;
+                mr->old = empty_strs && labels[0] != 0;
+                if (mr->old) memcpy(mr->labels, labels, sizeof mr->labels);
+                n_mx++;
+            } else if (mode == DNSTT_MODE_MX || mode == DNSTT_MODE_SRV ||
+                       mode == DNSTT_MODE_PTR) {
+                size_t hdr_len = mode == DNSTT_MODE_MX ? 2 :
+                                 mode == DNSTT_MODE_SRV ? 6 : 0;
+                if (rdlen < hdr_len || n_mx >= 64) return -1;
+                struct mx_rec *mr = &mx_recs[n_mx];
+                mr->seq = (wire[rd] << 8) | wire[rd + 1];
+                memset(mr->hdr, 0, 4);
+                if (mode == DNSTT_MODE_SRV) memcpy(mr->hdr, wire + rd + 2, 4);
+                size_t cons = 0;
+                if (read_name(wire, len, rd + hdr_len, mr->labels,
+                              sizeof mr->labels, &cons) < 0) return -1;
+                /* Bentuk lama: nama berakhiran suffix domain.
+                 * Bentuk ringan: label base32 saja + root. */
+                mr->old = 0;
+                {
+                    size_t pos[64]; int nlab = 0;
+                    for (size_t q = 0; mr->labels[q] && nlab < 64; q += 1 + mr->labels[q])
+                        pos[nlab++] = q;
+                    int dlab = 0;
+                    for (const char *q = domain; *q; q++) if (*q == '.') dlab++;
+                    if (domain[0]) dlab++;
+                    if (nlab > dlab && dlab > 0) {
+                        /* cek suffix sama dengan domain (abaikan case) */
+                        char dbuf[256]; size_t dl = strlen(domain);
+                        if (dl < sizeof dbuf) {
+                            memcpy(dbuf, domain, dl + 1);
+                            int ok = 1; size_t q = 0; int di = 0;
+                            while (q < dl && ok) {
+                                const char *dot = strchr(dbuf + q, '.');
+                                size_t ll = dot ? (size_t)(dot - (dbuf + q)) : dl - q;
+                                const uint8_t *lab = mr->labels + pos[nlab - dlab + di];
+                                if (lab[0] != ll || !label_eq_ci(lab + 1, (const uint8_t *)(dbuf + q), ll)) ok = 0;
+                                q += ll + 1; di++; if (!dot) break;
+                            }
+                            mr->old = ok;
+                        }
+                    }
+                }
+                n_mx++;
             } else {
-                /* Mode generik baru (MX/PTR/dsb): bentuk RDATA dari tabel. */
+                /* Mode generik baru (PTR/dsb): bentuk RDATA dari tabel. */
                 dnstt_rshape shape; uint8_t hdr[18]; size_t hdr_len = 0;
                 if (dnstt_mode_rshape(mode, &shape, hdr, &hdr_len) != 0) return -1;
                 if (extract_generic_rr(wire, len, rd, rdlen, shape, hdr_len, domain, out, out_cap, &total) < 0) return -1;
@@ -876,6 +953,88 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
     if (chunked) {
         if (nchunk == 0) return 0;
         if (reassemble_chunks(chunks, nchunk, width, out, out_cap, &total) < 0) return -1;
+    }
+    if (mode == DNSTT_MODE_MX || mode == DNSTT_MODE_SRV ||
+        mode == DNSTT_MODE_PTR || mode == DNSTT_MODE_NAPTR) {
+        if (n_mx == 0) return 0;
+        int any_old = 0;
+        for (int i = 0; i < n_mx; i++) if (mx_recs[i].old) any_old = 1;
+        if (any_old) {
+            /* Server lama: urutan wire, suffix domain dibuang. */
+            for (int i = 0; i < n_mx; i++)
+                if (append_name_data(mx_recs[i].labels, domain, out, out_cap, &total) < 0)
+                    return -1;
+            return (int)total;
+        }
+        /* Bentuk ringan: urutkan menurut preference/priority,
+         * duplikat dibuang, lubang = rusak. SRV: weight+port
+         * adalah 4 byte data pertama potongan. */
+        if (mode == DNSTT_MODE_PTR && !any_old) {
+            /* PTR tidak punya field numerik: 2 char base32
+             * pertama nama = nomor potong (10 bit). */
+            for (int i = 0; i < n_mx; i++) {
+                struct mx_rec *mr = &mx_recs[i];
+                if (mr->labels[0] < 2) { mr->seq = 0; continue; }
+                char sc[2] = { (char)mr->labels[1], (char)mr->labels[2] };
+                uint8_t sb[2];
+                /* decode manual 5+5 bit */
+                int v[2];
+                for (int k = 0; k < 2; k++) {
+                    char c = sc[k];
+                    v[k] = (c >= 'a' && c <= 'z') ? c - 'a' :
+                           (c >= 'A' && c <= 'Z') ? c - 'A' :
+                           (c >= '2' && c <= '7') ? c - '2' + 26 : -1;
+                    if (v[k] < 0) return -1;
+                }
+                (void)sb;
+                mr->seq = (v[0] << 5) | v[1];
+            }
+        }
+        int max_seq = -1;
+        for (int i = 0; i < n_mx; i++)
+            if (mx_recs[i].seq > max_seq) max_seq = mx_recs[i].seq;
+        if (max_seq >= 64) return -1;
+        for (int seq = 0; seq <= max_seq; seq++) {
+            struct mx_rec *mr = NULL;
+            for (int i = 0; i < n_mx; i++)
+                if (mx_recs[i].seq == seq) { mr = &mx_recs[i]; break; }
+            if (!mr) return -1;
+            int empty_name = mr->labels[0] == 0;
+            if (mode == DNSTT_MODE_NAPTR) {
+                if (total + 2 + mr->naptr_len > out_cap) return -1;
+                /* potongan terakhir pendek: preference hanya
+                 * terisi sebagian; panjang total dari string
+                 * menentukan byte preference yang sah:
+                 * chunk = 2 + naptr_len, kecuali chunk terakhir
+                 * 1 byte (naptr_len=0, hanya hdr[0]) dan kosong. */
+                size_t take = 2;
+                if (seq == max_seq && mr->naptr_len == 0 &&
+                    mr->hdr[1] == 0 && mr->hdr[0] == 0) take = 0;
+                memcpy(out + total, mr->hdr, take); total += take;
+                memcpy(out + total, mr->naptr_data, mr->naptr_len);
+                total += mr->naptr_len;
+                continue;
+            }
+            if (mode == DNSTT_MODE_SRV && !(empty_name && seq == max_seq &&
+                !mr->hdr[0] && !mr->hdr[1] && !mr->hdr[2] && !mr->hdr[3])) {
+                if (total + 4 > out_cap) return -1;
+                memcpy(out + total, mr->hdr, 4); total += 4;
+            }
+            /* decode semua label base32 (case bebas: 0x20 aman) */
+            char enc[512]; size_t e = 0;
+            int skip2 = mode == DNSTT_MODE_PTR ? 2 : 0;
+            for (size_t q = 0; mr->labels[q]; q += 1 + mr->labels[q]) {
+                size_t off = 1, ll = mr->labels[q];
+                if (skip2 > 0) {
+                    size_t sk = ll > (size_t)skip2 ? (size_t)skip2 : ll;
+                    off += sk; ll -= sk; skip2 -= (int)sk;
+                }
+                if (e + ll > sizeof enc) return -1;
+                memcpy(enc + e, mr->labels + q + off, ll);
+                e += ll;
+            }
+            if (append_b32_text(enc, e, out, out_cap, &total) < 0) return -1;
+        }
     }
     return (int)total;
 }
@@ -1137,6 +1296,10 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
     else if (mode == DNSTT_MODE_NULL || mode == DNSTT_MODE_DNSKEY) ancount = 1;
     else if (mode == DNSTT_MODE_SVCB || mode == DNSTT_MODE_HTTPS) ancount = 1;
     else if (mode == DNSTT_MODE_CAA || mode == DNSTT_MODE_URI) ancount = 1;
+    else if (mode == DNSTT_MODE_MX) ancount = plen == 0 ? 1 : (int)((plen + 155) / 156);
+    else if (mode == DNSTT_MODE_SRV) ancount = plen == 0 ? 1 : (int)((plen + 159) / 160);
+    else if (mode == DNSTT_MODE_PTR) ancount = plen == 0 ? 1 : (int)((plen + 154) / 155);
+    else if (mode == DNSTT_MODE_NAPTR) ancount = plen == 0 ? 1 : (int)((plen + 766) / 767);
     else if (mode == DNSTT_MODE_CAA_B32 || mode == DNSTT_MODE_URI_B32)
         ancount = plen == 0 ? 1 : (int)((plen + TEXT_CHUNK_BYTES - 1) / TEXT_CHUNK_BYTES);
     else if (is_generic) {
@@ -1244,8 +1407,89 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
             if (rl < 0) return -1;
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, (size_t)rl) < 0) return -1;
         }
+    } else if (mode == DNSTT_MODE_NAPTR) {
+        /* Bentuk paling ringan NAPTR: order=nomor potong,
+         * preference=2 byte data, flags/service/regexp tiga
+         * character-string mentah (maks 255 byte masing-masing,
+         * oktet buram menurut RFC), replacement=root.
+         * 767 byte data/RR, biaya wire 785. Risiko: resolver
+         * yang membersihkan byte non-cetak di string NAPTR —
+         * trial akan gagal handshake dan lanjut ke MX/SRV.
+         * Decoder menerima bentuk lama (string kosong + nama). */
+        int recs = plen == 0 ? 1 : (int)((plen + 766) / 767);
+        for (int n = 0; n < recs; n++) {
+            uint8_t rdata[800]; size_t r = 0;
+            size_t st = (size_t)n * 767;
+            size_t cl = plen > st ? (plen - st > 767 ? 767 : plen - st) : 0;
+            const uint8_t *data = payload + st;
+            rdata[r++] = (uint8_t)(n >> 8); rdata[r++] = (uint8_t)n;
+            rdata[r++] = cl > 0 ? data[0] : 0;
+            rdata[r++] = cl > 1 ? data[1] : 0;
+            size_t off = cl > 2 ? 2 : cl;
+            for (int si = 0; si < 3; si++) {
+                size_t c = cl - off > 255 ? 255 : cl - off;
+                rdata[r++] = (uint8_t)c;
+                memcpy(rdata + r, data + off, c); r += c; off += c;
+            }
+            rdata[r++] = 0; /* replacement root */
+            if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, r) < 0) return -1;
+        }
+    } else if (mode == DNSTT_MODE_MX || mode == DNSTT_MODE_SRV ||
+               mode == DNSTT_MODE_PTR) {
+        /* Bentuk paling ringan MX/SRV (2026-12-15, lapangan by.U:
+         * MX+SRV lolos, TXT/HTTPS/OPENPGPKEY dibuang operator).
+         * Satu RR: preference/priority = nomor potong (resolver
+         * boleh mengacak urutan RRset), nama = label base32 saja
+         * TANPA suffix domain, label 63+63+63+61 = 250 char =
+         * 156 byte data, nama wire tepat 255 oktet (maksimum).
+         * SRV weight+port membawa 4 byte data pertama potongan
+         * (160 byte/RR). Biaya wire MX 269 byte/156 data,
+         * SRV 273/160 — di atas AAAA (585 @1400) karena nama
+         * tidak membayar suffix dan potongan jauh lebih besar.
+         * Base32 selamat randomisasi case 0x20; tidak ada suffix
+         * bersama jadi compression pointer tidak relevan.
+         * Decoder tetap menerima bentuk lama (suffix domain). */
+        size_t chunk = mode == DNSTT_MODE_MX ? 156 :
+                       mode == DNSTT_MODE_SRV ? 160 : 155;
+        int recs = plen == 0 ? 1 : (int)((plen + chunk - 1) / chunk);
+        for (int n = 0; n < recs; n++) {
+            uint8_t rdata[280]; size_t r = 0;
+            size_t st = (size_t)n * chunk;
+            size_t cl = plen > st ? (plen - st > chunk ? chunk : plen - st) : 0;
+            const uint8_t *data = payload + st;
+            if (mode != DNSTT_MODE_PTR) {
+                rdata[r++] = (uint8_t)(n >> 8); rdata[r++] = (uint8_t)n;
+            }
+            if (mode == DNSTT_MODE_SRV) {
+                for (int i = 0; i < 4; i++)
+                    rdata[r++] = (size_t)i < cl ? data[i] : 0;
+                if (cl > 4) { data += 4; cl -= 4; } else cl = 0;
+            }
+            char enc2[264];
+            int el;
+            if (mode == DNSTT_MODE_PTR) {
+                /* 2 char pertama = nomor potong (PTR tanpa
+                 * field numerik), sisanya data base32. */
+                static const char B32[] = "abcdefghijklmnopqrstuvwxyz234567";
+                enc2[0] = B32[(n >> 5) & 31]; enc2[1] = B32[n & 31];
+                el = base32_encode(data, cl, enc2 + 2, sizeof enc2 - 2);
+                if (el < 0) return -1;
+                el += 2;
+            } else {
+                el = base32_encode(data, cl, enc2, sizeof enc2);
+                if (el < 0) return -1;
+            }
+            size_t i = 0;
+            while (i < (size_t)el) {
+                size_t c = (size_t)el - i > 63 ? 63 : (size_t)el - i;
+                rdata[r++] = (uint8_t)c;
+                memcpy(rdata + r, enc2 + i, c); r += c; i += c;
+            }
+            rdata[r++] = 0; /* root */
+            if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, r) < 0) return -1;
+        }
     } else if (is_generic) {
-        /* Mode generik baru (MX/PTR/dsb): RDATA sesuai bentuk tabel. */
+        /* Mode generik baru (PTR/dsb): RDATA sesuai bentuk tabel. */
         if (gshape == DNSTT_SHAPE_TXTSTR) {
             /* RDATA = rangkaian character-string <=255 byte, persis
              * TXT (SPF). Kosong = satu string kosong, sama seperti TXT. */
