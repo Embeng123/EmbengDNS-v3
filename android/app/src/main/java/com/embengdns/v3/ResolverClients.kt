@@ -6,7 +6,6 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
@@ -39,17 +38,29 @@ data class ResolverSpec(
     /** true = kata lama "doq"/"doh3" tanpa host (bawaan lama). */
     val legacyDefault: Boolean = false,
 ) {
-    /** Label log aman: skema saja, tanpa nama penyedia/host. */
+    /**
+     * Label log konkret resolver yang dipakai (permintaan Daniel
+     * 2026-12-15: tampilkan resolvernya, bukan cuma skema).
+     * AUTO/DIRECT belum konkret di sini — alamat terpilihnya
+     * ditambahkan service (lihat resolveQueryTarget). Kata lama
+     * doq/doh3 tanpa host memakai bawaan kliennya masing-masing
+     * (KwikDoqClient 223.5.5.5:853, Doh3Client
+     * dns.adguard-dns.com:443) — label menulis itu apa adanya.
+     */
     val logLabel: String
         get() = when (kind) {
             ResolverKind.AUTO -> "auto"
             ResolverKind.DIRECT -> "langsung"
             ResolverKind.UDP -> "udp://$host:$port"
             ResolverKind.TCP -> "tcp://$host:$port"
-            ResolverKind.DOT -> "dot"
-            ResolverKind.DOH -> "doh"
-            ResolverKind.DOQ -> "doq"
-            ResolverKind.DOH3 -> "doh3"
+            ResolverKind.DOT -> "dot://$host:$port"
+            ResolverKind.DOH -> "doh://$host:$port$path"
+            ResolverKind.DOQ ->
+                if (legacyDefault) "doq://223.5.5.5:853"
+                else "doq://$host:$port"
+            ResolverKind.DOH3 ->
+                if (legacyDefault) "doh3://dns.adguard-dns.com:443/dns-query"
+                else "doh3://$host:$port$path"
         }
 
     val needsProxy: Boolean
@@ -59,16 +70,7 @@ data class ResolverSpec(
 
     companion object {
         fun parse(raw: String): ResolverSpec {
-            // Toleransi label dropdown yang ikut tersimpan
-            // ("8.8.8.8 (UDP)" / "8.8.8.8 (TCP)") dan spasi liar:
-            // tanpa ini host jadi tidak valid dan tunnel mati
-            // diam-diam tanpa query sampai ke server.
-            var r = raw.trim()
-            if (r.endsWith(" (UDP)", ignoreCase = true)) {
-                r = r.dropLast(6).trim()
-            } else if (r.endsWith(" (TCP)", ignoreCase = true)) {
-                r = "tcp://" + r.dropLast(6).trim()
-            }
+            val r = raw.trim()
             if (r.isEmpty()) return ResolverSpec(ResolverKind.DIRECT)
             when (r.lowercase()) {
                 "auto" -> return ResolverSpec(ResolverKind.AUTO)
@@ -81,11 +83,6 @@ data class ResolverSpec(
             if (schemeEnd <= 0) {
                 // IP/hostname polos (boleh IP:port) = UDP, perilaku lama.
                 val (host, port) = splitHostPort(r, 53)
-                // Host rusak (spasi/karakter liar) jangan diteruskan
-                // ke mesin: jatuh ke Auto (DNS operator) yang terbukti.
-                if (host.isEmpty() || host.any { it.isWhitespace() }) {
-                    return ResolverSpec(ResolverKind.AUTO)
-                }
                 return ResolverSpec(ResolverKind.UDP, host, port)
             }
             val scheme = r.substring(0, schemeEnd).lowercase()
@@ -151,13 +148,19 @@ fun makeResolverClient(spec: ResolverSpec): DoqClient? = when (spec.kind) {
     ResolverKind.DOH3 ->
         if (spec.legacyDefault) {
             // Bawaan lama: DoH3 utama, gagal per kueri jatuh ke DoQ.
-            FallbackDnsClient(Doh3Client(), KwikDoqClient())
+            FallbackDnsClient(
+                Doh3Client(), KwikDoqClient(),
+                primaryLabel = "doh3://dns.adguard-dns.com:443/dns-query",
+                secondaryLabel = "doq://223.5.5.5:853",
+            )
         } else {
             // Manual lengkap: host/port/path dari isian; cadangan
             // DoQ ke host yang sama (port 853) bila HTTP/3 gagal.
             FallbackDnsClient(
                 Doh3Client(sni = spec.host, port = spec.port, path = spec.path),
                 KwikDoqClient(host = spec.host, port = 853, sni = spec.host),
+                primaryLabel = spec.logLabel,
+                secondaryLabel = "doq://${spec.host}:853",
             )
         }
     else -> null
@@ -176,16 +179,10 @@ class TcpDnsClient(
 ) : DoqClient {
 
     private val pool = ArrayBlockingQueue<Socket>(POOL_SIZE)
-    private val permits = Semaphore(POOL_SIZE)
     @Volatile private var closed = false
 
     override fun query(wire: ByteArray, timeoutMs: Int): ByteArray? {
         if (closed) return null
-        // Batas koneksi bersamaan = ukuran pool: kelebihan kueri
-        // gagal cepat (proxy fallback UDP) daripada membuka soket
-        // tanpa batas dan menggantung handshake.
-        if (!permits.tryAcquire(timeoutMs.toLong(), TimeUnit.MILLISECONDS)) return null
-        try {
         val sock = borrow(timeoutMs) ?: return null
         var ok = false
         try {
@@ -206,9 +203,6 @@ class TcpDnsClient(
                 closeQuiet(sock)
             }
         }
-        } finally {
-            permits.release()
-        }
     }
 
     private fun borrow(timeoutMs: Int): Socket? {
@@ -222,7 +216,7 @@ class TcpDnsClient(
         return try {
             val plain = Socket()
             plain.tcpNoDelay = true
-            plain.connect(InetSocketAddress(host, port), minOf(timeoutMs, 1500))
+            plain.connect(InetSocketAddress(host, port), timeoutMs)
             if (!tls) return plain
             val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
             val ssl = factory.createSocket(plain, host, port, true) as SSLSocket
