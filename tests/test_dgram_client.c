@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 /* Tes integrasi client jalur datagram murni v2 (EmbengDNS v3):
- * sesi client asli + server DNSTT asli (KCP/PSK/smux) lewat
+ * sesi client asli + server DNSTT asli (KCP/PSK/enet) lewat
  * transport pipa berisi wire DNS asli; server palsu mencegat query
  * datagram (marker "d0") dan menjawabnya sendiri (echo downstream),
  * query KCP diteruskan ke server asli. UDP sandbox terblokir total,
@@ -348,7 +348,7 @@ struct env {
     struct srv_tp stp;
     dnstt_server *sv;
     dnstt_session *sess;
-    dnstt_smux_session *smux;
+    dnstt_enet_session *enet;
     struct capture cap;
     struct fake_app app;
     /* state mode server (ditulis thread tes, dibaca thread server) */
@@ -520,7 +520,7 @@ static long now_mono_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
-/* ---- pasangan smux dalam memori (socketpair AF_UNIX, bukan UDP) ---- */
+/* ---- pasangan enet dalam memori (socketpair AF_UNIX, bukan UDP) ---- */
 static int sp_write(void *ctx, const uint8_t *b, size_t n) {
     int fd = *(int *)ctx; size_t off = 0;
     while (off < n) { ssize_t w = write(fd, b + off, n - off); if (w <= 0) return -1; off += (size_t)w; }
@@ -531,15 +531,33 @@ static int sp_read(void *ctx, uint8_t *b, size_t n) {
     while (off < n) { ssize_t r = read(fd, b + off, n - off); if (r <= 0) return -1; off += (size_t)r; }
     return 0;
 }
+
+/* Pasangan endpoint ENet langsung (pengganti pasangan smux socketpair):
+ * output satu sisi langsung jadi input sisi lain. */
+static dnstt_enet_session *g_pair_c, *g_pair_s;
+static int pair_out_c(const uint8_t *pkt, size_t len, void *user) {
+    (void)user;
+    return g_pair_s ? dnstt_enet_input(g_pair_s, pkt, len) : -1;
+}
+static int pair_out_s(const uint8_t *pkt, size_t len, void *user) {
+    (void)user;
+    return g_pair_c ? dnstt_enet_input(g_pair_c, pkt, len) : -1;
+}
+static void *pair_srv_main(void *arg) {
+    (void)arg;
+    uint8_t psk[32]; memset(psk, 0x5A, sizeof psk);
+    dnstt_enet_handshake(g_pair_s, psk, dnstt_now_ms() + 30000, NULL);
+    return NULL;
+}
 /* Baca persis len byte dari stream, batas timeout_ms. 0 ok,
  * -1 timeout / FIN / error. */
-static int stream_read_full_timeout(dnstt_smux_stream *st, uint8_t *buf, size_t len, int timeout_ms) {
+static int stream_read_full_timeout(dnstt_enet_stream *st, uint8_t *buf, size_t len, int timeout_ms) {
     size_t got = 0;
     long t0 = now_mono_ms();
     while (got < len) {
         long remain = (long)timeout_ms - (now_mono_ms() - t0);
         if (remain <= 0) return -1;
-        long r = dnstt_smux_read_some_timeout(st, buf + got, len - got, remain > 100 ? 100 : (int)remain);
+        long r = dnstt_enet_read_some_timeout(st, buf + got, len - got, remain > 100 ? 100 : (int)remain);
         if (r == -2) continue; /* timeout per panggilan: coba lagi */
         if (r <= 0) return -1; /* FIN/EOF/error */
         got += (size_t)r;
@@ -607,8 +625,8 @@ static int env_setup(struct env *e, int mtu) {
     dnstt_dns_transport tp = { &e->ptp, tp_send, tp_recv };
     e->sess = dnstt_session_new(&tp, DOMAIN, mtu);
     if (!e->sess) return -1;
-    e->smux = dnstt_session_connect(e->sess, SERVER_PUB);
-    if (!e->smux) return -1;
+    e->enet = dnstt_session_connect(e->sess, SERVER_PUB);
+    if (!e->enet) return -1;
     /* Kunci sesi untuk cipher server (kunci sama kedua sisi). */
     uint8_t key[32];
     if (dnstt_session_dgram_key(e->sess, key) != 0) return -1;
@@ -719,7 +737,7 @@ static void fb443_control(struct fake_app *f, const char *magic) {
     if (n > 0) fake_app_inject(f, dg, (size_t)n);
 }
 /* Baca satu frame relay dari sst, cocokkan ip/port/payload. 1 = cocok. */
-static int fb443_expect_relay_frame(dnstt_smux_stream *sst, const uint8_t ip[4], uint16_t port,
+static int fb443_expect_relay_frame(dnstt_enet_stream *sst, const uint8_t ip[4], uint16_t port,
                                     const uint8_t *payload, size_t plen, int timeout_ms) {
     uint8_t hdr[8];
     if (stream_read_full_timeout(sst, hdr, 8, timeout_ms) != 0) return 0;
@@ -734,7 +752,7 @@ static int fb443_expect_relay_frame(dnstt_smux_stream *sst, const uint8_t ip[4],
 /* Buang semua frame relay yang antre di sst (dipakai sesudah frame
  * biasa ke 0.0.0.0:0 — frame itu JALAN ke relay (port 0), jadi harus
  * dikuras supaya tidak terbaca sebagai frame 443 berikutnya). */
-static void fb443_drain_relay(dnstt_smux_stream *sst) {
+static void fb443_drain_relay(dnstt_enet_stream *sst) {
     for (;;) {
         uint8_t hdr[8];
         if (stream_read_full_timeout(sst, hdr, 8, 500) != 0) return;
@@ -1021,16 +1039,16 @@ int main(void) {
     pthread_mutex_unlock(&e.mode_mu);
     /* (b3) TCP sesudah respons datagram tetap jalan (KCP tidak rusak). */
     {
-        dnstt_smux_stream *st = dnstt_smux_open_stream(e.smux);
+        dnstt_enet_stream *st = dnstt_enet_open_stream(e.enet);
         CHECK(st != NULL, "buka stream TCP sesudah respons datagram gagal");
         if (st) {
             const char *m = "tcp-sesudah-dgram";
-            CHECK(dnstt_smux_write(st, (const uint8_t *)m, strlen(m)) == 0, "tulis TCP sesudah dgram gagal");
+            CHECK(dnstt_enet_write(st, (const uint8_t *)m, strlen(m)) == 0, "tulis TCP sesudah dgram gagal");
             uint8_t tb[256];
-            long tr = dnstt_smux_read_some_timeout(st, tb, sizeof tb, 5000);
+            long tr = dnstt_enet_read_some_timeout(st, tb, sizeof tb, 5000);
             CHECK(tr == (long)strlen(m) && memcmp(tb, m, strlen(m)) == 0,
                   "echo TCP sesudah dgram salah (dapat %ld)", tr);
-            dnstt_smux_close_stream(st);
+            dnstt_enet_close_stream(st);
         }
     }
     CHECK(fakeq_count(&e.app.out) == 0, "antrean balasan aplikasi tidak kosong (%d sisa)",
@@ -1131,22 +1149,22 @@ int main(void) {
     SECTION_START();
     printf("== (f) datagram + TCP bersamaan ==\n");
     {
-        dnstt_smux_stream *st = dnstt_smux_open_stream(e.smux);
+        dnstt_enet_stream *st = dnstt_enet_open_stream(e.enet);
         CHECK(st != NULL, "buka stream TCP (f) gagal");
         if (st) {
             const char *m = "tcp-bersamaan-dgram";
-            CHECK(dnstt_smux_write(st, (const uint8_t *)m, strlen(m)) == 0, "tulis TCP (f) gagal");
+            CHECK(dnstt_enet_write(st, (const uint8_t *)m, strlen(m)) == 0, "tulis TCP (f) gagal");
             static uint8_t dgF2[6 + 24];
             uint8_t dstF[4] = { 8, 8, 8, 8 };
             long nf2 = dnstt_udp_app_build(dstF, 53, (const uint8_t *)"dgram-bersamaan-tcp", 19, dgF2, sizeof dgF2);
             fake_app_inject(&e.app, dgF2, (size_t)nf2);
             uint8_t tb[256];
-            long tr = dnstt_smux_read_some_timeout(st, tb, sizeof tb, 8000);
+            long tr = dnstt_enet_read_some_timeout(st, tb, sizeof tb, 8000);
             CHECK(tr == (long)strlen(m) && memcmp(tb, m, strlen(m)) == 0,
                   "echo TCP bersamaan salah (dapat %ld)", tr);
             CHECK(expect_app_echo(&e.app, dstF, 53, (const uint8_t *)"dgram-bersamaan-tcp", 19, 8000),
                   "echo datagram bersamaan TCP tidak sampai");
-            dnstt_smux_close_stream(st);
+            dnstt_enet_close_stream(st);
         }
     }
     SECTION_END("(f) datagram + TCP bersamaan");
@@ -1294,31 +1312,30 @@ int main(void) {
     /* ---------- (router) tahap 2 semua-UDP + fallback per-tujuan ---------- */
     SECTION_START();
     printf("== (router) tahap 2 semua-UDP + fallback per-tujuan ==\n");
-    /* Pasangan smux dalam memori (socketpair AF_UNIX — sandbox hanya
+    /* Pasangan enet dalam memori (socketpair AF_UNIX — sandbox hanya
      * memblokir UDP, bukan soket lokal): sisi client dipasang ke sesi
      * sebagai stream relay, sisi server dibaca tes langsung. Tanpa
      * magic: attach tidak mengirim magic (main.c yang menulisnya
      * sebelum attach); pasangan ini menggantikan "stream sudah jadi".
-     * Sesi pasangan sengaja TIDAK di-free (smux mensyaratkan transport
+     * Sesi pasangan sengaja TIDAK di-free (enet mensyaratkan transport
      * dimatikan dulu sebelum free; proses tes keluar via _exit). */
-    int sv[2] = { -1, -1 };
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair smux gagal");
-    dnstt_smux_session *rcs = NULL, *rss = NULL;
-    dnstt_smux_stream *rst = NULL, *sst = NULL;
-    if (sv[0] >= 0) {
-        dnstt_io cio = { &sv[0], sp_write, sp_read };
-        dnstt_io sio = { &sv[1], sp_write, sp_read };
-        rcs = dnstt_smux_client_new(&cio);
-        rss = dnstt_smux_server_new(&sio);
-        CHECK(rcs != NULL && rss != NULL, "sesi smux pasangan gagal dibuat");
-        if (rcs) {
-            rst = dnstt_smux_open_stream(rcs);
-            CHECK(rst != NULL, "buka stream relay pasangan gagal");
-        }
-        if (rss && rst) {
-            sst = dnstt_smux_accept_stream(rss);
-            CHECK(sst != NULL, "accept stream relay pasangan gagal");
-        }
+    dnstt_enet_session *rcs = NULL, *rss = NULL;
+    dnstt_enet_stream *rst = NULL, *sst = NULL;
+    {
+        uint8_t psk[32]; memset(psk, 0x5A, sizeof psk);
+        rss = dnstt_enet_new(0xABCD1234, 200, 1, pair_out_s, NULL);
+        rcs = dnstt_enet_new(0xABCD1234, 200, 0, pair_out_c, NULL);
+        g_pair_s = rss; g_pair_c = rcs;
+        CHECK(rcs != NULL && rss != NULL, "sesi enet pasangan gagal dibuat");
+        pthread_t pth;
+        pthread_create(&pth, NULL, pair_srv_main, NULL);
+        CHECK(dnstt_enet_handshake(rcs, psk, dnstt_now_ms() + 30000, NULL) == 0,
+              "handshake enet pasangan gagal");
+        pthread_join(pth, NULL);
+        rst = dnstt_enet_open_stream(rcs);
+        CHECK(rst != NULL, "buka stream relay pasangan gagal");
+        sst = dnstt_enet_accept_stream(rss);
+        CHECK(sst != NULL, "accept stream relay pasangan gagal");
     }
     CHECK(dnstt_session_attach_relay_stream(e.sess, rst) == 0, "attach relay gagal");
     CHECK(dnstt_session_attach_relay_stream(e.sess, rst) != 0, "attach relay kedua lolos (harus ditolak)");
@@ -1501,7 +1518,7 @@ int main(void) {
          * balasan datagram lewat app_port=0 di peta peer). */
         static uint8_t repF[8 + 64];
         long nrepF = dnstt_udp_frame_encode(fdst, 12345, (const uint8_t *)"fb-ke-relay", 11, repF, sizeof repF);
-        CHECK(nrepF > 0 && dnstt_smux_write(sst, repF, (size_t)nrepF) == 0,
+        CHECK(nrepF > 0 && dnstt_enet_write(sst, repF, (size_t)nrepF) == 0,
               "tulis balasan relay fallback gagal");
         CHECK(expect_app_echo(&e.app, fdst, 12345, (const uint8_t *)"fb-ke-relay", 11, 5000),
               "balasan relay fallback tidak sampai ke aplikasi");
@@ -1517,7 +1534,7 @@ int main(void) {
         CHECK(cap_count_data_frags(&e.cap) == fbase6,
               "paket selama hukuman jadi kueri datagram");
         nrepF = dnstt_udp_frame_encode(fdst, 12345, (const uint8_t *)"fb-masih-relay", 14, repF, sizeof repF);
-        CHECK(nrepF > 0 && dnstt_smux_write(sst, repF, (size_t)nrepF) == 0,
+        CHECK(nrepF > 0 && dnstt_enet_write(sst, repF, (size_t)nrepF) == 0,
               "tulis balasan relay hysteresis gagal");
         CHECK(expect_app_echo(&e.app, fdst, 12345, (const uint8_t *)"fb-masih-relay", 14, 5000),
               "balasan relay hysteresis tidak sampai");
@@ -1592,7 +1609,7 @@ int main(void) {
     static uint8_t repFB[8 + 64];
     long nrepFB = dnstt_udp_frame_encode(rdst2, 443, (const uint8_t *)pFB1, strlen(pFB1), repFB, sizeof repFB);
     CHECK(nrepFB > 0, "encode balasan relay 443 gagal");
-    CHECK(dnstt_smux_write(sst, repFB, (size_t)nrepFB) == 0, "tulis balasan relay 443 gagal");
+    CHECK(dnstt_enet_write(sst, repFB, (size_t)nrepFB) == 0, "tulis balasan relay 443 gagal");
     CHECK(expect_app_echo(&e.app, rdst2, 443, (const uint8_t *)pFB1, strlen(pFB1), 5000),
           "balasan relay 443 tidak sampai ke aplikasi");
     /* Frame kontrol bukan buangan. */
@@ -1703,7 +1720,7 @@ int main(void) {
         printf("jumbo TURN relay per-paket, suara kecil kembali datagram: OK\n");
     }
     /* (vi) relay stream mati -> semua UDP tetap datagram */
-    CHECK(dnstt_smux_close_stream(sst) == 0, "tutup stream relay pasangan gagal");
+    CHECK(dnstt_enet_close_stream(sst) == 0, "tutup stream relay pasangan gagal");
     int dead_ok = 0;
     for (int t = 0; t < 3000; t += 20) {
         if (dnstt_session_relay_alive(e.sess) == 0) { dead_ok = 1; break; }

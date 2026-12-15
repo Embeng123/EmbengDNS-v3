@@ -66,11 +66,10 @@
 #include "../src/base32.h"
 #include "../src/dnstt_dgram.h"
 #include "../src/dnstt_dns.h"
-#include "../src/dnstt_kcp.h"
-#include "../src/dnstt_kcp_stream.h"
+#include "../src/dnstt_enet.h"
 #include "../src/dnstt_psk.h"
 #include "../src/dnstt_server.h"
-#include "../src/dnstt_smux.h"
+#include "../src/dnstt_enet.h"
 #include "../src/dnstt_udp_relay.h"
 
 static int fails = 0;
@@ -264,9 +263,9 @@ struct mini_client {
     dnstt_client_id cid;
     uint32_t conv;
     dnstt_mode mode;
-    dnstt_kcp_stream *ks;
+    dnstt_enet_session *ks;
     dnstt_psk *psk;
-    dnstt_smux_session *smux;
+    dnstt_enet_session *enet;
     dnstt_dgram_cipher *up, *down;
     uint8_t key[32];
     uint16_t next_dns_id;        /* KCP: 1.. ; datagram: 0xD000.. */
@@ -279,7 +278,7 @@ static void sys_rng(uint8_t *buf, size_t n) {
     if (f) { size_t r = fread(buf, 1, n, f); fclose(f); if (r == n) return; }
     for (size_t i = 0; i < n; i++) buf[i] = (uint8_t)(0xA0 + i);
 }
-static int mc_kcp_output(const uint8_t *pkt, size_t len, void *user) {
+static int mc_enet_output(const uint8_t *pkt, size_t len, void *user) {
     struct mini_client *mc = user;
     char qname[DNSTT_QNAME_MAX];
     int q = dnstt_encode_qname(&mc->cid, pkt, len, DOMAIN, sys_rng, qname, sizeof qname);
@@ -318,7 +317,7 @@ static void *mc_poll_main(void *arg) {
 struct feed_ctx { struct mini_client *mc; };
 static void feed_cb(const uint8_t *pkt, size_t n, void *ctx) {
     struct feed_ctx *fc = ctx;
-    dnstt_kcp_stream_input(fc->mc->ks, pkt, n);
+    dnstt_enet_input(fc->mc->ks, pkt, n);
 }
 static void *mc_recv_main(void *arg) {
     struct mini_client *mc = arg;
@@ -339,28 +338,18 @@ static void *mc_recv_main(void *arg) {
     return NULL;
 }
 static int mc_handshake(struct mini_client *mc, const uint8_t pub[32]) {
-    /* MTU KCP client HARUS <= 223 (DNSTT_MAX_PACKET): segmen KCP yang
-     * lebih besar tidak bisa di-encode jadi query (length 1 byte) dan
-     * diam-diam dibuang mc_kcp_output — dulu mtu 932 untuk TXT bikin
-     * segmen smux ~900 byte tak pernah sampai ke server (tes (d) gagal:
-     * tidak ada "begin stream", echo 0 byte). Pakai rumus produksi yang
-     * sama dengan dnstt_session (kapasitas nama domain). */
-    int mtu = dnstt_kcp_mtu_for_domain(DOMAIN);
+    int mtu = dnstt_enet_mtu_for_domain(DOMAIN);
     if (mtu < 0) mtu = 80;
-    mc->ks = dnstt_kcp_stream_new(mc->conv, mtu, mc_kcp_output, mc);
+    mc->ks = dnstt_enet_new(mc->conv, mtu, 0, mc_enet_output, mc);
     if (!mc->ks) return -1;
-    dnstt_io io = dnstt_kcp_stream_io(mc->ks);
-    mc->psk = dnstt_psk_client_new(&io, pub);
-    if (!mc->psk) return -1;
-    if (dnstt_psk_dgram_key(mc->psk, mc->key) != 0) return -1;
+    mc->enet = mc->ks;
+    if (dnstt_enet_handshake(mc->ks, pub, dnstt_now_ms() + 30000, mc->key) != 0)
+        return -1;
     mc->up = dnstt_dgram_cipher_new(mc->key, 0);
     mc->down = dnstt_dgram_cipher_new(mc->key, 1);
     if (!mc->up || !mc->down) return -1;
     return 0;
 }
-struct psk_io_ctx { dnstt_psk *n; };
-static int nw_write(void *ctx, const uint8_t *b, size_t n) { return dnstt_psk_write(((struct psk_io_ctx *)ctx)->n, b, n); }
-static int nw_read(void *ctx, uint8_t *b, size_t n) { return dnstt_psk_read(((struct psk_io_ctx *)ctx)->n, b, n); }
 
 /* ================= pompa query KCP client -> server ================= */
 struct srv_tp { struct wq *out; };
@@ -782,15 +771,12 @@ static int run_txt_child(const uint8_t priv[32], const uint8_t pub[32]) {
     }
     /* (d) datagram + stream TCP bersamaan dalam SATU sesi. */
     {
-        struct psk_io_ctx nctx = { mc->psk };
-        dnstt_io nio = { &nctx, nw_write, nw_read };
-        mc->smux = dnstt_smux_client_new(&nio);
-        CHECK(mc->smux != NULL, "[txt] GAGAL buat smux client");
-        dnstt_smux_stream *st = mc->smux ? dnstt_smux_open_stream(mc->smux) : NULL;
+        CHECK(mc->enet != NULL, "[txt] GAGAL buat enet client");
+        dnstt_enet_stream *st = mc->enet ? dnstt_enet_open_stream(mc->enet) : NULL;
         CHECK(st != NULL, "[txt] GAGAL buka stream TCP");
         static uint8_t tcpdata[5000], tcpback[5000];
         for (size_t i = 0; i < sizeof tcpdata; i++) tcpdata[i] = (uint8_t)(i * 13 + 5);
-        CHECK(st && dnstt_smux_write(st, tcpdata, sizeof tcpdata) == 0, "[txt] GAGAL tulis stream TCP");
+        CHECK(st && dnstt_enet_write(st, tcpdata, sizeof tcpdata) == 0, "[txt] GAGAL tulis stream TCP");
         /* selagi echo TCP berjalan, datagram bolak-balik */
         static uint8_t dg[50], dgrep[50];
         for (size_t i = 0; i < sizeof dg; i++) dg[i] = (uint8_t)(i + 77);
@@ -817,13 +803,13 @@ static int run_txt_child(const uint8_t priv[32], const uint8_t pub[32]) {
         uint32_t deadline = 0;
         (void)deadline;
         for (int tries = 0; tries < 200 && gotn < sizeof tcpback; tries++) {
-            long r = dnstt_smux_read_some_timeout(st, tcpback + gotn, sizeof tcpback - gotn, 100);
+            long r = dnstt_enet_read_some_timeout(st, tcpback + gotn, sizeof tcpback - gotn, 100);
             if (r > 0) gotn += (size_t)r;
         }
         CHECK(gotn == sizeof tcpback && memcmp(tcpback, tcpdata, sizeof tcpdata) == 0,
               "[txt] (d) echo TCP 5000 byte tidak kembali utuh (%zu byte)", gotn);
         printf("[txt] datagram + stream TCP 5000 byte bersamaan (1 sesi): OK\n");
-        if (st) dnstt_smux_close_stream(st);
+        if (st) dnstt_enet_close_stream(st);
     }
     /* (e) oversize 16385 byte: dibuang utuh, server tidak macet. */
     {

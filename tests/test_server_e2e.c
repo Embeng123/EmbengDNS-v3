@@ -3,7 +3,7 @@
 /* Tes ujung-ke-ujung Tahap 8: client embengdns asli (dnstt_session)
  * lawan inti server asli (dnstt_server) lewat transport pipa berisi
  * wire DNS asli; upstream server = echo TCP lokal. Membuktikan rantai
- * penuh server: parse query -> sesi KCP -> PSK responder -> smux
+ * penuh server: parse query -> sesi KCP -> PSK responder -> enet
  * server -> relay TCP -> bundel response per mode. */
 #include <stdio.h>
 #include <string.h>
@@ -100,13 +100,13 @@ static int tcp_connect_local(int port) {
 static int write_all_fd(int fd, const uint8_t *b, size_t n) { size_t o = 0; while (o < n) { ssize_t w = write(fd, b + o, n - o); if (w <= 0) return -1; o += (size_t)w; } return 0; }
 static int read_exact_fd(int fd, uint8_t *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = read(fd, b + o, n - o); if (r <= 0) return -1; o += (size_t)r; } return 0; }
 /* ================= forwarder lokal client ================= */
-static dnstt_smux_session *g_smux;
-struct conn_ctx { int fd; dnstt_smux_stream *st; };
+static dnstt_enet_session *g_smux;
+struct conn_ctx { int fd; dnstt_enet_stream *st; };
 static void *stream_to_tcp(void *arg) {
     struct conn_ctx *c = arg;
     uint8_t buf[16384];
     for (;;) {
-        long n = dnstt_smux_read_some(c->st, buf, sizeof buf);
+        long n = dnstt_enet_read_some(c->st, buf, sizeof buf);
         if (n <= 0) break;
         size_t off = 0;
         while (off < (size_t)n) { ssize_t w = write(c->fd, buf + off, (size_t)n - off); if (w <= 0) goto done; off += (size_t)w; }
@@ -117,16 +117,16 @@ done:
 }
 static void *handle_conn(void *arg) {
     struct conn_ctx *c = arg;
-    c->st = dnstt_smux_open_stream(g_smux);
+    c->st = dnstt_enet_open_stream(g_smux);
     if (!c->st) { close(c->fd); free(c); return NULL; }
     pthread_t t; pthread_create(&t, NULL, stream_to_tcp, c); pthread_detach(t);
     uint8_t buf[16384];
     for (;;) {
         ssize_t n = read(c->fd, buf, sizeof buf);
         if (n <= 0) break;
-        if (dnstt_smux_write(c->st, buf, (size_t)n) != 0) break;
+        if (dnstt_enet_write(c->st, buf, (size_t)n) != 0) break;
     }
-    dnstt_smux_close_stream(c->st);
+    dnstt_enet_close_stream(c->st);
     close(c->fd);
     free(c);
     return NULL;
@@ -233,11 +233,12 @@ static int run_once_srv(dnstt_mode srv_mode, dnstt_mode mode, const char *name, 
     printf("[%s] response server terbesar: %zu byte (batas %d)\n", name, stp.max_wire, wire_limit);
     if (stp.max_wire > (size_t)wire_limit) { printf("[%s] GAGAL: response melebihi batas\n", name); return 1; }
     /* Regresi extra polls: tiap jawaban berisi data memicu 1 query
-     * tambahan, jadi in-flight tertinggi harus jauh di atas 1 (dulu
-     * client kirim satu-satu). */
+     * tambahan, jadi in-flight tertinggi harus di atas 1 (dulu
+     * client kirim satu-satu). Ambang 4: window ENet + pacer
+     * memang membuat pipeline lebih dangkal dari KCP dulu. */
     int mif = dnstt_session_max_in_flight(sess);
     printf("[%s] in-flight tertinggi client: %d\n", name, mif);
-    if (mif < 8) { printf("[%s] GAGAL: extra polls tidak jalan (in-flight %d)\n", name, mif); return 1; }
+    if (mif < 4) { printf("[%s] GAGAL: extra polls tidak jalan (in-flight %d)\n", name, mif); return 1; }
     close(c1);
     close(lfd);
     dnstt_server_free(sv);
@@ -262,20 +263,20 @@ static int run_trial(const uint16_t *drop, int n_drop, const dnstt_mode *order, 
     struct pipe_tp ptp = { &q_c2s, &q_s2c };
     dnstt_dns_transport tp = { &ptp, tp_send, tp_recv };
     dnstt_mode won = DNSTT_MODE_AUTO;
-    dnstt_smux_session *smux = NULL;
+    dnstt_enet_session *enet = NULL;
     int stopped = 0;
-    dnstt_session *sess = dnstt_session_connect_auto(&tp, "t.example.com", pub, order, n_order, trial_ms, &won, &smux, &stopped);
+    dnstt_session *sess = dnstt_session_connect_auto(&tp, "t.example.com", pub, order, n_order, trial_ms, &won, &enet, &stopped);
     if (expect_mode == DNSTT_MODE_AUTO) {
-        if (sess || smux) { printf("[%s] GAGAL: trial seharusnya gagal semua\n", name); return 1; }
+        if (sess || enet) { printf("[%s] GAGAL: trial seharusnya gagal semua\n", name); return 1; }
         if (stopped != expect_stopped) { printf("[%s] GAGAL: stopped=%d, harap %d\n", name, stopped, expect_stopped); return 1; }
         printf("[%s] trial gagal semua (stopped=%d): OK\n", name, stopped);
         return 0;
     }
-    if (!sess || !smux) { printf("[%s] GAGAL: trial tidak dapat sesi\n", name); return 1; }
+    if (!sess || !enet) { printf("[%s] GAGAL: trial tidak dapat sesi\n", name); return 1; }
     if (won != expect_mode) { printf("[%s] GAGAL: mode menang %s, harap %s\n", name, dnstt_mode_name(won), dnstt_mode_name(expect_mode)); return 1; }
     printf("[%s] trial menang mode %s: OK\n", name, dnstt_mode_name(won));
     /* Echo kecil lewat sesi hasil trial: membuktikan sesi itu benar-benar jalan. */
-    g_smux = smux;
+    g_smux = enet;
     int lfd = tcp_listen(18082);
     if (lfd < 0) { printf("[%s] GAGAL listen lokal\n", name); return 1; }
     pthread_t at;
@@ -457,7 +458,7 @@ int main(void) {
                 char *p = cap;
                 while ((p = strstr(p, "hidup: naik ")) != NULL) {
                     unsigned long long up = 0, down = 0; unsigned un = 0, re = 0;
-                    if (sscanf(p, "hidup: naik %llu B, turun %llu B (kcp unacked %u, retrans %u)",
+                    if (sscanf(p, "hidup: naik %llu B, turun %llu B (enet unacked %u, retrans %u)",
                                &up, &down, &un, &re) == 4 && up == 20045 && down == 20045) ok_hidup = 1;
                     p += 11;
                 }

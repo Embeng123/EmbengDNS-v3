@@ -135,13 +135,13 @@ static int tcp_connect_local(int port) {
 static int write_all_fd(int fd, const uint8_t *b, size_t n) { size_t o = 0; while (o < n) { ssize_t w = write(fd, b + o, n - o); if (w <= 0) return -1; o += (size_t)w; } return 0; }
 
 /* ================= forwarder lokal (1 client ber-stream) ================= */
-static dnstt_smux_session *g_smux = NULL;
-struct conn_ctx { int fd; dnstt_smux_stream *st; };
+static dnstt_enet_session *g_smux = NULL;
+struct conn_ctx { int fd; dnstt_enet_stream *st; };
 static void *stream_to_tcp(void *arg) {
     struct conn_ctx *c = arg;
     uint8_t buf[16384];
     for (;;) {
-        long n = dnstt_smux_read_some(c->st, buf, sizeof buf);
+        long n = dnstt_enet_read_some(c->st, buf, sizeof buf);
         if (n <= 0) break;
         size_t off = 0;
         while (off < (size_t)n) { ssize_t w = write(c->fd, buf + off, (size_t)n - off); if (w <= 0) goto done; off += (size_t)w; }
@@ -152,16 +152,16 @@ done:
 }
 static void *handle_conn(void *arg) {
     struct conn_ctx *c = arg;
-    c->st = dnstt_smux_open_stream(g_smux);
+    c->st = dnstt_enet_open_stream(g_smux);
     if (!c->st) { close(c->fd); free(c); return NULL; }
     pthread_t t; pthread_create(&t, NULL, stream_to_tcp, c); pthread_detach(t);
     uint8_t buf[16384];
     for (;;) {
         ssize_t n = read(c->fd, buf, sizeof buf);
         if (n <= 0) break;
-        if (dnstt_smux_write(c->st, buf, (size_t)n) != 0) break;
+        if (dnstt_enet_write(c->st, buf, (size_t)n) != 0) break;
     }
-    dnstt_smux_close_stream(c->st);
+    dnstt_enet_close_stream(c->st);
     close(c->fd);
     free(c);
     return NULL;
@@ -181,7 +181,7 @@ static void *accept_main(void *arg) {
 }
 
 /* ================= connect client (di thread) ================= */
-struct conn_arg { int id; dnstt_mode mode; const uint8_t *pub; dnstt_smux_session *smux; dnstt_session *sess; struct pipe_tp *ptp; };
+struct conn_arg { int id; dnstt_mode mode; const uint8_t *pub; dnstt_enet_session *enet; dnstt_session *sess; struct pipe_tp *ptp; };
 static void *connect_thread(void *arg) {
     struct conn_arg *ca = arg;
     /* ptp HARUS di heap, bukan stack: thread recv/poll sesi client
@@ -200,7 +200,7 @@ static void *connect_thread(void *arg) {
     if (!sess) return NULL;
     if (ca->mode != DNSTT_MODE_TXT) dnstt_session_set_mode(sess, ca->mode);
     ca->sess = sess;
-    ca->smux = dnstt_session_connect_timeout(sess, ca->pub, 10000);
+    ca->enet = dnstt_session_connect_timeout(sess, ca->pub, 10000);
     return NULL;
 }
 static void msleep(long ms) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
@@ -227,12 +227,12 @@ static int setup_server(const uint8_t priv[32], int n_clients) {
 }
 static int start_connects(struct conn_arg *cas, pthread_t *ths, int n, const uint8_t pub[32], const dnstt_mode *modes) {
     for (int i = 0; i < n; i++) {
-        cas[i].id = i; cas[i].mode = modes[i]; cas[i].pub = pub; cas[i].smux = NULL; cas[i].sess = NULL; cas[i].ptp = NULL;
+        cas[i].id = i; cas[i].mode = modes[i]; cas[i].pub = pub; cas[i].enet = NULL; cas[i].sess = NULL; cas[i].ptp = NULL;
         if (pthread_create(&ths[i], NULL, connect_thread, &cas[i]) != 0) return -1;
     }
     return 0;
 }
-/* Tunggu semua connect selesai (dengan batas): 1 = semua dapat smux, 0 = ada yang gagal. */
+/* Tunggu semua connect selesai (dengan batas): 1 = semua dapat enet, 0 = ada yang gagal. */
 static int join_connects(pthread_t *ths, struct conn_arg *cas, int n, long timeout_ms) {
     long waited = 0;
     for (int i = 0; i < n; i++) {
@@ -243,7 +243,7 @@ static int join_connects(pthread_t *ths, struct conn_arg *cas, int n, long timeo
         waited++;
     }
     (void)waited;
-    for (int i = 0; i < n; i++) if (!cas[i].smux) return 0;
+    for (int i = 0; i < n; i++) if (!cas[i].enet) return 0;
     return 1;
 }
 
@@ -268,7 +268,7 @@ static int scen_active_stream(const uint8_t priv[32], const uint8_t pub[32]) {
     struct conn_arg cas[2]; pthread_t ths[2];
     if (start_connects(cas, ths, 2, pub, modes) != 0) return 1;
     if (!join_connects(ths, cas, 2, 10000)) return 1;
-    g_smux = cas[0].smux;
+    g_smux = cas[0].enet;
     int lfd = tcp_listen(18082);
     if (lfd < 0) return 1;
     pthread_t at;
@@ -306,7 +306,7 @@ static int scen_many(const uint8_t priv[32], const uint8_t pub[32]) {
     struct conn_arg cas[8]; pthread_t ths[8];
     if (start_connects(cas, ths, 8, pub, modes) != 0) return 1;
     if (!join_connects(ths, cas, 8, 10000)) return 1;
-    g_smux = cas[0].smux;
+    g_smux = cas[0].enet;
     int lfd = tcp_listen(18082);
     if (lfd < 0) return 1;
     pthread_t at;

@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 /* Tes ujung-ke-ujung Tahap 5: seluruh tumpukan client embengdns
- * (TCP lokal -> smux -> PSK -> KCP -> wire DNS) lawan server mini
+ * (TCP lokal -> enet -> PSK -> KCP -> wire DNS) lawan server mini
  * yang memakai blok yang sama dari sisi server (KCP + PSK responder
- * psk-c + smux echo), disambung transport pipa berisi wire DNS asli.
+ * psk-c + enet echo), disambung transport pipa berisi wire DNS asli.
  * UDP sandbox terblokir total, jadi pipa menggantikan soket UDP;
  * format wire DNS-nya tetap yang asli. */
 #include <stdio.h>
@@ -52,12 +52,12 @@ static const char *DOMAIN = "t.example.com";
 static uint8_t SERVER_PRIV[32], SERVER_PUB[32];
 struct server {
     struct wq *in, *out;             /* query masuk, response keluar */
-    dnstt_kcp_stream *ks;
+    dnstt_enet_session *ks;
     pthread_mutex_t pend_mu;
     uint8_t pend[256][512]; size_t pend_len[256]; int pend_count;
     int started;
 };
-static int srv_kcp_output(const uint8_t *pkt, size_t len, void *user) {
+static int srv_enet_output(const uint8_t *pkt, size_t len, void *user) {
     struct server *sv = user;
     pthread_mutex_lock(&sv->pend_mu);
     if (sv->pend_count < 256 && len <= 512) { memcpy(sv->pend[sv->pend_count], pkt, len); sv->pend_len[sv->pend_count] = len; sv->pend_count++; }
@@ -132,11 +132,11 @@ static void *server_loop(void *arg) {
         size_t pkt_len = 0; uint32_t conv = 0;
         int has = query_to_packet(wire, (size_t)n, pkt, &pkt_len, &conv);
         if (has && !sv->started) {
-            int mtu = dnstt_kcp_mtu_for_domain(DOMAIN);
-            sv->ks = dnstt_kcp_stream_new(conv, mtu, srv_kcp_output, sv);
+            int mtu = dnstt_enet_mtu_for_domain(DOMAIN);
+            sv->ks = dnstt_enet_new(conv, mtu, 1, srv_enet_output, sv);
             sv->started = 1;
         }
-        if (has && sv->ks) dnstt_kcp_stream_input(sv->ks, pkt, pkt_len);
+        if (has && sv->ks) dnstt_enet_input(sv->ks, pkt, pkt_len);
         /* beri waktu KCP memproses, lalu kumpulkan paket downstream */
         struct timespec ts = { 0, 30 * 1000 * 1000 }; nanosleep(&ts, NULL);
         uint8_t payload[8192]; size_t plen = 0;
@@ -162,55 +162,42 @@ static void *server_loop(void *arg) {
     }
     return NULL;
 }
-/* --- aplikasi server: PSK responder + smux echo --- */
-struct srv_psk { dnstt_psk *n; pthread_mutex_t wmu; };
-static int srv_psk_write(void *ctx, const uint8_t *buf, size_t len) {
-    struct srv_psk *sc = ctx; pthread_mutex_lock(&sc->wmu);
-    int rc = dnstt_psk_write(sc->n, buf, len); pthread_mutex_unlock(&sc->wmu); return rc;
-}
-static int srv_psk_read(void *ctx, uint8_t *buf, size_t len) {
-    return dnstt_psk_read(((struct srv_psk *)ctx)->n, buf, len);
+/* --- aplikasi server: handshake PSK+ENet, echo per aliran --- */
+static void *echo_stream(void *arg) {
+    dnstt_enet_stream *st = arg;
+    uint8_t buf[16384];
+    for (;;) {
+        long n = dnstt_enet_read_some(st, buf, sizeof buf);
+        if (n <= 0) break;
+        if (dnstt_enet_write(st, buf, (size_t)n) != 0) break;
+    }
+    dnstt_enet_close_stream(st);
+    return NULL;
 }
 static void *server_app(void *arg) {
     struct server *sv = arg;
     while (!sv->started) { struct timespec ts = { 0, 10 * 1000 * 1000 }; nanosleep(&ts, NULL); }
-    dnstt_io kio = dnstt_kcp_stream_io(sv->ks);
-    /* handshake PSK responder */
-    dnstt_psk *psk = dnstt_psk_server_new(&kio, SERVER_PRIV);
-    if (!psk) { fprintf(stderr, "[server] handshake PSK gagal\n"); return NULL; }
-    struct srv_psk sc; sc.n = psk; pthread_mutex_init(&sc.wmu, NULL);
-    fprintf(stderr, "[server] handshake PSK OK\n");
-    dnstt_io nio = { &sc, srv_psk_write, srv_psk_read };
-    /* smux echo loop */
-    for (;;) {
-        uint8_t hdr[8];
-        if (nio.read_exact(nio.ctx, hdr, 8) != 0) return NULL;
-        uint8_t cmd = hdr[1];
-        uint16_t len = (uint16_t)(hdr[2] | (hdr[3] << 8));
-        uint32_t sid = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
-        static uint8_t data[65536];
-        if (cmd == 4) { uint8_t upd[8]; if (nio.read_exact(nio.ctx, upd, 8) != 0) return NULL; continue; }
-        if (len > 0 && nio.read_exact(nio.ctx, data, len) != 0) return NULL;
-        if (cmd == 2) { /* PSH: echo kembali (srv_psk_write sudah mengunci wmu) */
-            uint8_t oh[8]; memcpy(oh, hdr, 8);
-            if (nio.write_all(nio.ctx, oh, 8) != 0) return NULL;
-            if (len > 0 && nio.write_all(nio.ctx, data, len) != 0) return NULL;
-        } else if (cmd == 1) { /* FIN: balas FIN */
-            uint8_t oh[8]; memcpy(oh, hdr, 8);
-            nio.write_all(nio.ctx, oh, 8);
-            (void)sid;
-        }
+    if (dnstt_enet_handshake(sv->ks, SERVER_PRIV, dnstt_now_ms() + 30000, NULL) != 0) {
+        fprintf(stderr, "[server] handshake gagal\n");
+        return NULL;
     }
-    return NULL;
+    fprintf(stderr, "[server] handshake OK\n");
+    for (;;) {
+        dnstt_enet_stream *st = dnstt_enet_accept_stream(sv->ks);
+        if (!st) return NULL;
+        pthread_t th;
+        if (pthread_create(&th, NULL, echo_stream, st) == 0) pthread_detach(th);
+        else dnstt_enet_close_stream(st);
+    }
 }
 /* ================= forwarder lokal (pola sama seperti main.c) ================= */
-static dnstt_smux_session *g_smux;
-struct conn_ctx { int fd; dnstt_smux_stream *st; };
+static dnstt_enet_session *g_smux;
+struct conn_ctx { int fd; dnstt_enet_stream *st; };
 static void *stream_to_tcp(void *arg) {
     struct conn_ctx *c = arg;
     uint8_t buf[16384];
     for (;;) {
-        long n = dnstt_smux_read_some(c->st, buf, sizeof buf);
+        long n = dnstt_enet_read_some(c->st, buf, sizeof buf);
         if (n <= 0) break;
         size_t off = 0;
         while (off < (size_t)n) { ssize_t w = write(c->fd, buf + off, (size_t)n - off); if (w <= 0) goto done; off += (size_t)w; }
@@ -221,16 +208,16 @@ done:
 }
 static void *handle_conn(void *arg) {
     struct conn_ctx *c = arg;
-    c->st = dnstt_smux_open_stream(g_smux);
+    c->st = dnstt_enet_open_stream(g_smux);
     if (!c->st) { close(c->fd); free(c); return NULL; }
     pthread_t t; pthread_create(&t, NULL, stream_to_tcp, c); pthread_detach(t);
     uint8_t buf[16384];
     for (;;) {
         ssize_t n = read(c->fd, buf, sizeof buf);
         if (n <= 0) break;
-        if (dnstt_smux_write(c->st, buf, (size_t)n) != 0) break;
+        if (dnstt_enet_write(c->st, buf, (size_t)n) != 0) break;
     }
-    dnstt_smux_close_stream(c->st);
+    dnstt_enet_close_stream(c->st);
     close(c->fd);
     free(c);
     return NULL;
@@ -265,8 +252,8 @@ int main(void) {
     dnstt_session *sess = dnstt_session_new(&tp, DOMAIN, -1);
     if (!sess) { printf("GAGAL buat sesi\n"); return 1; }
     g_smux = dnstt_session_connect(sess, SERVER_PUB);
-    if (!g_smux) { printf("GAGAL handshake sesi (KCP/PSK/smux)\n"); return 1; }
-    printf("sesi penuh: OK (KCP lewat wire DNS + PSK + smux tersambung)\n");
+    if (!g_smux) { printf("GAGAL handshake sesi (KCP/PSK/enet)\n"); return 1; }
+    printf("sesi penuh: OK (KCP lewat wire DNS + PSK + enet tersambung)\n");
     /* listener lokal seperti main.c */
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1; setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);

@@ -570,7 +570,7 @@ static void test_psk_dgram_key(void) {
         sscanf(privhex + 2 * i, "%2x", &v);
         priv[i] = (uint8_t)v;
     }
-    CHECK(dnstt_psk_pubkey_from_privkey(priv, pub) == 0, "derive pubkey");
+    memcpy(pub, priv, 32); /* PSK: kunci sama dua sisi, tidak ada pubkey */
     int c2s[2], s2c[2];
     CHECK(pipe(c2s) == 0 && pipe(s2c) == 0, "pipe");
     struct srv_arg sa;

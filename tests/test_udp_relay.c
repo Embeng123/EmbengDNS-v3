@@ -317,13 +317,13 @@ static int tcp_connect_local(int port) {
 }
 static int write_all_fd(int fd, const uint8_t *b, size_t n) { size_t o = 0; while (o < n) { ssize_t w = write(fd, b + o, n - o); if (w <= 0) return -1; o += (size_t)w; } return 0; }
 static int read_exact_fd(int fd, uint8_t *b, size_t n) { size_t o = 0; while (o < n) { ssize_t r = read(fd, b + o, n - o); if (r <= 0) return -1; o += (size_t)r; } return 0; }
-static dnstt_smux_session *g_smux;
-struct conn_ctx { int fd; dnstt_smux_stream *st; };
+static dnstt_enet_session *g_smux;
+struct conn_ctx { int fd; dnstt_enet_stream *st; };
 static void *stream_to_tcp(void *arg) {
     struct conn_ctx *c = arg;
     uint8_t buf[16384];
     for (;;) {
-        long n = dnstt_smux_read_some(c->st, buf, sizeof buf);
+        long n = dnstt_enet_read_some(c->st, buf, sizeof buf);
         if (n <= 0) break;
         size_t off = 0;
         while (off < (size_t)n) { ssize_t w = write(c->fd, buf + off, (size_t)n - off); if (w <= 0) goto done; off += (size_t)w; }
@@ -334,16 +334,16 @@ done:
 }
 static void *handle_conn(void *arg) {
     struct conn_ctx *c = arg;
-    c->st = dnstt_smux_open_stream(g_smux);
+    c->st = dnstt_enet_open_stream(g_smux);
     if (!c->st) { close(c->fd); free(c); return NULL; }
     pthread_t t; pthread_create(&t, NULL, stream_to_tcp, c); pthread_detach(t);
     uint8_t buf[16384];
     for (;;) {
         ssize_t n = read(c->fd, buf, sizeof buf);
         if (n <= 0) break;
-        if (dnstt_smux_write(c->st, buf, (size_t)n) != 0) break;
+        if (dnstt_enet_write(c->st, buf, (size_t)n) != 0) break;
     }
-    dnstt_smux_close_stream(c->st);
+    dnstt_enet_close_stream(c->st);
     close(c->fd);
     free(c);
     return NULL;
@@ -387,22 +387,22 @@ static int e2e_setup(struct e2e_env *e, const uint8_t priv[32], const uint8_t pu
     return 0;
 }
 /* ================= bantu frame relay ================= */
-static int relay_write_frame(dnstt_smux_stream *st, const uint8_t ip[4], uint16_t port,
+static int relay_write_frame(dnstt_enet_stream *st, const uint8_t ip[4], uint16_t port,
                              const uint8_t *payload, size_t len) {
     static __thread uint8_t frame[8 + DNSTT_UDP_RELAY_MAX_PAYLOAD];
     long n = dnstt_udp_frame_encode(ip, port, payload, len, frame, sizeof frame);
     if (n < 0) return -1;
-    return dnstt_smux_write(st, frame, (size_t)n);
+    return dnstt_enet_write(st, frame, (size_t)n);
 }
-static int relay_read_frame(dnstt_smux_stream *st, uint8_t ip[4], uint16_t *port,
+static int relay_read_frame(dnstt_enet_stream *st, uint8_t ip[4], uint16_t *port,
                             uint8_t *payload, size_t cap, size_t *out_len) {
     uint8_t hdr[8];
-    long h = dnstt_smux_read(st, hdr, 8);
+    long h = dnstt_enet_read(st, hdr, 8);
     if (h != 8) return -1;
     uint16_t plen;
     if (dnstt_udp_frame_decode_hdr(hdr, ip, port, &plen) != 0) return -1;
     if (plen > cap) return -1;
-    long r = dnstt_smux_read(st, payload, plen);
+    long r = dnstt_enet_read(st, payload, plen);
     if (r != plen) return -1;
     *out_len = plen;
     return 0;
@@ -415,9 +415,9 @@ static int run_relay_child(const uint8_t priv[32], const uint8_t pub[32]) {
     static struct e2e_env e;
     if (e2e_setup(&e, priv, pub, 1) != 0) { printf("[relay] GAGAL setup sesi\n"); return 1; }
     printf("[relay] handshake client <-> server: OK\n");
-    dnstt_smux_stream *relay = dnstt_smux_open_stream(g_smux);
+    dnstt_enet_stream *relay = dnstt_enet_open_stream(g_smux);
     if (!relay) { printf("[relay] GAGAL buka stream relay\n"); return 1; }
-    if (dnstt_smux_write(relay, dnstt_udp_relay_magic, DNSTT_UDP_RELAY_MAGIC_LEN) != 0) {
+    if (dnstt_enet_write(relay, dnstt_udp_relay_magic, DNSTT_UDP_RELAY_MAGIC_LEN) != 0) {
         printf("[relay] GAGAL kirim magic\n"); return 1;
     }
     printf("[relay] stream relay dibuka + magic terkirim: OK\n");
@@ -482,11 +482,11 @@ static int run_relay_child(const uint8_t priv[32], const uint8_t pub[32]) {
     printf("[relay] tujuan private lewat relay diblokir server: OK\n");
     /* frame rusak: panjang 16385 -> server harus menutup stream */
     uint8_t badhdr[8] = { 1, 2, 3, 4, 0, 53, 0x40, 0x01 };
-    if (dnstt_smux_write(relay, badhdr, 8) != 0) {
+    if (dnstt_enet_write(relay, badhdr, 8) != 0) {
         printf("[relay] GAGAL tulis header rusak\n"); return 1;
     }
     uint8_t one;
-    long rr = dnstt_smux_read(relay, &one, 1);
+    long rr = dnstt_enet_read(relay, &one, 1);
     if (rr > 0) { printf("[relay] GAGAL: stream tidak ditutup setelah frame rusak\n"); return 1; }
     printf("[relay] frame rusak (len 16385) -> stream ditutup: OK\n");
     /* TCP sesudah relay: stream baru harus tetap jalan */

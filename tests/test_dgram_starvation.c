@@ -3,7 +3,7 @@
  * reserve, datagram memakai cap penuh.
  *
  * Yang diuji:
- *  (limit) rumus batas KCP: reserve = min(16, cap/8),
+ *  (limit) rumus batas ENet: reserve = min(16, cap/8),
  *      batas = max(1, cap - reserve).
  *  (i) banjir kiriman KCP saat cap 128 -> total query keluar mentok
  *      di 112 (batas KCP), lalu burst datagram 4 fragmen TETAP
@@ -49,7 +49,6 @@
 #include <time.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include "ikcp.h"
 #include "../src/dnstt_session.c"
 
 static int fails = 0;
@@ -57,20 +56,23 @@ static int fails = 0;
     if (!(cond)) { printf("GAGAL: " __VA_ARGS__); printf("\n"); fails++; } \
 } while (0)
 
-/* ================= loopback ikcp buat (iii): output yang di-drop ================= */
-static unsigned char q3_ab[1 << 20], q3_ba[1 << 20];
-static size_t q3_ab_len, q3_ba_len;
-static int q3_tick_now, q3_drop_until_tick; /* buang output pengirim bila tick < ini */
-static int out3_a(const char *buf, int len, ikcpcb *kcp, void *user) {
-    (void)kcp; (void)user;
-    if (q3_tick_now < q3_drop_until_tick) return -1; /* gate: drop, ikcp mengabaikan */
-    memcpy(q3_ab + q3_ab_len, buf, (size_t)len); q3_ab_len += (size_t)len;
-    return 0;
+/* ================= pasangan ENet buat (iii): output di-drop ================= */
+static dnstt_enet_session *g3_c, *g3_s;
+static volatile uint32_t g3_drop_until_ms;
+static int out3_c(const uint8_t *pkt, size_t len, void *user) {
+    (void)user;
+    if ((int32_t)(dnstt_now_ms() - g3_drop_until_ms) < 0) return -1; /* gate drop */
+    return g3_s ? dnstt_enet_input(g3_s, pkt, len) : -1;
 }
-static int out3_b(const char *buf, int len, ikcpcb *kcp, void *user) {
-    (void)kcp; (void)user;
-    memcpy(q3_ba + q3_ba_len, buf, (size_t)len); q3_ba_len += (size_t)len;
-    return 0;
+static int out3_s(const uint8_t *pkt, size_t len, void *user) {
+    (void)user;
+    return g3_c ? dnstt_enet_input(g3_c, pkt, len) : -1;
+}
+static void *g3_srv_main(void *arg) {
+    (void)arg;
+    uint8_t psk[32]; memset(psk, 0x33, sizeof psk);
+    dnstt_enet_handshake(g3_s, psk, dnstt_now_ms() + 30000, NULL);
+    return NULL;
 }
 
 /* ================= transport blackhole ================= */
@@ -154,21 +156,21 @@ static int window_step(dnstt_session *s, int cap, int sent, int lost) {
 }
 
 int main(void) {
-    /* ---------- (limit) rumus batas KCP ---------- */
-    CHECK(dnstt_kcp_in_flight_limit(128) == 112, "limit(128) harus 112, dapat %d",
-          dnstt_kcp_in_flight_limit(128));
-    CHECK(dnstt_kcp_in_flight_limit(64) == 56, "limit(64) harus 56, dapat %d",
-          dnstt_kcp_in_flight_limit(64));
-    CHECK(dnstt_kcp_in_flight_limit(16) == 14, "limit(16) harus 14, dapat %d",
-          dnstt_kcp_in_flight_limit(16));
-    CHECK(dnstt_kcp_in_flight_limit(9) == 8, "limit(9) harus 8, dapat %d",
-          dnstt_kcp_in_flight_limit(9));
-    CHECK(dnstt_kcp_in_flight_limit(8) == 7, "limit(8) harus 7, dapat %d",
-          dnstt_kcp_in_flight_limit(8));
-    CHECK(dnstt_kcp_in_flight_limit(2) == 2, "limit(2) harus 2, dapat %d",
-          dnstt_kcp_in_flight_limit(2));
-    CHECK(dnstt_kcp_in_flight_limit(1) == 1, "limit(1) harus 1, dapat %d",
-          dnstt_kcp_in_flight_limit(1));
+    /* ---------- (limit) rumus batas ENet ---------- */
+    CHECK(dnstt_enet_in_flight_limit(128) == 112, "limit(128) harus 112, dapat %d",
+          dnstt_enet_in_flight_limit(128));
+    CHECK(dnstt_enet_in_flight_limit(64) == 56, "limit(64) harus 56, dapat %d",
+          dnstt_enet_in_flight_limit(64));
+    CHECK(dnstt_enet_in_flight_limit(16) == 14, "limit(16) harus 14, dapat %d",
+          dnstt_enet_in_flight_limit(16));
+    CHECK(dnstt_enet_in_flight_limit(9) == 8, "limit(9) harus 8, dapat %d",
+          dnstt_enet_in_flight_limit(9));
+    CHECK(dnstt_enet_in_flight_limit(8) == 7, "limit(8) harus 7, dapat %d",
+          dnstt_enet_in_flight_limit(8));
+    CHECK(dnstt_enet_in_flight_limit(2) == 2, "limit(2) harus 2, dapat %d",
+          dnstt_enet_in_flight_limit(2));
+    CHECK(dnstt_enet_in_flight_limit(1) == 1, "limit(1) harus 1, dapat %d",
+          dnstt_enet_in_flight_limit(1));
     /* Cadangan burst prioritas (2026-12-12): burst biasa cap-cadangan
      * (cap/4 dijepit 4..16), prioritas cap penuh. */
     CHECK(dnstt_dgram_burst_limit(128, 0) == 112 &&
@@ -242,66 +244,34 @@ int main(void) {
           wire_sends);
     CHECK(dnstt_session_max_in_flight(s) <= 8,
           "max_in_flight tidak boleh > cap 8, dapat %d", dnstt_session_max_in_flight(s));
-    printf("banjir-8: OK (KCP mentok 7, burst 1 lolos, burst 2 dibuang utuh, maks %d)\n",
+    printf("banjir-8: OK (ENet mentok 7, burst 1 lolos, burst 2 dibuang utuh, maks %d)\n",
            dnstt_session_max_in_flight(s));
     dnstt_session_free(s);
 
-    /* ---------- (iii) segmen KCP yang di-drop tetap sampai utuh ---------- */
-    /* Loopback ikcp mentah dengan setelan produksi (nodelay 1,10,2,1,
-     * wndsize 512, mtu 140). Output pengirim dibuang (return -1, persis
-     * gate) selama 30 tick pertama — cukup untuk xmit >= dead_link
-     * (3 di tes ini, 20 di produksi), jadi state sender jadi -1 —
-     * lalu pengiriman dibuka lagi. */
-    ikcpcb *ka = ikcp_create(0x12345678, (void *)"a");
-    ikcpcb *kb = ikcp_create(0x12345678, (void *)"b");
-    CHECK(ka && kb, "ikcp_create gagal");
-    if (ka && kb) {
-        ka->output = out3_a; kb->output = out3_b;
-        ikcp_setmtu(ka, 140); ikcp_setmtu(kb, 140);
-        ikcp_nodelay(ka, 1, 10, 2, 1); ikcp_nodelay(kb, 1, 10, 2, 1);
-        ikcp_wndsize(ka, 512, 512); ikcp_wndsize(kb, 512, 512);
-        ka->stream = 1; kb->stream = 1;
-        /* dead_link produksi = 20, tapi RTO membesar tiap kirim-ulang
-         * (100->150->225 ms, ...) jadi 20x kirim butuh menit bila
-         * output terus dibuang. Turunkan ambang di TES saja jadi 3:
-         * jalur kode yang sama (state = -1 di ikcp_flush) terpicu
-         * cepat; yang diuji adalah "sesudah state=-1, koneksi tetap
-         * jalan", bukan angka 20-nya. */
-        ka->dead_link = 3;
-        unsigned char msg[5000], extra[1000], recvbuf[6000];
+    /* ---------- (iii) paket ENet yang di-drop tetap sampai utuh ---------- */
+    {
+        uint8_t psk[32]; memset(psk, 0x33, sizeof psk);
+        g3_s = dnstt_enet_new(0x12345678, 200, 1, out3_s, NULL);
+        g3_c = dnstt_enet_new(0x12345678, 200, 0, out3_c, NULL);
+        CHECK(g3_c && g3_s, "buat pasangan enet gagal");
+        pthread_t th3;
+        pthread_create(&th3, NULL, g3_srv_main, NULL);
+        CHECK(dnstt_enet_handshake(g3_c, psk, dnstt_now_ms() + 30000, NULL) == 0,
+              "handshake pasangan enet gagal");
+        pthread_join(th3, NULL);
+        dnstt_enet_stream *cs = dnstt_enet_open_stream(g3_c);
+        dnstt_enet_stream *ss3 = dnstt_enet_accept_stream(g3_s);
+        CHECK(cs && ss3, "buka/accept stream pasangan gagal");
+        static unsigned char msg[5000], recvbuf[5000];
         for (int i = 0; i < 5000; i++) msg[i] = (unsigned char)(i * 7 + 3);
-        for (int i = 0; i < 1000; i++) extra[i] = (unsigned char)(i * 11 + 5);
-        CHECK(ikcp_send(ka, (char *)msg, 5000) == 5000, "ikcp_send 5000 gagal");
-        q3_drop_until_tick = 30; /* buang semua output selama 30 tick */
-        int got = 0, now_ms = 0, saw_dead = 0, extra_sent = 0;
-        for (int tick = 0; tick < 20000 && got < 6000; tick++) {
-            q3_tick_now = tick;
-            now_ms += 10;
-            ikcp_update(ka, (IUINT32)now_ms);
-            ikcp_update(kb, (IUINT32)now_ms);
-            if (ka->state == (IUINT32)-1) saw_dead = 1;
-            if (q3_ab_len) { ikcp_input(kb, (char *)q3_ab, (long)q3_ab_len); q3_ab_len = 0; }
-            if (q3_ba_len) { ikcp_input(ka, (char *)q3_ba, (long)q3_ba_len); q3_ba_len = 0; }
-            int n = ikcp_recv(kb, (char *)recvbuf + got, (int)sizeof recvbuf - got);
-            if (n > 0) got += n;
-            /* Sesudah 5000 byte pertama sampai DAN state sudah -1,
-             * kirim 1000 byte tambahan lewat koneksi yang sama. */
-            if (!extra_sent && got >= 5000 && saw_dead) {
-                CHECK(ikcp_send(ka, (char *)extra, 1000) == 1000,
-                      "ikcp_send tambahan sesudah state=-1 gagal");
-                extra_sent = 1;
-            }
-        }
+        g3_drop_until_ms = dnstt_now_ms() + 2000; /* buang output 2 detik */
+        CHECK(dnstt_enet_write(cs, msg, sizeof msg) == 0, "tulis 5000 gagal");
+        long got = dnstt_enet_read(ss3, recvbuf, sizeof recvbuf);
         int sec_fails = fails;
-        CHECK(saw_dead, "state sender harus sempat jadi -1 (dead_link), tidak terjadi");
-        CHECK(got == 6000, "harus terima 6000 byte utuh sesudah drop+dead_link, dapat %d", got);
-        CHECK(got >= 5000 && memcmp(recvbuf, msg, 5000) == 0,
-              "5000 byte pertama rusak sesudah drop");
-        CHECK(got == 6000 && memcmp(recvbuf + 5000, extra, 1000) == 0,
-              "1000 byte tambahan sesudah state=-1 rusak/hilang");
-        printf("retransmit: %s (5000 byte utuh sesudah 30 tick di-drop, state sempat -1, "
-               "+1000 byte sesudahnya utuh)\n", fails == sec_fails ? "OK" : "ADA YANG GAGAL");
-        ikcp_release(ka); ikcp_release(kb);
+        CHECK(got == 5000 && memcmp(recvbuf, msg, 5000) == 0,
+              "5000 byte sesudah drop 2 detik rusak/hilang (got %ld)", got);
+        printf("retransmit: %s (5000 byte utuh sesudah output di-drop 2 detik)\n",
+               fails == sec_fails ? "OK" : "ADA YANG GAGAL");
     }
 
     /* ---------- (iv) hysteresis pemotong adaptif (fluktuasi #68) ---------- */
