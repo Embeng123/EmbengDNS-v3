@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """Sanity check struktur kartu log di activity_main.xml.
 
-Regresi 2026-12-15 (Galaxy A51): kartu log LinearLayout berbobot
-bersarang (kartu weight di kolom utama + ScrollView weight di
-dalam kartu) membuat ScrollView kolaps ke tinggi nol dan baris
-header terpusat vertikal — log tidak ter-render walau saklar nyala.
+Riwayat (Galaxy A51): screenshot header terpusat 2026-12-15
+ternyata APK lama yang gagal terpasang (signing berubah tiap
+build, PR #7) — bukan bukti struktur LinearLayout kolaps.
+Struktur LinearLayout (header anak pertama + ScrollView bobot 1)
+TERBUKTI me-render log di build Daniel 7dc3432. Kartu
+RelativeLayout PR #6 baru benar-benar terpasang di PR #8/#9 dan
+log tetap tidak muncul, jadi kartu dikembalikan ke LinearLayout.
 
 Struktur yang dijaga di sini:
-- layoutLog adalah RelativeLayout (bukan LinearLayout berbobot).
-- Header (layoutLogHeader) alignParentTop, berisi swLog +
+- layoutLog adalah LinearLayout vertikal berbobot 1 di kolom
+  utama (area tengah wrap_content, kartu mengisi sisa ruang).
+- Header (layoutLogHeader) anak pertama kartu, berisi swLog +
   btnClearLog.
-- scrollContent layout_below header + alignParentBottom,
-  tanpa layout_weight, berisi tvLog yang visible.
+- scrollContent tinggi 0dp + layout_weight 1, berisi tvLog
+  yang visible.
 
 Jalankan: python3 tests/check_log_layout.py
 """
@@ -45,17 +49,19 @@ def main():
     if card is None:
         errors.append("layoutLog tidak ditemukan")
         card = root
-    elif card.tag != "RelativeLayout":
-        errors.append(f"layoutLog harus RelativeLayout, bukan {card.tag}")
-    if attr(card, "orientation") is not None:
-        errors.append("layoutLog tidak boleh punya orientation")
+    elif card.tag != "LinearLayout":
+        errors.append(f"layoutLog harus LinearLayout, bukan {card.tag}")
+    if attr(card, "orientation") != "vertical":
+        errors.append("layoutLog harus orientation vertical")
+    if attr(card, "layout_weight") != "1":
+        errors.append("layoutLog harus layout_weight 1 (mengisi sisa ruang)")
 
     header = find_by_id(root, "layoutLogHeader")
     if header is None:
         errors.append("layoutLogHeader tidak ditemukan")
     else:
-        if attr(header, "layout_alignParentTop") != "true":
-            errors.append("header log harus alignParentTop")
+        if list(card)[0] is not header:
+            errors.append("header log harus anak pertama kartu")
         if attr(header, "layout_weight") is not None:
             errors.append("header log tidak boleh punya layout_weight")
         for vid in ("swLog", "btnClearLog"):
@@ -66,12 +72,10 @@ def main():
     if scroll is None:
         errors.append("scrollContent tidak ditemukan")
     else:
-        if attr(scroll, "layout_below") != "@id/layoutLogHeader":
-            errors.append("scrollContent harus layout_below header log")
-        if attr(scroll, "layout_alignParentBottom") != "true":
-            errors.append("scrollContent harus alignParentBottom")
-        if attr(scroll, "layout_weight") is not None:
-            errors.append("scrollContent tidak boleh punya layout_weight")
+        if attr(scroll, "layout_height") != "0dp":
+            errors.append("scrollContent harus layout_height 0dp")
+        if attr(scroll, "layout_weight") != "1":
+            errors.append("scrollContent harus layout_weight 1")
         if attr(scroll, "visibility") not in (None, "visible"):
             errors.append("scrollContent harus visible")
 
@@ -85,7 +89,7 @@ def main():
         for e in errors:
             print(f"GAGAL: {e}")
         return 1
-    print("OK: struktur kartu log benar (header di atas, area gulir penuh).")
+    print("OK: struktur kartu log benar (LinearLayout, header pertama, area gulir bobot 1).")
     return 0
 
 

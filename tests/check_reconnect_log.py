@@ -38,6 +38,14 @@ CHECKS = [
      "running && isConnected" in SVC and "START duplikat diabaikan" in SVC),
     ("START macet tetap mulai ulang", "Mulai ulang sambungan…" in SVC),
     ("log percobaan reconnect", "Percobaan ${attempt + 1}" in SVC),
+    ("flush log via Handler utama (bukan tvLog.postDelayed)",
+     "logFlushHandler.postDelayed" in MAIN and "tvLog.postDelayed({" not in MAIN),
+    ("baris diagnostik render langsung di tvLog",
+     "log siap. Ketuk SAMBUNGKAN." in MAIN),
+    ("onResume tidak menimpa enabled dari pref",
+     MAIN.count('getBoolean("log_enabled"') == 1),
+    ("paksa log nyala menyimpan pref",
+     'putBoolean("log_enabled", true)' in MAIN),
 ]
 
 def main():
