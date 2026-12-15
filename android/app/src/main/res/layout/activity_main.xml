@@ -119,18 +119,14 @@
 
     <!-- Tengah layar: status + ping + tombol lingkaran besar.
          Satu aksi utama saja, target sentuh besar nyaman jempol,
-         gaya aplikasi VPN pemula. Geometri PERSIS build Daniel
-         7dc3432 yang TERBUKTI me-render log di Galaxy A51
-         (2026-12-16 01:18): area tengah 0dp bobot 2, kartu log
-         0dp bobot 1 — kartu selalu dapat sepertiga sisa ruang
-         berapa pun tinggi isi area tengah (skala font besar
-         tidak bisa memerasnya sampai nol). Versi wrap_content
-         PR #3/#10 log-nya tidak muncul di HP Daniel. -->
+         gaya aplikasi VPN pemula. Area tengah 0dp bobot 1
+         mengisi sisa ruang di atas kartu log yang tingginya
+         tetap (lihat layoutLog). -->
     <LinearLayout
         android:id="@+id/layoutCenter"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="2"
+        android:layout_weight="1"
         android:gravity="center"
         android:orientation="vertical"
         android:paddingStart="16dp"
@@ -228,24 +224,21 @@
     </LinearLayout>
 
     <!-- Kartu log di bawah tombol konek, di atas footer embeng.
-         Bobot 1 lawan bobot 2 area tengah (geometri terbukti
-         build 7dc3432) + minHeight 180dp: kartu DIJAMIN terlihat
-         tanpa gulir layar, tidak bisa terperas nol oleh isi
-         area tengah. LinearLayout vertikal: header anak pertama
-         (selalu di atas), ScrollView bobot 1 mengisi sisa kartu.
-         Kartu RelativeLayout PR #6 tidak pernah terbukti di
-         lapangan, dan versi area-tengah-wrap_content PR #10 pun
-         log-nya tetap tidak muncul di HP Daniel. Margin/padding
-         horizontal tipis (8dp) supaya baris log selebar mungkin. -->
+         Tinggi wrap_content TANPA bobot: isinya header +
+         tvLog tinggi tetap 180dp. Bukti screenshot PR #14
+         (v0.1.83): kartu 279dp tapi log 0dp — distribusi
+         bobot di dalam kartu tidak bekerja di HP Daniel,
+         jadi area log tidak lagi mengandalkan bobot sama
+         sekali. Margin/padding horizontal tipis (8dp)
+         supaya baris log selebar mungkin. -->
     <LinearLayout
         android:id="@+id/layoutLog"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
+        android:layout_height="wrap_content"
         android:layout_marginStart="8dp"
         android:layout_marginTop="8dp"
         android:layout_marginEnd="8dp"
         android:layout_marginBottom="8dp"
-        android:layout_weight="1"
         android:minHeight="180dp"
         android:background="@drawable/bg_card"
         android:gravity="top"
@@ -313,16 +306,15 @@
              dan tidak ada latar inset/teks sama sekali — area
              ScrollView+tvLog tidak ter-gambar. Struktur bersarang
              itu dibuang: tvLog sendiri yang menggulir
-             (movementMethod di MainActivity), tinggi 0dp+bobot 1
-             mengisi sisa kartu di bawah header yang dipaku atas.
+             (movementMethod di MainActivity), tinggi TETAP
+             180dp tanpa bobot (bukti PR #14: bobot = log 0dp).
              Warna teks primary di atas inset: kontras >7:1 di
              tema terang maupun gelap (dijaga check_log_layout). -->
         <TextView
             android:id="@+id/tvLog"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
+            android:layout_height="180dp"
             android:layout_marginTop="8dp"
-            android:layout_weight="1"
             android:background="@drawable/bg_log"
             android:fadingEdge="none"
             android:fontFamily="monospace"

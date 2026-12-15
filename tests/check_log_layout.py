@@ -5,9 +5,9 @@ Riwayat (Galaxy A51): log tidak muncul pada PR #8/#9 (kartu
 RelativeLayout PR #6) dan tetap tidak muncul pada PR #10
 (LinearLayout, area tengah wrap_content + kartu bobot 1,
 termasuk baris diagnostik yang ditulis langsung ke tvLog).
-Satu-satunya geometri yang TERBUKTI me-render log di HP Daniel
-adalah build 7dc3432 (2026-12-16 01:18): area tengah 0dp
-bobot 2, kartu log 0dp bobot 1, tvLog minHeight 120dp.
+Screenshot PR #14 (v0.1.83): kartu 279dp, log 0dp — bobot
+di dalam kartu tidak terdistribusi di HP Daniel. Area log
+sekarang tinggi tetap tanpa bobot.
 
 Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
 - Root FrameLayout; kolom utama LinearLayout vertikal
@@ -15,13 +15,13 @@ Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
   dalam ScrollView).
 - Urutan anak kolom utama: header, layoutCenter, layoutLog,
   tvCopyright (footer di bawah kartu, tidak menimpa).
-- layoutCenter 0dp + bobot 2; layoutLog 0dp + bobot 1 +
-  minHeight >= 180dp.
+- layoutCenter 0dp + bobot 1; layoutLog wrap_content
+  tanpa bobot.
 - Header (layoutLogHeader) anak pertama kartu, berisi swLog +
   btnClearLog, tanpa tombol SALIN / teks "lengkap"/"pacer".
 - tvLog LANGSUNG anak kartu (tanpa ScrollView — screenshot
   2026-12-16 05:57 area ScrollView tidak ter-gambar, header
-  melayang di tengah kartu), 0dp + bobot 1, minHeight >= 140dp,
+  melayang di tengah kartu), tinggi tetap >= 160dp tanpa bobot,
   teks diagnostik XML, gravity kartu "top", label tvLogVersion.
 - Kontras tvLog vs inset bg_log >= 4.5:1 terang DAN gelap.
 
@@ -82,8 +82,8 @@ def main():
             errors.append("urutan kolom harus layoutCenter < layoutLog < tvCopyright")
 
     if center is not None:
-        if attr(center, "layout_height") != "0dp" or attr(center, "layout_weight") != "2":
-            errors.append("layoutCenter harus 0dp + bobot 2 (geometri terbukti 7dc3432)")
+        if attr(center, "layout_height") != "0dp" or attr(center, "layout_weight") != "1":
+            errors.append("layoutCenter harus 0dp + bobot 1")
 
     if card is None:
         card = root
@@ -92,10 +92,10 @@ def main():
             errors.append(f"layoutLog harus LinearLayout, bukan {card.tag}")
         if attr(card, "orientation") != "vertical":
             errors.append("layoutLog harus orientation vertical")
-        if attr(card, "layout_height") != "0dp" or attr(card, "layout_weight") != "1":
-            errors.append("layoutLog harus 0dp + bobot 1 (geometri terbukti 7dc3432)")
-        if dp_value(card, "minHeight") < 180:
-            errors.append("layoutLog harus minHeight >= 180dp (jaminan terlihat)")
+        if attr(card, "layout_height") != "wrap_content":
+            errors.append("layoutLog harus wrap_content")
+        if attr(card, "layout_weight") is not None:
+            errors.append("layoutLog tidak boleh punya layout_weight (bukti log 0dp)")
         if attr(card, "visibility") not in (None, "visible"):
             errors.append("layoutLog harus visible")
 
@@ -128,8 +128,10 @@ def main():
             errors.append("tvLog harus anak langsung kartu log")
         elif list(card).index(tv_log) != 1:
             errors.append("tvLog harus anak kedua kartu (sesudah header)")
-        if attr(tv_log, "layout_height") != "0dp" or attr(tv_log, "layout_weight") != "1":
-            errors.append("tvLog harus 0dp + bobot 1")
+        if dp_value(tv_log, "layout_height") < 160:
+            errors.append("tvLog harus tinggi tetap >= 160dp")
+        if attr(tv_log, "layout_weight") is not None:
+            errors.append("tvLog tidak boleh punya layout_weight (bukti log 0dp)")
         if attr(tv_log, "visibility") not in (None, "visible"):
             errors.append("tvLog harus visible")
         if dp_value(tv_log, "minHeight") < 140:
