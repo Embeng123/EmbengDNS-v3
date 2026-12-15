@@ -222,18 +222,23 @@
     <!-- Kartu log kecil di bawah: kira-kira sepertiga layar (bobot 1
          lawan bobot 2 area tengah), bukan memenuhi layar. Baris ikon
          jeda/hapus nempel tetap di atas kartu; yang tergulir hanya
-         teks log di area gulir internal di bawahnya. -->
+         teks log di area gulir internal di bawahnya. Margin/padding
+         horizontal sengaja tipis (8dp) supaya baris log selebar
+         mungkin dan tidak cepat wrap. -->
     <LinearLayout
         android:id="@+id/layoutLog"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginStart="16dp"
-        android:layout_marginEnd="16dp"
+        android:layout_marginStart="8dp"
+        android:layout_marginEnd="8dp"
         android:layout_marginBottom="8dp"
         android:layout_weight="1"
         android:background="@drawable/bg_card"
         android:orientation="vertical"
-        android:padding="12dp">
+        android:paddingStart="8dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="12dp">
 
         <!-- Baris alat log di UI utama: saklar matikan/nyalakan log
              (pindah dari Pengaturan), salin, hapus. -->
@@ -311,10 +316,10 @@
                 android:gravity="top"
                 android:lineSpacingExtra="1dp"
                 android:minHeight="120dp"
-                android:padding="12dp"
+                android:padding="8dp"
                 android:textColor="@color/embeng_text_secondary"
                 android:textIsSelectable="true"
-                android:textSize="11sp" />
+                android:textSize="10.5sp" />
         </ScrollView>
     </LinearLayout>
 
