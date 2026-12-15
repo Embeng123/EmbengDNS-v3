@@ -400,15 +400,16 @@ class EmbengVpnService : VpnService() {
 
     /**
      * R6: jumlah soket UDP efektif dari parameter link (&usocks=).
-     * Default mesin 1 (satu port UDP per terowongan). Hanya 1, 2, atau
-     * 4 yang diteruskan (bukan rentang — 3 tidak valid); nilai aneh
-     * dinormalkan ke 1 (sekali per START). Nilai 1 eksplisit = default,
-     * tanpa flag -s. Mesin C menolak selain 1/2/4 dengan return 2.
+     * Bawaan 2 soket persisten per terowongan (2 terowongan = 4
+     * tuple CGNAT, beban PPS per flow terbagi; panduan pool 4-8).
+     * Hanya 1, 2, atau 4 yang diteruskan; kosong/aneh = bawaan 2,
+     * nilai 1 eksplisit tetap dihormati (preset Hemat). Mesin C
+     * menolak selain 1/2/4 dengan return 2.
      */
     private fun effectiveUsocks(raw: String): Int {
         val v = raw.trim().toIntOrNull()
         if (v == null || (v != 1 && v != 2 && v != 4)) {
-            return 1
+            return 2
         }
         return v
     }

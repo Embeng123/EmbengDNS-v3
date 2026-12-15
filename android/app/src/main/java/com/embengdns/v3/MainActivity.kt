@@ -807,7 +807,7 @@ class MainActivity : AppCompatActivity() {
                 ednsValue = ""; windowValue = "ngegas"
             }
             else -> {
-                usocksValue = "1"; modeJalurValue = ""
+                usocksValue = "2"; modeJalurValue = ""
                 ednsValue = ""; windowValue = ""
             }
         }
@@ -828,7 +828,7 @@ class MainActivity : AppCompatActivity() {
      * menyimpannya.
      */
     private fun resetSettingsToDefault() {
-        usocksValue = "1"; setJalurField(usocksValue)
+        usocksValue = "2"; setJalurField(usocksValue)
         modeJalurValue = ""; setModeJalurField(modeJalurValue)
         ednsValue = ""; setEdnsField(ednsValue)
         windowValue = ""; setJendelaField(windowValue)

@@ -799,8 +799,12 @@ enet_protocol_handle_bandwidth_limit (ENetHost * host, ENetPeer * peer, const EN
     if (peer -> windowSize < ENET_PROTOCOL_MINIMUM_WINDOW_SIZE)
       peer -> windowSize = ENET_PROTOCOL_MINIMUM_WINDOW_SIZE;
     else
-    if (peer -> windowSize > ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE)
-      peer -> windowSize = ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE;
+    /* EmbengDNS: plafon mutlak window 96 KB (cap downstream
+     * server; client dibatasi 24 KB lewat bandwidth limit
+     * dnstt_enet.c). Mencegah windowSize tumbuh tak terbatas
+     * lewat bandwidth-limit peer. */
+    if (peer -> windowSize > 98304)
+      peer -> windowSize = 98304;
 
     return 0;
 }
@@ -1502,6 +1506,13 @@ enet_protocol_check_outgoing_commands (ENetHost * host, ENetPeer * peer, ENetLis
 
           ++ outgoingCommand -> sendAttempts;
  
+          /* EmbengDNS: RTO bawaan SRTT + 4 x variance TANPA
+           * lantai. Lantai 250 ms dan pengali 2,5 x SRTT dua-
+           * duanya TERBUKTI merusak e2e lokal 4x (SRTT tunnel
+           * sudah termasuk tunggu poll; retransmit cepat itu
+           * penjemput downstream, bukan badai duplikat), dan di
+           * lapangan RTT 0,8-1,4 dtk rumus bawaan sudah jauh
+           * di atas 250 ms sehingga lantai tidak berpengaruh. */
           if (outgoingCommand -> roundTripTimeout == 0)
             outgoingCommand -> roundTripTimeout = peer -> roundTripTime + 4 * peer -> roundTripTimeVariance;
 

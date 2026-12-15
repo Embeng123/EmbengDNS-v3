@@ -939,7 +939,13 @@ static void *recv_main(void *arg) {
          * 2 dtk). Mengumpan angka itu ke pacer membuat bloat
          * palsu dan QPS dipotong ke lantai. Hanya umpan yang
          * masuk akal sebagai RTT. */
-        if (pace_rtt > 0 && pace_rtt < 1500)
+        /* REFUSED (RCODE=5) dari resolver = rate-limiter aktif:
+         * sinyal policer ke pacer (potong QPS + cooldown), bukan
+         * sukses RTT. QR bit wajib supaya query pantulan tidak
+         * dihitung. */
+        if (n >= 4 && (wire[2] & 0x80) && (wire[3] & 0x0F) == 5)
+            dnstt_enet_pace_refused(s->ks);
+        else if (pace_rtt > 0 && pace_rtt < 1500)
             dnstt_enet_pace_result(s->ks, (int)pace_rtt);
         int plen = dnstt_extract_downstream(wire, (size_t)n, s->domain, s->mode, payload, sizeof payload);
         if (is_dgram) {

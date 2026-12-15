@@ -12,10 +12,11 @@ int main(void) {
     embeng_pacer p;
     pacer_init(&p, 20, 5, 60, 4, 0);
 
-    /* Pacing: burst 4, lalu harus menunggu. */
+    /* Slow-start: token awal 1 (bukan burst penuh 4 di t=0,
+     * anti micro-burst CGNAT), lalu harus menunggu. */
     int sent = 0;
     for (int i = 0; i < 10; i++) sent += pacer_try_send(&p, 0);
-    assert(sent == 4);
+    assert(sent == 1);
     assert(pacer_wait_ms(&p, 0) > 0);
     printf("burst ok: %d, wait %u ms\n", sent, pacer_wait_ms(&p, 0));
 
@@ -110,11 +111,49 @@ int main(void) {
     for (int i = 0; i < 20; i++) shared_sent += pacer_shared_try_send(&sp, 0);
     printf("pacer bersama: burst total=%d users=%d\n",
            shared_sent, pacer_shared_users(&sp));
-    assert(shared_sent == 6); /* bukan 6 per tunnel */
+    assert(shared_sent == 1); /* token awal bersama, bukan per tunnel */
     assert(pacer_shared_users(&sp) == 2);
     pacer_shared_release(&sp);
     pacer_shared_release(&sp);
     assert(pacer_shared_users(&sp) == 0);
+
+    /* Micro-burst smoothing: qps 12 burst 3, antrean selalu penuh
+     * 5 detik -> kiriman per jendela 100 ms tidak pernah meledak
+     * (maks token awal 1 + refill 1,2 + sisa bucket <= 4). */
+    pacer_init(&p, 12, 10, 480, 3, 0);
+    int win_max = 0;
+    for (uint64_t w = 0; w < 5000; w += 100) {
+        int c = 0;
+        for (uint64_t now = w; now < w + 100; now += 3)
+            while (pacer_try_send(&p, now)) c++;
+        if (c > win_max) win_max = c;
+    }
+    printf("smoothing 12qps: maks/100ms=%d\n", win_max);
+    assert(win_max <= 4);
+
+    /* Policer: 1 timeout tunggal tidak memotong; 3 beruntun
+     * memotong x0,6 + cooldown 250 ms (tidak ada token). */
+    pacer_init(&p, 100, 10, 480, 3, 0);
+    pacer_on_result(&p, -1, 100);
+    assert(p.qps == 100);
+    pacer_on_result(&p, 800, 150); /* sukses me-reset streak */
+    pacer_on_result(&p, -1, 200);
+    pacer_on_result(&p, -1, 250);
+    assert(p.qps == 100);
+    pacer_on_result(&p, -1, 300);
+    printf("policer 3x timeout: qps=%.1f cooldown s/d %llu\n",
+           p.qps, (unsigned long long)p.cooldown_until_ms);
+    assert(p.qps == 60 && p.cooldown_until_ms == 550);
+    assert(pacer_try_send(&p, 400) == 0); /* cooldown */
+    assert(pacer_try_send(&p, 600) == 1); /* refill jalan lagi */
+
+    /* REFUSED: potong seketika + cooldown, sekali per cooldown. */
+    pacer_init(&p, 100, 10, 480, 3, 0);
+    pacer_on_refused(&p, 1000);
+    assert(p.qps == 60 && p.cooldown_until_ms == 1250);
+    pacer_on_refused(&p, 1100);
+    assert(p.qps == 60); /* tidak potong dobel dalam cooldown */
+    printf("refused: qps=%.1f\n", p.qps);
 
     printf("SEMUA LULUS\n");
     return 0;

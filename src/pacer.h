@@ -33,6 +33,8 @@ typedef struct {
                           * di lapangan tapi QPS tetap naik ke plafon). */
     uint32_t lost;       /* query hilang sejak penyesuaian terakhir */
     uint64_t last_adj_ms;
+    uint32_t consec_lost; /* timeout beruntun (deteksi policer CGNAT) */
+    uint64_t cooldown_until_ms; /* jeda kirim sesudah policer terdeteksi */
     double learned_max;  /* plafon hasil belajar dari rate-limit:
                           * sesudah loss berat, kenaikan ditahan di
                           * bawah titik yang memicu limit selama
@@ -61,6 +63,11 @@ uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms);
 /* Lapor hasil: rtt_ms >= 0 bila dibalas, -1 bila timeout/hilang. */
 void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms);
 
+/* Resolver membalas REFUSED (RCODE=5): tanda rate-limiter aktif.
+ * Potong QPS x0,6 + cooldown 250 ms seketika, tanpa menunggu
+ * jendela AIMD 500 ms. */
+void pacer_on_refused(embeng_pacer *p, uint64_t now_ms);
+
 /* Pacer bersama satu proses client: semua tunnel menuju resolver
  * yang sama berbagi SATU AIMD dan satu plafon agregat. Sebelumnya
  * tiap tunnel punya AIMD sendiri, jadi N tunnel bisa bersama-sama
@@ -83,6 +90,7 @@ int pacer_shared_try_send_reserve(embeng_pacer_shared *sp, uint64_t now_ms,
                                   double reserve);
 void pacer_shared_on_result(embeng_pacer_shared *sp, int rtt_ms,
                             uint64_t now_ms);
+void pacer_shared_on_refused(embeng_pacer_shared *sp, uint64_t now_ms);
 double pacer_shared_qps(embeng_pacer_shared *sp);
 double pacer_shared_rtt_ewma(embeng_pacer_shared *sp);
 int pacer_shared_users(embeng_pacer_shared *sp);
