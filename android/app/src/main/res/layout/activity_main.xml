@@ -248,6 +248,7 @@
         android:layout_weight="1"
         android:minHeight="180dp"
         android:background="@drawable/bg_card"
+        android:gravity="top"
         android:orientation="vertical"
         android:paddingStart="8dp"
         android:paddingTop="12dp"
@@ -281,6 +282,15 @@
                 android:checked="true"
                 android:contentDescription="Tulis log" />
 
+            <TextView
+                android:id="@+id/tvLogVersion"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="v?"
+                android:textColor="@color/embeng_text_muted"
+                android:textSize="11sp" />
+
             <View
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
@@ -297,39 +307,34 @@
                 android:src="@drawable/ic_delete" />
         </LinearLayout>
 
-        <!-- Area gulir internal: hanya teks log yang tergulir.
-             Tinggi 0dp + bobot 1 = mengisi sisa kartu di bawah
-             header (struktur terbukti di build Daniel 7dc3432). -->
-        <ScrollView
-            android:id="@+id/scrollContent"
+        <!-- Teks log LANGSUNG anak kartu, TANPA ScrollView.
+             Screenshot 2026-12-16 05:57 (tema terang, PR #13):
+             kartu ter-render besar tapi header melayang di tengah
+             dan tidak ada latar inset/teks sama sekali — area
+             ScrollView+tvLog tidak ter-gambar. Struktur bersarang
+             itu dibuang: tvLog sendiri yang menggulir
+             (movementMethod di MainActivity), tinggi 0dp+bobot 1
+             mengisi sisa kartu di bawah header yang dipaku atas.
+             Warna teks primary di atas inset: kontras >7:1 di
+             tema terang maupun gelap (dijaga check_log_layout). -->
+        <TextView
+            android:id="@+id/tvLog"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_marginTop="8dp"
             android:layout_weight="1"
-            android:fillViewport="true"
-            android:scrollbars="none"
-            android:visibility="visible">
-
-            <!-- minHeight 120dp + teks awal LANGSUNG di XML (persis
-                 build terbukti 7dc3432): baris ini me-render walau
-                 kode Kotlin belum jalan, jadi screenshot membuktikan
-                 render vs jalur data. installLogListener menimpanya
-                 dengan isi log sebenarnya. -->
-            <TextView
-                android:id="@+id/tvLog"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_log"
-                android:fontFamily="monospace"
-                android:gravity="top|start"
-                android:lineSpacingExtra="1dp"
-                android:minHeight="120dp"
-                android:padding="8dp"
-                android:text="EmbengDNS — log siap. Ketuk SAMBUNGKAN."
-                android:textColor="@color/embeng_text_secondary"
-                android:textSize="11sp"
-                android:visibility="visible" />
-        </ScrollView>
+            android:background="@drawable/bg_log"
+            android:fadingEdge="none"
+            android:fontFamily="monospace"
+            android:gravity="top|start"
+            android:lineSpacingExtra="1dp"
+            android:minHeight="140dp"
+            android:padding="8dp"
+            android:scrollbars="vertical"
+            android:text="EmbengDNS — log siap. Ketuk SAMBUNGKAN."
+            android:textColor="@color/embeng_text_primary"
+            android:textSize="11sp"
+            android:visibility="visible" />
     </LinearLayout>
 
     <!-- Info kecil copyright di paling bawah layar utama; ketuk untuk

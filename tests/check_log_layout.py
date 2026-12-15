@@ -19,8 +19,11 @@ Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
   minHeight >= 180dp.
 - Header (layoutLogHeader) anak pertama kartu, berisi swLog +
   btnClearLog, tanpa tombol SALIN / teks "lengkap"/"pacer".
-- scrollContent 0dp + bobot 1, berisi tvLog visible dengan
-  minHeight >= 120dp dan teks awal diagnostik langsung di XML.
+- tvLog LANGSUNG anak kartu (tanpa ScrollView — screenshot
+  2026-12-16 05:57 area ScrollView tidak ter-gambar, header
+  melayang di tengah kartu), 0dp + bobot 1, minHeight >= 140dp,
+  teks diagnostik XML, gravity kartu "top", label tvLogVersion.
+- Kontras tvLog vs inset bg_log >= 4.5:1 terang DAN gelap.
 
 Jalankan: python3 tests/check_log_layout.py
 """
@@ -110,27 +113,59 @@ def main():
         if find_by_id(header, "btnCopyLog") is not None:
             errors.append("btnCopyLog/SALIN tidak boleh ada (salin = tekan lama)")
 
-    scroll = find_by_id(root, "scrollContent")
-    if scroll is None:
-        errors.append("scrollContent tidak ditemukan")
-    else:
-        if attr(scroll, "layout_height") != "0dp":
-            errors.append("scrollContent harus layout_height 0dp")
-        if attr(scroll, "layout_weight") != "1":
-            errors.append("scrollContent harus layout_weight 1")
-        if attr(scroll, "visibility") not in (None, "visible"):
-            errors.append("scrollContent harus visible")
+    if find_by_id(root, "scrollContent") is not None:
+        errors.append("scrollContent/ScrollView tidak boleh ada lagi")
+    if attr(card, "gravity") != "top":
+        errors.append('layoutLog harus gravity="top" (header dipaku atas)')
+    if header is not None and find_by_id(header, "tvLogVersion") is None:
+        errors.append("tvLogVersion harus di header (bukti versi/geometri)")
 
     tv_log = find_by_id(root, "tvLog")
     if tv_log is None:
         errors.append("tvLog tidak ditemukan")
     else:
+        if tv_log not in list(card):
+            errors.append("tvLog harus anak langsung kartu log")
+        elif list(card).index(tv_log) != 1:
+            errors.append("tvLog harus anak kedua kartu (sesudah header)")
+        if attr(tv_log, "layout_height") != "0dp" or attr(tv_log, "layout_weight") != "1":
+            errors.append("tvLog harus 0dp + bobot 1")
         if attr(tv_log, "visibility") not in (None, "visible"):
             errors.append("tvLog harus visible")
-        if dp_value(tv_log, "minHeight") < 120:
-            errors.append("tvLog harus minHeight >= 120dp (geometri terbukti 7dc3432)")
+        if dp_value(tv_log, "minHeight") < 140:
+            errors.append("tvLog harus minHeight >= 140dp")
         if "log siap" not in (attr(tv_log, "text") or ""):
             errors.append("tvLog harus punya teks awal diagnostik di XML")
+        if attr(tv_log, "textColor") != "@color/embeng_text_primary":
+            errors.append("tvLog harus textColor embeng_text_primary")
+
+    def colors(path):
+        out = {}
+        for el in ET.parse(path).getroot():
+            if el.tag == "color":
+                out[el.get("name")] = (el.text or "").strip()
+        return out
+
+    def lum(hexcolor):
+        h = hexcolor.lstrip("#")
+        if len(h) == 8:
+            h = h[2:]
+        rgb = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+        rgb = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+               for c in rgb]
+        return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+
+    res = LAYOUT.parent.parent
+    for folder in ("values", "values-night"):
+        cols = colors(res / folder / "colors.xml")
+        fg = cols.get("embeng_text_primary", "")
+        bg = cols.get("embeng_surface_inset", "")
+        if not fg or not bg:
+            errors.append(f"{folder}: warna log tidak lengkap")
+            continue
+        ratio = (max(lum(fg), lum(bg)) + 0.05) / (min(lum(fg), lum(bg)) + 0.05)
+        if ratio < 4.5:
+            errors.append(f"{folder}: kontras log {ratio:.2f}:1 < 4.5:1")
 
     for el in root.iter():
         text = (attr(el, "text") or "").strip().lower()
@@ -141,7 +176,7 @@ def main():
         for e in errors:
             print(f"GAGAL: {e}")
         return 1
-    print("OK: kartu log terjamin terlihat (bobot 2/1, minHeight, teks XML, footer di bawah).")
+    print("OK: kartu log terjamin terlihat (tanpa ScrollView, header atas, kontras terang+gelap).")
     return 0
 
 

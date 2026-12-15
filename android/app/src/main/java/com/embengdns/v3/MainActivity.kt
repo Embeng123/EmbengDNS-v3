@@ -25,7 +25,6 @@ import android.widget.EditText
 import android.widget.Filter
 import android.widget.ImageButton
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -76,7 +75,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swLog: MaterialSwitch
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
-    private lateinit var scrollContent: ScrollView
+    private lateinit var tvLogVersion: TextView
     // Flush log digabung (maks ~4x/detik): listener lama memasang
     // teks penuh (s.d. 100 rb char) ke UI thread TIAP baris mesin —
     // di jalur AAAA baris .h/.s datang rapat, UI thread tenggelam
@@ -1090,15 +1089,23 @@ class MainActivity : AppCompatActivity() {
      * pengguna sedang membaca log lama di bagian atas area.
      */
     private fun setLogText(full: String) {
-        val child = scrollContent.getChildAt(0)
+        // tvLog menggulir sendiri (tanpa ScrollView — struktur
+        // bersarang itu tidak ter-gambar di HP Daniel, screenshot
+        // 2026-12-16 05:57). Ikuti baris terbaru hanya bila sedang
+        // di dekat bawah, supaya membaca log lama tidak melompat.
+        val layout = tvLog.layout
         val threshold = (48 * resources.displayMetrics.density).toInt()
-        val nearBottom = child == null ||
-            scrollContent.scrollY + scrollContent.height >= child.height - threshold
+        val nearBottom = layout == null ||
+            tvLog.scrollY + tvLog.height >= layout.height - threshold
         // Tampilkan ekornya saja: layout teks 100 rb char tiap
         // flush tetap berat di HP kelas A51 walau sudah digabung.
         tvLog.text = if (full.length > 20000) full.substring(full.length - 20000) else full
         if (nearBottom) {
-            scrollContent.post { scrollContent.fullScroll(View.FOCUS_DOWN) }
+            tvLog.post {
+                val l = tvLog.layout ?: return@post
+                val y = (l.height - tvLog.height).coerceAtLeast(0)
+                tvLog.scrollTo(0, y)
+            }
         }
     }
 
@@ -1231,7 +1238,9 @@ class MainActivity : AppCompatActivity() {
         // Samakan warna lingkaran + cincin dengan keadaan awal.
         setStatus("Belum terhubung", COLOR_OFF)
         tvLog = findViewById(R.id.tvLog)
-        scrollContent = findViewById(R.id.scrollContent)
+        tvLogVersion = findViewById(R.id.tvLogVersion)
+        // tvLog menggulir sendiri di dalam kartunya.
+        tvLog.movementMethod = android.text.method.ScrollingMovementMethod()
         // Lantai tinggi kartu log (jaring pengaman terakhir):
         // log tidak muncul di HP Daniel pada PR #8/#9/#10 walau
         // struktur XML tampak benar. Sesudah layout pertama, bila
@@ -1240,13 +1249,26 @@ class MainActivity : AppCompatActivity() {
         // tanpa gulir layar. Footer tetap di bawah kartu.
         val layoutLog = findViewById<View>(R.id.layoutLog)
         layoutLog.post {
-            val minPx = (180 * resources.displayMetrics.density).toInt()
-            if (layoutLog.height < minPx) {
+            val density = resources.displayMetrics.density
+            // Lantai: kartu DAN teks log harus benar-benar terukur.
+            if (layoutLog.height < (180 * density).toInt() ||
+                tvLog.height < (100 * density).toInt()) {
                 val lp = layoutLog.layoutParams
                     as android.widget.LinearLayout.LayoutParams
-                lp.height = (220 * resources.displayMetrics.density).toInt()
+                lp.height = (280 * density).toInt()
                 lp.weight = 0f
                 layoutLog.layoutParams = lp
+            }
+            // Bukti di header: versi APK + tinggi terukur kartu/teks.
+            // Screenshot berikutnya langsung membuktikan build yang
+            // terpasang dan geometri log-nya, tanpa tebak-tebakan.
+            val ver = try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+            } catch (e: Exception) { "?" }
+            layoutLog.post {
+                tvLogVersion.text =
+                    "v$ver · kartu ${(layoutLog.height / density).toInt()}dp" +
+                    " · log ${(tvLog.height / density).toInt()}dp"
             }
         }
         btnClearLog = findViewById(R.id.btnClearLog)
@@ -1274,11 +1296,8 @@ class MainActivity : AppCompatActivity() {
                 // Tidak ada penangan link; abaikan tanpa crash.
             }
         }
-        // Kartu log LinearLayout (header anak pertama, ScrollView
-        // bobot 1) — struktur terbukti me-render di HP Daniel pada
-        // build 7dc3432; kartu RelativeLayout PR #6 log-nya tetap
-        // tidak muncul saat benar-benar terpasang (PR #8/#9).
-        // Tanpa hack minHeight runtime.
+        // Kartu log LinearLayout: header anak pertama dipaku atas,
+        // tvLog langsung anak kartu (tanpa ScrollView) bobot 1.
 
         val prefs = getSharedPreferences("embengdns", MODE_PRIVATE)
         TunnelLog.enabled = prefs.getBoolean("log_enabled", true)
