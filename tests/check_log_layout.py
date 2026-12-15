@@ -5,9 +5,10 @@ Riwayat (Galaxy A51): log tidak muncul pada PR #8/#9 (kartu
 RelativeLayout PR #6) dan tetap tidak muncul pada PR #10
 (LinearLayout, area tengah wrap_content + kartu bobot 1,
 termasuk baris diagnostik yang ditulis langsung ke tvLog).
-Screenshot PR #14 (v0.1.83): kartu 279dp, log 0dp — bobot
-di dalam kartu tidak terdistribusi di HP Daniel. Area log
-sekarang tinggi tetap tanpa bobot.
+Screenshot PR #14: kartu 279dp log 0dp; PR #15: kartu 901dp
+memenuhi layar, tombol konek hilang. Tambal sulam dihentikan:
+struktur dikembalikan persis build 7dc3432 yang terbukti
+me-render log + tombol konek terlihat di A51 Daniel.
 
 Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
 - Root FrameLayout; kolom utama LinearLayout vertikal
@@ -15,14 +16,13 @@ Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
   dalam ScrollView).
 - Urutan anak kolom utama: header, layoutCenter, layoutLog,
   tvCopyright (footer di bawah kartu, tidak menimpa).
-- layoutCenter 0dp + bobot 1; layoutLog wrap_content
-  tanpa bobot.
+- layoutCenter 0dp + bobot 2; layoutLog 0dp + bobot 1
+  (kartu ~sepertiga layar, tombol konek tetap terlihat).
 - Header (layoutLogHeader) anak pertama kartu, berisi swLog +
-  btnClearLog, tanpa tombol SALIN / teks "lengkap"/"pacer".
-- tvLog LANGSUNG anak kartu (tanpa ScrollView — screenshot
-  2026-12-16 05:57 area ScrollView tidak ter-gambar, header
-  melayang di tengah kartu), tinggi tetap >= 160dp tanpa bobot,
-  teks diagnostik XML, gravity kartu "top", label tvLogVersion.
+  tvLogVersion + btnClearLog, tanpa SALIN/"lengkap"/"pacer".
+- scrollContent ScrollView anak kedua kartu, 0dp + bobot 1,
+  fillViewport; tvLog di dalamnya wrap_content, minHeight
+  120dp, selectable, teks diagnostik XML.
 - Kontras tvLog vs inset bg_log >= 4.5:1 terang DAN gelap.
 
 Jalankan: python3 tests/check_log_layout.py
@@ -82,8 +82,8 @@ def main():
             errors.append("urutan kolom harus layoutCenter < layoutLog < tvCopyright")
 
     if center is not None:
-        if attr(center, "layout_height") != "0dp" or attr(center, "layout_weight") != "1":
-            errors.append("layoutCenter harus 0dp + bobot 1")
+        if attr(center, "layout_height") != "0dp" or attr(center, "layout_weight") != "2":
+            errors.append("layoutCenter harus 0dp + bobot 2 (struktur 7dc3432)")
 
     if card is None:
         card = root
@@ -92,10 +92,8 @@ def main():
             errors.append(f"layoutLog harus LinearLayout, bukan {card.tag}")
         if attr(card, "orientation") != "vertical":
             errors.append("layoutLog harus orientation vertical")
-        if attr(card, "layout_height") != "wrap_content":
-            errors.append("layoutLog harus wrap_content")
-        if attr(card, "layout_weight") is not None:
-            errors.append("layoutLog tidak boleh punya layout_weight (bukti log 0dp)")
+        if attr(card, "layout_height") != "0dp" or attr(card, "layout_weight") != "1":
+            errors.append("layoutLog harus 0dp + bobot 1 (struktur 7dc3432)")
         if attr(card, "visibility") not in (None, "visible"):
             errors.append("layoutLog harus visible")
 
@@ -113,10 +111,18 @@ def main():
         if find_by_id(header, "btnCopyLog") is not None:
             errors.append("btnCopyLog/SALIN tidak boleh ada (salin = tekan lama)")
 
-    if find_by_id(root, "scrollContent") is not None:
-        errors.append("scrollContent/ScrollView tidak boleh ada lagi")
-    if attr(card, "gravity") != "top":
-        errors.append('layoutLog harus gravity="top" (header dipaku atas)')
+    scroll = find_by_id(root, "scrollContent")
+    if scroll is None:
+        errors.append("scrollContent harus ada (struktur 7dc3432)")
+    else:
+        if scroll.tag != "ScrollView":
+            errors.append("scrollContent harus ScrollView")
+        if scroll not in list(card) or list(card).index(scroll) != 1:
+            errors.append("scrollContent harus anak kedua kartu")
+        if attr(scroll, "layout_height") != "0dp" or attr(scroll, "layout_weight") != "1":
+            errors.append("scrollContent harus 0dp + bobot 1")
+        if attr(scroll, "fillViewport") != "true":
+            errors.append("scrollContent harus fillViewport=true")
     if header is not None and find_by_id(header, "tvLogVersion") is None:
         errors.append("tvLogVersion harus di header (bukti versi/geometri)")
 
@@ -124,22 +130,20 @@ def main():
     if tv_log is None:
         errors.append("tvLog tidak ditemukan")
     else:
-        if tv_log not in list(card):
-            errors.append("tvLog harus anak langsung kartu log")
-        elif list(card).index(tv_log) != 1:
-            errors.append("tvLog harus anak kedua kartu (sesudah header)")
-        if dp_value(tv_log, "layout_height") < 160:
-            errors.append("tvLog harus tinggi tetap >= 160dp")
-        if attr(tv_log, "layout_weight") is not None:
-            errors.append("tvLog tidak boleh punya layout_weight (bukti log 0dp)")
+        if scroll is not None and tv_log not in list(scroll):
+            errors.append("tvLog harus di dalam scrollContent")
+        if attr(tv_log, "layout_height") != "wrap_content":
+            errors.append("tvLog harus wrap_content (struktur 7dc3432)")
         if attr(tv_log, "visibility") not in (None, "visible"):
             errors.append("tvLog harus visible")
-        if dp_value(tv_log, "minHeight") < 140:
-            errors.append("tvLog harus minHeight >= 140dp")
+        if dp_value(tv_log, "minHeight") < 120:
+            errors.append("tvLog harus minHeight >= 120dp")
+        if attr(tv_log, "textIsSelectable") != "true":
+            errors.append("tvLog harus textIsSelectable=true")
         if "log siap" not in (attr(tv_log, "text") or ""):
             errors.append("tvLog harus punya teks awal diagnostik di XML")
-        if attr(tv_log, "textColor") != "@color/embeng_text_primary":
-            errors.append("tvLog harus textColor embeng_text_primary")
+        if attr(tv_log, "textColor") != "@color/embeng_text_secondary":
+            errors.append("tvLog harus textColor embeng_text_secondary")
 
     def colors(path):
         out = {}
@@ -160,7 +164,7 @@ def main():
     res = LAYOUT.parent.parent
     for folder in ("values", "values-night"):
         cols = colors(res / folder / "colors.xml")
-        fg = cols.get("embeng_text_primary", "")
+        fg = cols.get("embeng_text_secondary", "")
         bg = cols.get("embeng_surface_inset", "")
         if not fg or not bg:
             errors.append(f"{folder}: warna log tidak lengkap")
@@ -178,7 +182,7 @@ def main():
         for e in errors:
             print(f"GAGAL: {e}")
         return 1
-    print("OK: kartu log terjamin terlihat (tanpa ScrollView, header atas, kontras terang+gelap).")
+    print("OK: struktur log terbukti 7dc3432 (center bobot 2, kartu bobot 1, ScrollView+tvLog, kontras terang+gelap).")
     return 0
 
 
