@@ -72,6 +72,7 @@ test: $(SRC) src/dnstt_decoy.c tests/test_main.c tests/test_decoy.c libnoise.a
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_modes src/base32.c src/dnstt_dns.c tests/test_modes.c && /tmp/test_modes
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_server_dns src/base32.c src/dnstt_dns.c tests/test_server_dns.c && /tmp/test_server_dns
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_server_e2e $(SRV_SRC) tests/test_server_e2e.c libnoise.a -lpthread && /tmp/test_server_e2e
+	$(CC) $(CFLAGS) $(INC) -o /tmp/test_carrier_e2e $(SRV_SRC) tests/test_carrier_e2e.c libnoise.a -lpthread && /tmp/test_carrier_e2e
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_server_stress $(SRV_SRC) tests/test_server_stress.c libnoise.a -lpthread && /tmp/test_server_stress
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_udp_relay $(SRV_SRC) tests/test_udp_relay.c libnoise.a -lpthread && /tmp/test_udp_relay
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_dgram src/dnstt_dgram.c src/dnstt_psk.c src/dnstt_dns.c src/base32.c tests/test_dgram.c libnoise.a -lpthread && /tmp/test_dgram

@@ -49,6 +49,12 @@ void pacer_init(embeng_pacer *p, double qps_awal, double qps_min,
 /* Boleh kirim 1 query sekarang? 1 = boleh (token dipotong). */
 int pacer_try_send(embeng_pacer *p, uint64_t now_ms);
 
+/* Seperti pacer_try_send, tapi hanya bila sesudah pemotongan masih
+ * tersisa `reserve` token. Untuk poll kosong: poll tidak boleh
+ * mencuri token terakhir dari paket data yang antre sesaat
+ * sesudahnya (prioritas data > poll, regresi 2026-12-15). */
+int pacer_try_send_reserve(embeng_pacer *p, uint64_t now_ms, double reserve);
+
 /* ms sampai token berikutnya tersedia (0 bila boleh sekarang). */
 uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms);
 
@@ -73,6 +79,8 @@ void pacer_shared_init(embeng_pacer_shared *sp, double qps_awal,
                        uint64_t now_ms);
 void pacer_shared_set_max(embeng_pacer_shared *sp, double qps_max);
 int pacer_shared_try_send(embeng_pacer_shared *sp, uint64_t now_ms);
+int pacer_shared_try_send_reserve(embeng_pacer_shared *sp, uint64_t now_ms,
+                                  double reserve);
 void pacer_shared_on_result(embeng_pacer_shared *sp, int rtt_ms,
                             uint64_t now_ms);
 double pacer_shared_qps(embeng_pacer_shared *sp);

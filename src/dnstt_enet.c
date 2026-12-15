@@ -252,7 +252,11 @@ int dnstt_enet_is_connected(dnstt_enet_session *s) {
 int dnstt_enet_pace_poll(dnstt_enet_session *s) {
     if (!s) return 1;
     if (s->is_server) return 1;
-    return pacer_shared_try_send(&g_client_pacer, dnstt_now_ms());
+    /* Poll KOSONG menyisakan 2 token untuk paket data: saat QPS
+     * runtuh ke lantai, poll timer + extra-poll dua tunnel bisa
+     * menghabiskan semua token dan paket data (CONNECT/ACK/stream)
+     * antre di outq — prioritas terbalik (regresi 2026-12-15). */
+    return pacer_shared_try_send_reserve(&g_client_pacer, dnstt_now_ms(), 2.0);
 }
 void dnstt_enet_pace_result(dnstt_enet_session *s, int rtt_ms) {
     if (!s) return;
