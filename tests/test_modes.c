@@ -704,6 +704,209 @@ static void test_mx_srv_decoder_malformed(void) {
     }
 }
 
+/* 4 jebakan wire MX/SRV lewat resolver ketat (8.8.8.8):
+ * (1) off-by-one 255: nama exchange/target bentuk ringan TANPA
+ *     suffix domain, 250 char base32 = label 63+63+63+61, wire
+ *     250 + 4 byte panjang + 1 root = tepat 255 (bukan 4x63=257).
+ * (2) alfabet nama hanya base32 a-z2-7 tanpa padding '=' (LDH,
+ *     selamat randomisasi case 0x20 — dites di test_mx_srv_light).
+ * (3) preference/priority = nomor potong: payload identik (nol)
+ *     tetap beda RDATA (anti-dedup), urutan acak bisa disusun
+ *     ulang; target SRV tidak pernah root telanjang saat
+ *     membawa data (potongan 1-4 byte di weight+port).
+ * (4) OPT balasan bersih 11 byte, tidak menggemakan RDATA OPT
+ *     query (ECS 8.8.8.8), budget dari UDP size yang diiklankan
+ *     resolver di query (1232/1400), bukan EDNS client. */
+static void traps_qi(dnstt_query_info *qi, dnstt_mode mode) {
+    memset(qi, 0, sizeof *qi);
+    size_t o = 0;
+    const char *qn = "x.ns2.embeng.biz.id"; const char *pp = qn;
+    while (*pp) { const char *dot = strchr(pp, '.');
+        size_t l = dot ? (size_t)(dot - pp) : strlen(pp);
+        qi->question[o++] = (uint8_t)l; memcpy(qi->question + o, pp, l); o += l;
+        if (!dot) break; pp = dot + 1; }
+    qi->question[o++] = 0; qi->qname_wire_len = o; qi->domain_wire_off = 2;
+    uint16_t qt = dnstt_mode_qtype(mode);
+    qi->question[o++] = (uint8_t)(qt >> 8); qi->question[o++] = (uint8_t)qt;
+    qi->question[o++] = 0; qi->question[o++] = 1;
+    qi->question_len = o; qi->qclass = 1; qi->has_opt = 1; qi->id = 0x1234;
+}
+
+static void test_mx_srv_traps(void) {
+    printf("4 jebakan wire MX/SRV (255/base32/nomor potong/OPT):\n");
+    static uint8_t payload[4096], w[16384], w2[16384], out[8192];
+    uint32_t s = 999;
+    for (int i = 0; i < 4096; i++) { s = s * 1664525u + 1013904223u; payload[i] = (uint8_t)(s >> 24); }
+    /* (1)+(2) potongan penuh: nama tepat 255 oktet, label
+     * 63+63+63+61, semua char a-z2-7 (tanpa '='). */
+    struct { dnstt_mode mode; size_t plen; size_t hdr; const char *name; } full[] = {
+        { DNSTT_MODE_MX, 156, 2, "MX" }, { DNSTT_MODE_SRV, 160, 6, "SRV" },
+        { DNSTT_MODE_PTR, 155, 0, "PTR" },
+    };
+    for (size_t f = 0; f < sizeof full / sizeof *full; f++) {
+        dnstt_query_info qi; traps_qi(&qi, full[f].mode);
+        int wl = dnstt_server_build_response(&qi, full[f].mode, payload,
+                                             full[f].plen, w, sizeof w);
+        size_t rd = 12 + qi.question_len + 12;
+        size_t q = rd + full[f].hdr;
+        int lens[8], nlab = 0, chars_ok = 1;
+        size_t start = q;
+        while (wl > 0 && w[q] && nlab < 8) {
+            lens[nlab++] = w[q];
+            for (int j = 1; j <= w[q]; j++) {
+                uint8_t c = w[q + j];
+                if (!((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')))
+                    chars_ok = 0;
+            }
+            q += 1 + w[q];
+        }
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "%s nama penuh tepat 255 oktet (63+63+63+61), base32 a-z2-7 tanpa =",
+                 full[f].name);
+        CHECK(wl > 0 && nlab == 4 && lens[0] == 63 && lens[1] == 63 &&
+              lens[2] == 63 && lens[3] == 61 &&
+              q + 1 - start == 255 && chars_ok, msg);
+    }
+    /* (3) payload nol identik: preference/priority membedakan
+     * tiap RR (dedup resolver tidak menghapus), urutan dibalik
+     * tetap terdekode utuh. */
+    memset(payload, 0, 1000);
+    dnstt_mode modes[2] = { DNSTT_MODE_MX, DNSTT_MODE_SRV };
+    const char *names[2] = { "MX", "SRV" };
+    for (int m = 0; m < 2; m++) {
+        dnstt_query_info qi; traps_qi(&qi, modes[m]);
+        int wl = dnstt_server_build_response(&qi, modes[m], payload, 1000,
+                                             w, sizeof w);
+        int an = wl > 0 ? (w[6] << 8) | w[7] : 0;
+        size_t rr_off[64], rr_len[64]; int nrr = 0, seq_ok = 1, distinct = 1;
+        size_t p = 12 + qi.question_len;
+        for (int i = 0; i < an; i++) {
+            size_t rdlen = ((size_t)w[p + 10] << 8) | w[p + 11];
+            int seq = (w[p + 12] << 8) | w[p + 13];
+            if (seq != i) seq_ok = 0;
+            if (nrr < 64) { rr_off[nrr] = p; rr_len[nrr] = 12 + rdlen; nrr++; }
+            p += 12 + rdlen;
+        }
+        for (int i = 0; i < nrr; i++)
+            for (int j = i + 1; j < nrr; j++)
+                if (rr_len[i] == rr_len[j] &&
+                    memcmp(w + rr_off[i], w + rr_off[j], rr_len[i]) == 0)
+                    distinct = 0;
+        memcpy(w2, w, 12 + qi.question_len);
+        size_t o2 = 12 + qi.question_len;
+        for (int i = 0; i < nrr; i++) {
+            memcpy(w2 + o2, w + rr_off[nrr - 1 - i], rr_len[nrr - 1 - i]);
+            o2 += rr_len[nrr - 1 - i];
+        }
+        memcpy(w2 + o2, w + p, 11); o2 += 11;
+        int ol = dnstt_extract_downstream(w2, o2, "ns2.embeng.biz.id",
+                                          modes[m], out, sizeof out);
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "%s payload nol: nomor potong di %s, RR tak identik, acak terdekode",
+                 names[m], m == 0 ? "preference" : "priority");
+        CHECK(wl > 0 && seq_ok && distinct && ol == 1000 &&
+              memcmp(out, payload, 1000) == 0, msg);
+    }
+    /* (3b) target SRV tidak root telanjang saat membawa data:
+     * potongan terakhir 1-4 byte (data di weight+port). */
+    {
+        size_t plens[] = { 1, 2, 3, 4, 161, 162, 163, 164 };
+        int ok = 1;
+        for (size_t pi = 0; pi < sizeof plens / sizeof *plens && ok; pi++) {
+            for (int zero = 0; zero < 2 && ok; zero++) {
+                if (zero) memset(payload, 0, plens[pi]);
+                else for (size_t i = 0; i < plens[pi]; i++)
+                    payload[i] = (uint8_t)(i * 29 + 3);
+                dnstt_query_info qi; traps_qi(&qi, DNSTT_MODE_SRV);
+                int wl = dnstt_server_build_response(&qi, DNSTT_MODE_SRV,
+                                                     payload, plens[pi],
+                                                     w, sizeof w);
+                if (wl <= 0) { ok = 0; break; }
+                int an = (w[6] << 8) | w[7];
+                size_t p = 12 + qi.question_len;
+                for (int i = 0; i < an; i++) {
+                    size_t rdlen = ((size_t)w[p + 10] << 8) | w[p + 11];
+                    /* target = RDATA+6; root telanjang = rdlen 7
+                     * dan byte target 0 */
+                    if (rdlen < 8 || w[p + 12 + 6] == 0) ok = 0;
+                    p += 12 + rdlen;
+                }
+                int ol = dnstt_extract_downstream(w, (size_t)wl,
+                                                  "ns2.embeng.biz.id",
+                                                  DNSTT_MODE_SRV, out,
+                                                  sizeof out);
+                /* ekor 1-3 byte: weight+port tetap 4 byte,
+                 * sisanya bantalan nol (deframer membuangnya,
+                 * sama seperti bantalan AAAA) */
+                if (ol < (int)plens[pi] || ol > (int)plens[pi] + 3 ||
+                    memcmp(out, payload, plens[pi]) != 0) ok = 0;
+                for (int k = (int)plens[pi]; k < ol; k++)
+                    if (out[k] != 0) ok = 0;
+            }
+        }
+        /* kosong tetap root + terdekode 0 (tidak membawa data) */
+        dnstt_query_info qi; traps_qi(&qi, DNSTT_MODE_SRV);
+        int wl = dnstt_server_build_response(&qi, DNSTT_MODE_SRV, payload, 0,
+                                             w, sizeof w);
+        int ol = wl > 0 ? dnstt_extract_downstream(w, (size_t)wl,
+                                                   "ns2.embeng.biz.id",
+                                                   DNSTT_MODE_SRV, out,
+                                                   sizeof out) : -1;
+        CHECK(ok && ol == 0,
+              "SRV target tak pernah root telanjang saat membawa data (1-4 byte ekor)");
+    }
+    /* (4) query resolver ber-ECS: OPT balasan bersih 11 byte,
+     * budget = UDP size iklan resolver (1232/1400). */
+    for (int m = 0; m < 2; m++) {
+        int limits[2] = { 1232, 1400 };
+        int ok = 1;
+        for (int li = 0; li < 2 && ok; li++) {
+            uint8_t q[512]; size_t o = 0;
+            q[o++] = 0x42; q[o++] = 0x42; q[o++] = 0x01; q[o++] = 0x00;
+            q[o++] = 0; q[o++] = 1; q[o++] = 0; q[o++] = 0;
+            q[o++] = 0; q[o++] = 0; q[o++] = 0; q[o++] = 1;
+            const char *qn = "x.ns2.embeng.biz.id"; const char *pp = qn;
+            while (*pp) { const char *dot = strchr(pp, '.');
+                size_t l = dot ? (size_t)(dot - pp) : strlen(pp);
+                q[o++] = (uint8_t)l; memcpy(q + o, pp, l); o += l;
+                if (!dot) break; pp = dot + 1; }
+            q[o++] = 0;
+            uint16_t qt = dnstt_mode_qtype(modes[m]);
+            q[o++] = (uint8_t)(qt >> 8); q[o++] = (uint8_t)qt;
+            q[o++] = 0; q[o++] = 1;
+            /* OPT resolver: class=limit, RDATA=ECS (opsi 8) */
+            q[o++] = 0; q[o++] = 0; q[o++] = 41;
+            q[o++] = (uint8_t)(limits[li] >> 8); q[o++] = (uint8_t)limits[li];
+            q[o++] = 0; q[o++] = 0; q[o++] = 0; q[o++] = 0;
+            q[o++] = 0; q[o++] = 11;               /* rdlen ECS */
+            q[o++] = 0; q[o++] = 8; q[o++] = 0; q[o++] = 7;
+            q[o++] = 0; q[o++] = 1; q[o++] = 24; q[o++] = 0;
+            q[o++] = 203; q[o++] = 0; q[o++] = 113;
+            dnstt_query_info qi;
+            if (dnstt_server_parse_query(q, o, "ns2.embeng.biz.id", 4096, 0,
+                                         &qi) != 0 ||
+                qi.rcode != 0 || !qi.has_opt ||
+                qi.requester_payload != limits[li]) { ok = 0; break; }
+            int cap = dnstt_server_mode_capacity(modes[m], limits[li]);
+            for (int i = 0; i < cap; i++) payload[i] = (uint8_t)(i * 17 + 5);
+            int wl = dnstt_server_build_response(&qi, modes[m], payload,
+                                                 (size_t)cap, w, sizeof w);
+            static const uint8_t clean_opt[11] =
+                { 0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0 };
+            if (wl <= 0 || wl > limits[li] || wl < 11 ||
+                memcmp(w + wl - 11, clean_opt, 11) != 0 ||
+                w[10] != 0 || w[11] != 1) ok = 0;
+        }
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "%s OPT balasan bersih 11 byte, ECS tak digema, budget iklan resolver 1232/1400",
+                 names[m]);
+        CHECK(ok, msg);
+    }
+}
+
 int main(void) {
     test_a_mode();
     test_aaaa_mode();
@@ -726,6 +929,7 @@ int main(void) {
     test_mx_srv_light();
     test_mx_srv_wire_strict();
     test_mx_srv_decoder_malformed();
+    test_mx_srv_traps();
     printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
     return failures != 0;
 }

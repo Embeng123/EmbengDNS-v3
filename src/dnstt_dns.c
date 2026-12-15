@@ -1485,6 +1485,19 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
                 rdata[r++] = (uint8_t)c;
                 memcpy(rdata + r, enc2 + i, c); r += c; i += c;
             }
+            if (mode == DNSTT_MODE_SRV && el == 0 && cl == 0 &&
+                plen > st) {
+                /* Potongan terakhir 1-4 byte: semua data di
+                 * weight+port, nama kosong. Target root telanjang
+                 * (".") menurut RFC 2782 berarti layanan TIDAK
+                 * tersedia — resolver ketat bisa membuangnya.
+                 * Label dummy 1 char "a" (nilai base32 0, 5 bit,
+                 * terdekode 0 byte di decoder lama maupun baru)
+                 * membuat target sah tanpa mengubah data.
+                 * Respons kosong (plen=0) tetap root: tidak
+                 * membawa data, decoder mengenalinya. */
+                rdata[r++] = 1; rdata[r++] = 'a';
+            }
             rdata[r++] = 0; /* root */
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, r) < 0) return -1;
         }
