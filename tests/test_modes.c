@@ -454,11 +454,11 @@ static void test_mx_srv_light(void) {
     CHECK(dnstt_server_mode_capacity(DNSTT_MODE_MX, 1400) > 585 &&
           dnstt_server_mode_capacity(DNSTT_MODE_SRV, 1400) > 585 &&
           dnstt_server_mode_capacity(DNSTT_MODE_PTR, 1400) > 585 &&
-          dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1400) > 1000 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1400) > 585 &&
           dnstt_server_mode_capacity(DNSTT_MODE_MX, 4096) > 2040 &&
           dnstt_server_mode_capacity(DNSTT_MODE_SRV, 4096) > 2040 &&
           dnstt_server_mode_capacity(DNSTT_MODE_PTR, 4096) > 2040 &&
-          dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 4096) > 3500,
+          dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 4096) > 2040,
           "kapasitas MX/SRV/PTR/NAPTR > AAAA @1400 dan @4096");
     static uint8_t payload[1000];
     for (int i = 0; i < 1000; i++) payload[i] = (uint8_t)(i * 37 + 11);
@@ -907,18 +907,14 @@ static void test_mx_srv_traps(void) {
     }
 }
 
-/* Jebakan NAPTR (QTYPE 35) vs bentuk ringan v3 (1082B @1400):
- * LOLOS: order=nomor potong (anti-acak/dedup), preference=2 byte
- * data numerik, tiga character-string <=255 byte, replacement
- * root 0x00 tanpa kompresi.
- * GAGAL (tercatat, belum diperbaiki): flags/service/regexp berisi
- * byte mentah stream termasuk kontrol 0x00-0x1f — bukan teks aman
- * dan flags bukan nilai terminal sah (S/U/A/kosong). Resolver
- * berparser terstruktur (8.8.8.8) bisa SERVFAIL/membuang jawaban
- * multi-record seperti ini, walau query NAPTR kecil lolos relay
- * (CekDNS by.U). Perbaikan = encode teks aman (base32) di string,
- * kapasitas turun dari 767 byte/RR — keputusan desain, bukan
- * tambalan diam-diam, karena mengubah wire + kapasitas. */
+/* Jebakan NAPTR (QTYPE 35), bentuk bersih FLAGS="U":
+ * order=nomor potong (anti-acak/dedup), preference=2 byte data,
+ * SERVICES=base32 <=255 char, REGEXP="!^.*$!<base32>!" substitusi
+ * RFC 3403 sah tanpa '!' di payload, replacement root 0x00 tanpa
+ * kompresi, nol byte kontrol. Bentuk lama byte mentah di tiga
+ * string (1082B @1400) diduga dibuang parser terstruktur 8.8.8.8;
+ * decoder dual-accept bentuk lama + FLAGS="P". Kapasitas bersih
+ * 651B @1400, tetap di atas AAAA 585. */
 static void test_naptr_traps(void) {
     printf("Jebakan NAPTR (order/preference/string/replacement):\n");
     static uint8_t payload[4096], w[16384], w2[16384], out[8192];
@@ -930,7 +926,7 @@ static void test_naptr_traps(void) {
     int an = wl > 0 ? (w[6] << 8) | w[7] : 0;
     size_t rr_off[64], rr_len[64]; int nrr = 0;
     int order_ok = 1, distinct = 1, strings_ok = 1, repl_ok = 1;
-    int control_bytes = 0, flags_terminal = 1;
+    int control_bytes = 0, clean_ok = 1;
     size_t p = 12 + qi.question_len;
     for (int i = 0; i < an; i++) {
         size_t rdlen = ((size_t)w[p + 10] << 8) | w[p + 11];
@@ -938,16 +934,30 @@ static void test_naptr_traps(void) {
         int order = (w[rd] << 8) | w[rd + 1];
         if (order != i) order_ok = 0;
         size_t q = rd + 4;
+        const uint8_t *strs[3]; size_t slens[3] = { 0, 0, 0 };
         for (int si = 0; si < 3; si++) {
             if (q >= end) { strings_ok = 0; break; }
             size_t sl = w[q++];
             if (sl > 255 || q + sl > end) strings_ok = 0;
+            strs[si] = w + q; slens[si] = sl;
             for (size_t k = 0; k < sl && q + k < end; k++)
                 if (w[q + k] < 0x20 || w[q + k] == 0x7f) control_bytes = 1;
-            if (si == 0 && !(sl == 0 ||
-                (sl == 1 && (w[q] == 'S' || w[q] == 'U' || w[q] == 'A'))))
-                flags_terminal = 0;
             q += sl;
+        }
+        /* FLAGS="U" persis, SERVICES base32 a-z2-7, REGEXP
+         * terbungkus !^.*$!...! tanpa '!' di payload base32 */
+        if (!(slens[0] == 1 && strs[0][0] == 'U' &&
+              slens[2] >= 7 && memcmp(strs[2], "!^.*$!", 6) == 0 &&
+              strs[2][slens[2] - 1] == '!')) clean_ok = 0;
+        for (size_t k = 0; k < slens[1]; k++) {
+            uint8_t c = strs[1][k];
+            if (!((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')))
+                clean_ok = 0;
+        }
+        for (size_t k = 6; k + 1 < slens[2]; k++) {
+            uint8_t c = strs[2][k];
+            if (!((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')))
+                clean_ok = 0;
         }
         /* replacement: tepat root 0x00, tanpa pointer kompresi */
         if (q + 1 != end || w[q] != 0) repl_ok = 0;
@@ -971,14 +981,111 @@ static void test_naptr_traps(void) {
     CHECK(wl > 0 && order_ok && distinct && strings_ok && repl_ok &&
           ol >= 2000 && memcmp(out, payload, 2000) == 0,
           "NAPTR order=nomor potong, string <=255, replacement root tanpa kompresi, acak terdekode");
-    /* Karakterisasi kegagalan yang diketahui: byte kontrol mentah
-     * di flags/service/regexp + flags bukan terminal sah. Bila
-     * encoder nanti diganti teks aman, tes ini harus dibalik. */
-    CHECK(control_bytes && !flags_terminal,
-          "NAPTR flags/service/regexp byte mentah ber-kontrol (GAGAL teks aman, tercatat)");
-    /* kapasitas bentuk ringan saat ini tetap > AAAA */
-    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1400) == 1082,
-          "NAPTR kapasitas bentuk ringan 1082B @1400 (harga byte mentah)");
+    CHECK(clean_ok && !control_bytes,
+          "NAPTR FLAGS=U, SERVICES base32, REGEXP !^.*$!<base32>!, nol byte kontrol");
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1400) == 651,
+          "NAPTR kapasitas bentuk bersih 651B @1400 (> AAAA 585)");
+    /* Dual-accept decoder: bentuk lama byte mentah + FLAGS="P".
+     * Bangun wire manual satu RR tiap bentuk, payload dikenal. */
+    {
+        int dual_ok = 1;
+        /* lama: order0 pref 'A','B' flags/service/regexp mentah
+         * ber-kontrol, replacement root -> "AB" + 3 string */
+        uint8_t raw_old[] = { 0, 0, 'A', 'B',
+                              3, 0x00, 0x01, 'x',
+                              2, 'y', 0x1f,
+                              1, 'z', 0 };
+        /* P: order0 pref 'A','B' flags P, services base32("hello"
+         * tanpa 2 byte pref: encode "llo"), regexp kosong, root */
+        char enc[64]; int el = base32_encode((const uint8_t *)"llo", 3,
+                                             enc, sizeof enc);
+        uint8_t raw_p[128]; size_t rp = 0;
+        raw_p[rp++] = 0; raw_p[rp++] = 0; raw_p[rp++] = 'A'; raw_p[rp++] = 'B';
+        raw_p[rp++] = 1; raw_p[rp++] = 'P';
+        raw_p[rp++] = (uint8_t)el; memcpy(raw_p + rp, enc, (size_t)el); rp += (size_t)el;
+        raw_p[rp++] = 0; raw_p[rp++] = 0;
+        const uint8_t *rdatas[2] = { raw_old, raw_p };
+        size_t rdlens[2] = { sizeof raw_old, rp };
+        const char *want[2] = { "AB", "ABllo" };
+        size_t want_extra[2] = { 6, 0 };
+        for (int f = 0; f < 2; f++) {
+            dnstt_query_info qi2; traps_qi(&qi2, DNSTT_MODE_NAPTR);
+            memcpy(w, "\x12\x34\x84\x00\x00\x01\x00\x01\x00\x00\x00\x01", 12);
+            memcpy(w + 12, qi2.question, qi2.question_len);
+            size_t o = 12 + qi2.question_len;
+            w[o++] = 0xC0; w[o++] = 0x0C;
+            w[o++] = 0; w[o++] = 35; w[o++] = 0; w[o++] = 1;
+            w[o++] = 0; w[o++] = 0; w[o++] = 0; w[o++] = 60;
+            w[o++] = (uint8_t)(rdlens[f] >> 8); w[o++] = (uint8_t)rdlens[f];
+            memcpy(w + o, rdatas[f], rdlens[f]); o += rdlens[f];
+            memcpy(w + o, "\x00\x00\x29\x10\x00\x00\x00\x00\x00\x00\x00", 11);
+            o += 11;
+            int ol2 = dnstt_extract_downstream(w, o, "ns2.embeng.biz.id",
+                                               DNSTT_MODE_NAPTR, out,
+                                               sizeof out);
+            if (ol2 != (int)(strlen(want[f]) + want_extra[f]) ||
+                memcmp(out, want[f], strlen(want[f])) != 0) dual_ok = 0;
+            if (f == 0 && ol2 == 8 &&
+                !(out[2] == 0x00 && out[3] == 0x01 && out[4] == 'x' &&
+                  out[5] == 'y' && out[6] == 0x1f && out[7] == 'z'))
+                dual_ok = 0;
+        }
+        CHECK(dual_ok, "NAPTR decoder dual-accept bentuk lama mentah + FLAGS=P");
+    }
+}
+
+/* Cross-check kursor decoder: AAAA RDLENGTH konstan 16 jalan,
+ * MX/SRV/NAPTR RDLENGTH variabel gagal pra-sesi di lapangan.
+ * Buktikan kursor extract_downstream maju persis rdlen tiap RR
+ * (o = rd + rdlen) pada ANCOUNT>1 dengan rdlen beda-beda
+ * (potongan penuh + ekor pendek), urutan RR dibalik resolver. */
+static void test_decoder_cursor_variable_rdata(void) {
+    printf("Kursor decoder RDATA variabel ANCOUNT>1:\n");
+    static uint8_t payload[4096], w[16384], w2[16384], out[8192];
+    uint32_t s = 4242;
+    for (int i = 0; i < 4096; i++) { s = s * 1664525u + 1013904223u; payload[i] = (uint8_t)(s >> 24); }
+    struct { dnstt_mode mode; size_t plen; const char *name; } cases[] = {
+        { DNSTT_MODE_MX, 400, "MX" },     /* 156+156+88 */
+        { DNSTT_MODE_SRV, 400, "SRV" },   /* 160+160+80 */
+        { DNSTT_MODE_NAPTR, 700, "NAPTR" }, /* 316+316+68 */
+        { DNSTT_MODE_PTR, 400, "PTR" },   /* 155+155+90 */
+    };
+    for (size_t ci = 0; ci < sizeof cases / sizeof *cases; ci++) {
+        dnstt_query_info qi; traps_qi(&qi, cases[ci].mode);
+        int wl = dnstt_server_build_response(&qi, cases[ci].mode, payload,
+                                             cases[ci].plen, w, sizeof w);
+        int an = wl > 0 ? (w[6] << 8) | w[7] : 0;
+        size_t rr_off[64], rr_len[64], rdlens[64]; int nrr = 0;
+        size_t p = 12 + qi.question_len;
+        int walk_ok = wl > 0 && an > 1;
+        for (int i = 0; i < an && walk_ok; i++) {
+            if (p + 12 > (size_t)wl) { walk_ok = 0; break; }
+            size_t rdlen = ((size_t)w[p + 10] << 8) | w[p + 11];
+            if (p + 12 + rdlen > (size_t)wl) { walk_ok = 0; break; }
+            rr_off[nrr] = p; rr_len[nrr] = 12 + rdlen;
+            rdlens[nrr] = rdlen; nrr++;
+            p += 12 + rdlen; /* kursor persis seperti decoder */
+        }
+        int varied = 0;
+        for (int i = 1; i < nrr; i++) if (rdlens[i] != rdlens[0]) varied = 1;
+        /* ekor wire harus tepat OPT 11 byte sesudah RR terakhir */
+        if (p + 11 != (size_t)wl) walk_ok = 0;
+        memcpy(w2, w, 12 + qi.question_len);
+        size_t o2 = 12 + qi.question_len;
+        for (int i = 0; i < nrr; i++) {
+            memcpy(w2 + o2, w + rr_off[nrr - 1 - i], rr_len[nrr - 1 - i]);
+            o2 += rr_len[nrr - 1 - i];
+        }
+        memcpy(w2 + o2, w + p, 11); o2 += 11;
+        int ol = dnstt_extract_downstream(w2, o2, "ns2.embeng.biz.id",
+                                          cases[ci].mode, out, sizeof out);
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "%s rdlen variabel (%d RR) kursor persis, acak terdekode utuh",
+                 cases[ci].name, an);
+        CHECK(walk_ok && varied && ol >= (int)cases[ci].plen &&
+              memcmp(out, payload, cases[ci].plen) == 0, msg);
+    }
 }
 
 int main(void) {
@@ -1005,6 +1112,7 @@ int main(void) {
     test_mx_srv_decoder_malformed();
     test_mx_srv_traps();
     test_naptr_traps();
+    test_decoder_cursor_variable_rdata();
     printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
     return failures != 0;
 }
