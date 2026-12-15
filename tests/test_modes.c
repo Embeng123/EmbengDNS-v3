@@ -573,12 +573,30 @@ static void test_mx_srv_wire_strict(void) {
             qi.question_len = o; qi.qclass = 1; qi.has_opt = 1; qi.id = 0x1234;
             static uint8_t w[16384], w2[16384], out[8192];
             int wl = dnstt_server_build_response(&qi, modes[m], payload, plen, w, sizeof w);
-            if (wl <= 0 || (w[2] & 0x02)) { ok = 0; break; }   /* TC harus 0 */
+            /* Header persis: QR+AA (server otoritatif delegasi ns2),
+             * TC=0 (tidak pernah potong di tengah RDATA; budget
+             * kapasitas yang membatasi, bukan truncasi), RCODE 0,
+             * QDCOUNT=1, NSCOUNT=0, ARCOUNT=1 (OPT saja). Kasus
+             * kapasitas: wire tidak boleh melewati limit EDNS yang
+             * diiklankan resolver. */
+            if (wl <= 0 || w[0] != 0x12 || w[1] != 0x34 ||
+                w[2] != 0x84 || w[3] != 0x00 ||
+                w[4] != 0 || w[5] != 1 || w[8] != 0 || w[9] != 0 ||
+                w[10] != 0 || w[11] != 1) { ok = 0; break; }
+            if (pi >= sizeof plens / sizeof *plens &&
+                wl > limits[pi - sizeof plens / sizeof *plens]) { ok = 0; break; }
             int an = (w[6] << 8) | w[7];
             size_t p = 12 + qi.question_len;
             size_t rr_off[64], rr_len[64]; int nrr = 0;
             for (int i = 0; i < an && ok; i++) {
-                if (p + 12 > (size_t)wl || w[p] != 0xC0 || w[p + 1] != 0x0C) { ok = 0; break; }
+                /* NAME owner = pointer 0xC00C (sah untuk owner),
+                 * TYPE persis mode (tidak ada CNAME tercampur di
+                 * owner yang sama), CLASS=IN, TTL=60 persis. */
+                if (p + 12 > (size_t)wl || w[p] != 0xC0 || w[p + 1] != 0x0C ||
+                    w[p + 2] != (uint8_t)(qt >> 8) || w[p + 3] != (uint8_t)qt ||
+                    w[p + 4] != 0 || w[p + 5] != 1 ||
+                    w[p + 6] != 0 || w[p + 7] != 0 || w[p + 8] != 0 || w[p + 9] != 60)
+                    { ok = 0; break; }
                 size_t rdlen = ((size_t)w[p + 10] << 8) | w[p + 11];
                 size_t rd = p + 12, end = rd + rdlen;
                 if (end > (size_t)wl) { ok = 0; break; }
@@ -600,7 +618,20 @@ static void test_mx_srv_wire_strict(void) {
                 if (nrr < 64) { rr_off[nrr] = p; rr_len[nrr] = end - p; nrr++; }
                 p = end;
             }
-            if (!ok || p + 11 != (size_t)wl) { ok = 0; break; }
+            /* ANCOUNT persis jumlah RR terparse, tidak ada RR
+             * duplikat persis (nomor potong membedakan tiap RR;
+             * resolver membuang duplikat), dan ekor wire adalah
+             * OPT sah: root, type 41, class 4096, TTL 0, rdlen 0. */
+            if (!ok || nrr != an || p + 11 != (size_t)wl ||
+                w[p] != 0 || w[p + 1] != 0 || w[p + 2] != 41 ||
+                w[p + 3] != 0x10 || w[p + 4] != 0 ||
+                w[p + 5] != 0 || w[p + 6] != 0 || w[p + 7] != 0 || w[p + 8] != 0 ||
+                w[p + 9] != 0 || w[p + 10] != 0) { ok = 0; break; }
+            for (int i = 0; i < nrr && ok; i++)
+                for (int j = i + 1; j < nrr; j++)
+                    if (rr_len[i] == rr_len[j] &&
+                        memcmp(w + rr_off[i], w + rr_off[j], rr_len[i]) == 0) ok = 0;
+            if (!ok) break;
             /* urutan RR dibalik = resolver mengacak RRset */
             memcpy(w2, w, 12 + qi.question_len);
             size_t o2 = 12 + qi.question_len;
@@ -614,6 +645,61 @@ static void test_mx_srv_wire_strict(void) {
         }
         char msg[96];
         snprintf(msg, sizeof msg, "%s wire ketat bersih + round-trip RR terbalik", names[m]);
+        CHECK(ok, msg);
+    }
+}
+
+/* Decoder harus menolak wire rusak tanpa crash/hang: bit label
+ * reserved 01/10 di nama RDATA, pointer kompresi melingkar
+ * (batas lompatan), RDLENGTH melewati akhir paket, ANCOUNT
+ * bohong. Pointer sah di nama RDATA tetap diterima decoder
+ * (resolver perantara boleh mengompresi ulang) — yang dilarang
+ * hanya encoder KITA menghasilkannya (tes ketat di atas). */
+static void test_mx_srv_decoder_malformed(void) {
+    printf("Decoder MX/SRV menolak wire rusak:\n");
+    static uint8_t payload[200];
+    for (int i = 0; i < 200; i++) payload[i] = (uint8_t)(i * 13 + 7);
+    dnstt_mode modes[2] = { DNSTT_MODE_MX, DNSTT_MODE_SRV };
+    const char *names[2] = { "MX", "SRV" };
+    for (int m = 0; m < 2; m++) {
+        dnstt_query_info qi; memset(&qi, 0, sizeof qi);
+        size_t o = 0;
+        const char *qn = "x.ns2.embeng.biz.id"; const char *pp = qn;
+        while (*pp) { const char *dot = strchr(pp, '.');
+            size_t l = dot ? (size_t)(dot - pp) : strlen(pp);
+            qi.question[o++] = (uint8_t)l; memcpy(qi.question + o, pp, l); o += l;
+            if (!dot) break; pp = dot + 1; }
+        qi.question[o++] = 0; qi.qname_wire_len = o; qi.domain_wire_off = 2;
+        uint16_t qt = dnstt_mode_qtype(modes[m]);
+        qi.question[o++] = (uint8_t)(qt >> 8); qi.question[o++] = (uint8_t)qt;
+        qi.question[o++] = 0; qi.question[o++] = 1;
+        qi.question_len = o; qi.qclass = 1; qi.has_opt = 1; qi.id = 0x1234;
+        static uint8_t w[4096], out[4096];
+        int wl = dnstt_server_build_response(&qi, modes[m], payload, 200, w, sizeof w);
+        size_t rr = 12 + qi.question_len;                 /* RR pertama */
+        size_t name_at = rr + 12 + (modes[m] == DNSTT_MODE_MX ? 2 : 6);
+        int ok = wl > 0;
+        struct { const char *what; int kind; } cases[] = {
+            { "label reserved 01", 0 }, { "label reserved 10", 1 },
+            { "pointer melingkar", 2 }, { "rdlen melewati paket", 3 },
+            { "ancount bohong", 4 },
+        };
+        for (size_t ci = 0; ci < sizeof cases / sizeof *cases && ok; ci++) {
+            static uint8_t bad[4096];
+            memcpy(bad, w, (size_t)wl);
+            switch (cases[ci].kind) {
+            case 0: bad[name_at] = 0x40; break;
+            case 1: bad[name_at] = 0x80; break;
+            case 2: bad[name_at] = 0xC0; bad[name_at + 1] = (uint8_t)name_at; break;
+            case 3: bad[rr + 10] = 0xFF; bad[rr + 11] = 0xFF; break;
+            case 4: bad[6] = 0; bad[7] = 99; break;
+            }
+            int ol = dnstt_extract_downstream(bad, (size_t)wl, "ns2.embeng.biz.id",
+                                              modes[m], out, sizeof out);
+            if (ol > 0) ok = 0;
+        }
+        char msg[96];
+        snprintf(msg, sizeof msg, "%s decoder menolak reserved/loop/rdlen/ancount rusak", names[m]);
         CHECK(ok, msg);
     }
 }
@@ -639,6 +725,7 @@ int main(void) {
     test_px_mode();
     test_mx_srv_light();
     test_mx_srv_wire_strict();
+    test_mx_srv_decoder_malformed();
     printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
     return failures != 0;
 }
