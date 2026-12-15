@@ -17,13 +17,19 @@ tetap datagram murni, PSK tetap. KCP + smux dibuang.
   Sesi server dikunci CID+conv seperti dulu.
 - Socket ENet virtual (src/enet_vsock.c): tidak ada UDP asli,
   paket ENet masuk query DNS / antrean downstream server.
-- Pacer token bucket adaptif (src/pacer.c) menggerbang paket
-  data keluar; AIMD dari loss+RTT query DNS dan RTT/loss ENet.
-  Bukan Brutal. Client mulai 80 QPS, plafon 240 x pengali -w
-  (1/2/4, label UI Pacer). Server mulai 240, plafon 1920.
+- Pacer token bucket adaptif (src/pacer.c) menggerbang query
+  data keluar; AIMD client dari hasil query DNS, AIMD server
+  dari delta packetsSent/packetsLost ENet. Bukan Brutal.
+  Client mulai 40 QPS + burst 6, plafon 240 x pengali -w
+  (1/2/4, label UI Window). Server mulai 240, plafon 1920.
+  Plafon ini per terowongan, bukan agregat semua terowongan.
   Window/bandwidth ENet mengikuti pacer supaya antrean tidak
   meledakkan RTO. Extra poll (dipicu jawaban data) bebas pacer
-  karena self-clocking; poll timer digerbang.
+  karena self-clocking; poll timer digerbang satu token.
+- Upstream client menggabungkan paket ENet yang sudah antre ke
+  satu query DNS (CID + padding + [len,paket]*, satu token
+  pacer per query, tanpa jeda pengisian). Poll mengirim batch
+  antrean bila ada, bukan poll kosong.
 
 ## Kompatibilitas
 
@@ -57,3 +63,16 @@ bukan RTT).
   header per paket lebih besar dari KCP coalescing downstream.
   Downstream tetap dibundel banyak paket per respons DNS.
 - Kanal 64 aliran bersamaan per sesi (2 sesi paralel = 128).
+- Batas desain yang diketahui, belum diperbaiki: re-key saat
+  salt berubah mereset kunci/counter/replay tetapi tidak
+  mereset host/peer ENet atau antrean berkunci lama; state
+  ready/kunci berubah antar-thread tanpa sinkronisasi penuh;
+  server membuat sesi + host/thread ENet sebelum autentikasi
+  PSK untuk paket upstream yang cukup panjang. Perlu PR
+  lanjutan khusus konkurensi/keamanan.
+- MTU sesi non-TXT dipotong ke ruang EDNS 512 supaya segmen
+  tetap muat bila resolver mengecilkan EDNS di tengah sesi.
+  Downstream tetap mengemas banyak paket per respons 1400/4096,
+  jadi ini bukan plafon byte per respons; harganya overhead
+  per paket ENet. Menaikkannya aman butuh MTU asimetris +
+  penanganan EDNS dinamis, bukan perubahan kecil.

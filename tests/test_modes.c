@@ -140,8 +140,45 @@ static void test_svcb_https_mode(void) {
         w8(0xC0); w8(0x0E);
         wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
         int rc = extract_and_decode(mode, "t.example.com");
-        CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "sv"), m == 0 ? "paket 'sv' dari SVCB" : "paket 'sv' dari HTTPS");
+        CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "sv"), m == 0 ? "paket 'sv' dari SVCB lama" : "paket 'sv' dari HTTPS lama");
     }
+    /* Bentuk ringan baru: priority 1, TargetName ".", ech mentah,
+     * dengan SvcParam asing sebelum dan sesudah ech. */
+    uint8_t stream[5] = { 0, 3, 0, 255, 1 };
+    header(1, 65);
+    w8(0xC0); w8(0x0C); w16(65); w16(1); w32(60);
+    size_t rdlen_at = wo; w16(0); size_t start = wo;
+    w16(1); w8(0);
+    w16(1); w16(2); w8(0x03); w8(0x04);          /* alpn asing */
+    w16(5); w16(5); memcpy(wire + wo, stream, 5); wo += 5;
+    w16(6); w16(1); w8(0x7f);                    /* ipv4hint asing */
+    wire[rdlen_at] = 0; wire[rdlen_at+1] = (uint8_t)(wo - start);
+    uint8_t payload[64];
+    int plen = dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_HTTPS, payload, sizeof payload);
+    CHECK(plen == 5 && memcmp(payload, stream, 5) == 0, "HTTPS ech mentah + SvcParam asing");
+    /* ech kosong = 0 byte */
+    header(1, 65);
+    w8(0xC0); w8(0x0C); w16(65); w16(1); w32(60); w16(7);
+    w16(1); w8(0); w16(5); w16(0);
+    CHECK(dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_HTTPS, payload, sizeof payload) == 0,
+          "HTTPS ech kosong = 0 byte");
+    /* SvcParam terpotong ditolak */
+    header(1, 65);
+    w8(0xC0); w8(0x0C); w16(65); w16(1); w32(60); w16(9);
+    w16(1); w8(0); w16(5); w16(5); w8(1); w8(2);
+    CHECK(dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_HTTPS, payload, sizeof payload) < 0,
+          "HTTPS SvcParam terpotong ditolak");
+}
+
+static void test_openpgpkey_mode(void) {
+    printf("Mode 61 (OPENPGPKEY, byte mentah):\n");
+    uint8_t stream[8] = { 0, 2, 'p', 'g', 0, 2, 'p', 'k' };
+    header(1, 61);
+    w8(0xC0); w8(0x0C); w16(61); w16(1); w32(60); w16(8);
+    memcpy(wire + wo, stream, 8); wo += 8;
+    int rc = extract_and_decode(DNSTT_MODE_OPENPGPKEY, "t.example.com");
+    CHECK(rc == 2 && ngot == 2 && !strcmp(got[0], "pg") && !strcmp(got[1], "pk"),
+          "2 paket dari OPENPGPKEY mentah");
 }
 
 static void test_ns_mode(void) {
@@ -221,6 +258,19 @@ static void test_uri_mode(void) {
     memcpy(wire + wo, stream, 4); wo += 4;
     rc = extract_and_decode(DNSTT_MODE_URI, "t.example.com");
     CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "ur"), "paket 'ur' dari URI bentuk lama");
+    /* bentuk raw baru 0/0: target biner apa adanya */
+    uint8_t raw[5] = { 0, 3, 0, 255, 1 };
+    header(1, 256);
+    w8(0xC0); w8(0x0C); w16(256); w16(1); w32(60); w16(9);
+    w16(0); w16(0); memcpy(wire + wo, raw, 5); wo += 5;
+    uint8_t payload[64];
+    int plen = dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_URI, payload, sizeof payload);
+    CHECK(plen == 5 && memcmp(payload, raw, 5) == 0, "URI raw biner");
+    header(1, 256);
+    w8(0xC0); w8(0x0C); w16(256); w16(1); w32(60); w16(4);
+    w16(0); w16(0);
+    CHECK(dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_URI, payload, sizeof payload) == 0,
+          "URI raw kosong = 0 byte");
 }
 
 static void test_caa_mode(void) {
@@ -257,6 +307,18 @@ static void test_caa_mode(void) {
     memcpy(wire + wo, stream, 4); wo += 4;
     rc = extract_and_decode(DNSTT_MODE_CAA, "t.example.com");
     CHECK(rc == 1 && ngot == 1 && !strcmp(got[0], "ca"), "paket 'ca' dari CAA bentuk lama");
+    /* bentuk raw baru tag "i": value biner apa adanya */
+    uint8_t raw[5] = { 0, 3, 0, 255, 1 };
+    header(1, 257);
+    w8(0xC0); w8(0x0C); w16(257); w16(1); w32(60); w16(8);
+    w8(0); w8(1); w8('i'); memcpy(wire + wo, raw, 5); wo += 5;
+    int plen = dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_CAA, payload, sizeof payload);
+    CHECK(plen == 5 && memcmp(payload, raw, 5) == 0, "CAA raw tag i biner");
+    header(1, 257);
+    w8(0xC0); w8(0x0C); w16(257); w16(1); w32(60); w16(3);
+    w8(0); w8(1); w8('i');
+    CHECK(dnstt_extract_downstream(wire, wo, "t.example.com", DNSTT_MODE_CAA, payload, sizeof payload) == 0,
+          "CAA raw kosong = 0 byte");
 }
 
 static void test_mx_mode(void) {
@@ -392,6 +454,7 @@ int main(void) {
     test_null_mode();
     test_dnskey_mode();
     test_svcb_https_mode();
+    test_openpgpkey_mode();
     test_ns_mode();
     test_cname_mode();
     test_soa_mode();

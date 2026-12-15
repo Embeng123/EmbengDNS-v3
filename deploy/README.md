@@ -1,8 +1,8 @@
 # Deploy server EmbengDNS di VPS
 
-File di folder ini (salin ke `/root/slowdns/`):
+Artefak CI server bernama `embengdns-server`. Di VPS binary itu
+dipasang dengan nama `slowdns` di `/root/slowdns/`, bersama:
 
-- `slowdns` — binary server (hasil build CI repo ini)
 - `notrack.sh` — pasang/lepas aturan NOTRACK iptables buat UDP 53
 - `slowdns.service` — unit systemd (pakai `notrack.sh` lewat hook)
 - `slowdns.env.example` — contoh config, salin jadi `slowdns.env`
@@ -10,13 +10,19 @@ File di folder ini (salin ke `/root/slowdns/`):
 ## Cara pasang
 
 ```sh
-cp slowdns notrack.sh /root/slowdns/
+mkdir -p /root/slowdns
+cp embengdns-server /root/slowdns/slowdns
+chmod +x /root/slowdns/slowdns
+cp notrack.sh /root/slowdns/
 cp slowdns.env.example /root/slowdns/slowdns.env   # lalu edit domain/upstream
 cp slowdns.service /etc/systemd/system/slowdns.service
 chmod 600 /root/slowdns/slowdns.env
 systemctl daemon-reload
 systemctl enable --now slowdns
 ```
+
+Mode server bawaan sekarang `auto` (mengikuti QTYPE client);
+contoh env tetap menuliskannya eksplisit.
 
 Kunci (PSK) dibuat sekali: `/root/slowdns/slowdns -gen-key
 -psk-file /root/slowdns/server.psk` — hex yang tercetak dimasukkan

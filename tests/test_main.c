@@ -58,6 +58,45 @@ int main(void) {
     assert(n == 2 && collected == 5 && memcmp(collected_buf, "abcde", 5) == 0);
     printf("downstream: OK\n");
 
+    /* 6. coalescing upstream: beberapa paket kecil dalam satu
+     * qname sebagai [len,paket]* sesudah CID+padding. */
+    {
+        const uint8_t p1[] = {1, 2, 3}, p2[] = {4, 5}, p3[] = {6, 7, 8, 9};
+        const uint8_t *pkts[3] = {p1, p2, p3};
+        size_t lens[3] = {sizeof p1, sizeof p2, sizeof p3};
+        q = dnstt_encode_qname_multi(&cid, pkts, lens, 3, "t.example.com",
+                                     fixed_rng, qname, sizeof qname);
+        assert(q > 0);
+        fo = 0;
+        for (const char *p = qname; *p && (size_t)(p - qname) < strlen(qname) - strlen(suffix); p++)
+            if (*p != '.') flat[fo++] = *p;
+        r = base32_decode(flat, fo, raw, sizeof raw);
+        assert(r == 8 + 1 + 3 + (1 + 3) + (1 + 2) + (1 + 4));
+        assert(memcmp(raw, cid.id, 8) == 0 && raw[8] == 224 + 3);
+        size_t off = 8 + 1 + 3;
+        assert(raw[off] == 3 && memcmp(raw + off + 1, p1, 3) == 0); off += 4;
+        assert(raw[off] == 2 && memcmp(raw + off + 1, p2, 2) == 0); off += 3;
+        assert(raw[off] == 4 && memcmp(raw + off + 1, p3, 4) == 0);
+        printf("coalescing multi-unit: OK\n");
+    }
+
+    /* 7. anggaran unit qname: marker mengurangi ruang dan
+     * encode yang melewati 255 oktet wire ditolak. */
+    {
+        size_t plain = dnstt_qname_max_unit_bytes("embeng.biz.id", 0);
+        size_t dgram = dnstt_qname_max_unit_bytes("embeng.biz.id", 3);
+        size_t legacy_dgram = dnstt_qname_max_unit_bytes("embeng.biz.id", 6);
+        assert(plain > dgram && dgram > legacy_dgram);
+        static uint8_t big[223];
+        memset(big, 0x5a, sizeof big);
+        const uint8_t *pkts[1] = {big};
+        size_t lens[1] = {sizeof big};
+        assert(dnstt_encode_qname_multi(&cid, pkts, lens, 1,
+                                        "domain-yang-sangat-panjang.example.co.id",
+                                        fixed_rng, qname, sizeof qname) < 0);
+        printf("anggaran qname <=255: OK (%zu/%zu/%zu)\n", plain, dgram, legacy_dgram);
+    }
+
     printf("SEMUA TEST LULUS\n");
     return 0;
 }

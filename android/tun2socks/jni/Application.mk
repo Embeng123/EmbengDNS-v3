@@ -1,7 +1,7 @@
-# Samakan dengan proyek Android: minSdk 24 (android/app/build.gradle.kts),
+# Samakan dengan proyek Android: minSdk 26 (android/app/build.gradle.kts),
 # dua ABI wajib: arm64-v8a (HP modern) + armeabi-v7a (HP lama).
 APP_OPTIM := release
-APP_PLATFORM := android-24
+APP_PLATFORM := android-26
 APP_ABI := arm64-v8a armeabi-v7a
 # LWIP_ERRNO_STDINCLUDE: di Android, cc.h lwip memilih jalur LWIP_UNIX_ANDROID
 # yang TIDAK menyetel define ini, sehingga lwip/errno.h memakai

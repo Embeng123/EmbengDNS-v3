@@ -578,7 +578,7 @@
                         android:id="@+id/etPsk"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:hint="Pubkey server (64 hex)"
+                        android:hint="Kunci (PSK) (64 hex)"
                         android:inputType="text"
                         android:minHeight="56dp"
                         android:textColor="@color/embeng_text_primary"

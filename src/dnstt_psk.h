@@ -12,9 +12,9 @@ typedef struct {
 } dnstt_io;
 /* Static PSK + ChaCha20-Poly1305 pengganti Noise NK (v3, keputusan
  * Paulina 2026-12-15: tanpa forward secrecy diterima, yang penting
- * ringan + cepat). Framing SAMA persis jalur Noise lama: prefix
- * panjang uint16 BE, plaintext <=4096 byte per pesan, tag 16 byte.
- * Jadi KCP/enet/datagram di atasnya tidak berubah.
+ * ringan + cepat). Jalur stream lama memakai prefix panjang
+ * uint16 BE, plaintext <=4096 byte per pesan, tag 16 byte;
+ * jalur ENet per paket ada di bawah.
  *
  * Kunci: PSK 32 byte = hex 64 char di link akun
  * (embeng://<hex>@...), label UI "Kunci (PSK)". Hex itu RAHASIA:
@@ -22,17 +22,20 @@ typedef struct {
  * client. Link lama tetap terbaca (hex yang sama); migrasi server
  * cukup tulis hex lama itu ke file PSK, sekali saja.
  *
- * Handshake 1 RTT, 2 pesan framed:
- *   C->S: salt_c 16B acak || AEAD_kc("embeng-psk-v1-c")
- *   S->C: salt_s 16B acak || AEAD_ks("embeng-psk-v1-s")
- * kc/ks = HKDF-BLAKE2s(PSK, salt=salt_c||salt_s, info arah).
+ * Handshake 1 RTT, 2 pesan:
+ *   C->S: salt_c 16B acak || AEAD proof "embeng-psk-v1"
+ *         (kunci HKDF info "embeng-psk-v1 proof-c", salt=salt_c)
+ *   S->C: salt_s 16B acak || AEAD proof "embeng-psk-v1"
+ *         (kunci sesi s2c)
+ * kc/ks = HKDF-BLAKE2s(PSK, salt=salt_c||salt_s,
+ * info "embeng-psk-v1 c2s" / "embeng-psk-v1 s2c").
  * Anti-replay: salt acak DUA arah — rekaman hello client yang
  * diputar ulang ketemu salt_s baru, kunci sesi beda, proof/data
  * lama tidak akan terdekripsi; server tidak menerima data apa
  * pun sebelum proof client valid. Nonce ChaChaPoly = counter
  * u64 monoton per arah (mulai 0 sesudah handshake; proof memakai
  * nonce khusus 0xFFFFFFFFFFFFFFFE supaya tidak bentrok counter
- * data). Stream terurut (KCP), jadi counter tidak pernah mundur;
+ * data). Stream lama terurut, jadi counter tidak pernah mundur;
  * frame replay di tengah sesi gagal tag karena nonce sudah lewat.
  *
  * Kunci datagram murni diturunkan dari PSK+salt yang sama

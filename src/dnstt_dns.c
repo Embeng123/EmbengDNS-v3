@@ -6,20 +6,76 @@
 
 static int skip_name(const uint8_t *w, size_t len, size_t *o);
 
-int dnstt_encode_qname(const dnstt_client_id *cid, const uint8_t *packet,
-                       size_t packet_len, const char *domain,
-                       void (*rng)(uint8_t *buf, size_t n),
-                       char *out, size_t out_cap) {
-    if (packet_len > DNSTT_MAX_PACKET) return -1;
-    /* decoded = ClientID(8) + [224+n, padding(n)] + [len, packet] */
-    uint8_t decoded[8 + 1 + 8 + 1 + DNSTT_MAX_PACKET];
+/* Panjang wire domain (label + root), -1 bila label kosong/>63. */
+static int domain_wire_len(const char *domain) {
+    if (!domain || !*domain) return -1;
+    size_t total = 1; /* root */
+    const char *p = domain;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t l = dot ? (size_t)(dot - p) : strlen(p);
+        if (l == 0 || l > 63) return -1;
+        total += 1 + l;
+        if (total > 255) return -1;
+        if (!dot) break;
+        p = dot + 1;
+        if (!*p) break; /* titik akhir = root eksplisit */
+    }
+    return (int)total;
+}
+
+static size_t qname_wire_len_for_decoded(size_t decoded_len, size_t domain_wire) {
+    size_t chars = (decoded_len * 8 + 4) / 5; /* ceil(base32) */
+    size_t labels = chars ? (chars + 62) / 63 : 0;
+    return chars + labels + domain_wire;
+}
+
+size_t dnstt_qname_max_unit_bytes(const char *domain, size_t extra_wire_octets) {
+    int dw = domain_wire_len(domain);
+    if (dw < 0) return 0;
+    size_t suffix = (size_t)dw + extra_wire_octets;
+    if (suffix >= 255) return 0;
+    /* decoded data = CID8 + marker padding1 + padding3 + unit. */
+    size_t lo = 0, hi = 512;
+    while (lo + 1 < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (qname_wire_len_for_decoded(12 + mid, suffix) <= 255) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+int dnstt_encode_qname_multi(const dnstt_client_id *cid,
+                             const uint8_t *const *packets,
+                             const size_t *packet_lens, size_t packet_count,
+                             const char *domain,
+                             void (*rng)(uint8_t *buf, size_t n),
+                             char *out, size_t out_cap) {
+    if (!cid || !domain || !rng || !out) return -1;
+    if (packet_count > 0 && (!packets || !packet_lens)) return -1;
+    int dw = domain_wire_len(domain);
+    if (dw < 0) return -1;
+    size_t units = 0;
+    for (size_t i = 0; i < packet_count; i++) {
+        if (packet_lens[i] > DNSTT_MAX_PACKET) return -1;
+        if (packet_lens[i] > 0 && !packets[i]) return -1;
+        units += 1 + packet_lens[i];
+        if (units > 512) return -1;
+    }
+    /* decoded = ClientID(8) + [224+n, padding(n)] + [len,packet]* */
+    uint8_t decoded[8 + 1 + 8 + 512];
     size_t d = 0;
     memcpy(decoded + d, cid->id, 8); d += 8;
-    int n = packet_len == 0 ? 8 : 3; /* numPadding / numPaddingForPoll di Go */
+    int n = packet_count == 0 ? 8 : 3; /* numPadding / numPaddingForPoll di Go */
     decoded[d++] = (uint8_t)(224 + n);
     rng(decoded + d, (size_t)n); d += (size_t)n;
-    if (packet_len > 0) { decoded[d++] = (uint8_t)packet_len; memcpy(decoded + d, packet, packet_len); d += packet_len; }
-    char enc[512];
+    for (size_t i = 0; i < packet_count; i++) {
+        decoded[d++] = (uint8_t)packet_lens[i];
+        if (packet_lens[i]) memcpy(decoded + d, packets[i], packet_lens[i]);
+        d += packet_lens[i];
+    }
+    if (qname_wire_len_for_decoded(d, (size_t)dw) > 255) return -1;
+    char enc[1024];
     int e = base32_encode(decoded, d, enc, sizeof enc);
     if (e < 0) return -1;
     /* potong label maks 63, lalu .domain */
@@ -33,6 +89,17 @@ int dnstt_encode_qname(const dnstt_client_id *cid, const uint8_t *packet,
     if (o + 1 + strlen(domain) + 1 > out_cap) return -1;
     out[o++] = '.'; strcpy(out + o, domain); o += strlen(domain);
     return (int)o;
+}
+
+int dnstt_encode_qname(const dnstt_client_id *cid, const uint8_t *packet,
+                       size_t packet_len, const char *domain,
+                       void (*rng)(uint8_t *buf, size_t n),
+                       char *out, size_t out_cap) {
+    if (packet_len == 0)
+        return dnstt_encode_qname_multi(cid, NULL, NULL, 0, domain, rng, out, out_cap);
+    const uint8_t *packets[1] = { packet };
+    size_t lens[1] = { packet_len };
+    return dnstt_encode_qname_multi(cid, packets, lens, 1, domain, rng, out, out_cap);
 }
 
 int dnstt_encode_qname_dgram(const dnstt_client_id *cid, const uint8_t *packet,
@@ -119,7 +186,13 @@ int dnstt_build_query_wire(uint16_t id, const char *qname, uint8_t *out, size_t 
 uint16_t dnstt_mode_qtype(dnstt_mode mode) {
     if (mode == DNSTT_MODE_TXT) return 16;
     if (mode == DNSTT_MODE_ATXT) return 28;   /* AAAA: hanya header yang beda */
+    if (mode == DNSTT_MODE_URI_B32) return 256;
+    if (mode == DNSTT_MODE_CAA_B32) return 257;
     return (uint16_t)mode;
+}
+
+int dnstt_mode_is_legacy_text(dnstt_mode mode) {
+    return mode == DNSTT_MODE_URI_B32 || mode == DNSTT_MODE_CAA_B32;
 }
 
 int dnstt_mode_framed(dnstt_mode mode) {
@@ -202,6 +275,8 @@ const char *dnstt_mode_name(dnstt_mode mode) {
     case DNSTT_MODE_TKEY: return "tkey";
     case DNSTT_MODE_URI: return "uri";
     case DNSTT_MODE_CAA: return "caa";
+    case DNSTT_MODE_URI_B32: return "uri-b32";
+    case DNSTT_MODE_CAA_B32: return "caa-b32";
     case DNSTT_MODE_AUTO: return "auto";
     default: return "?";
     }
@@ -307,7 +382,8 @@ int dnstt_mode_parse(const char *s, dnstt_mode *out) {
         { "ninfo", DNSTT_MODE_NINFO }, { "cds", DNSTT_MODE_CDS },
         { "openpgpkey", DNSTT_MODE_OPENPGPKEY }, { "spf", DNSTT_MODE_SPF },
         { "tkey", DNSTT_MODE_TKEY }, { "uri", DNSTT_MODE_URI },
-        { "caa", DNSTT_MODE_CAA },
+        { "caa", DNSTT_MODE_CAA }, { "uri-b32", DNSTT_MODE_URI_B32 },
+        { "caa-b32", DNSTT_MODE_CAA_B32 },
     };
     for (size_t i = 0; i < sizeof NEW_MODE_NAMES / sizeof *NEW_MODE_NAMES; i++)
         if (!strcmp(s, NEW_MODE_NAMES[i].name)) { *out = NEW_MODE_NAMES[i].mode; return 0; }
@@ -326,8 +402,8 @@ int dnstt_mode_parse(const char *s, dnstt_mode *out) {
 }
 
 /* Tabel bentuk RDATA mode generik baru: mode -> bentuk + panjang header.
- * Header kebanyakan nol (field numerik diisi 0, data tunnel setelahnya);
- * CAA memakai tag "issue" (lihat CAA_HDR di bawah). Panjang header =
+ * Header kebanyakan nol (field numerik diisi 0, data tunnel setelahnya).
+ * Panjang header =
  * jumlah byte field numerik wajib di depan RDATA:
  *   HDR 2: SSHFP (alg+tipe sidik), HIP (panjang HIT+algoritma)
  *   HDR 3: TLSA/SMIMEA (penggunaan+selektor+tipe cocok), DHCID
@@ -337,10 +413,8 @@ int dnstt_mode_parse(const char *s, dnstt_mode *out) {
  *          NSEC3/NSEC3PARAM (alg hash+flags+iterasi+panjang salt)
  *   HDR 7: NAPTR (urutan+pilihan + 3 string kosong: flags, layanan,
  *          regexp)
- * URI (256) dan CAA (257) TIDAK di tabel ini: keduanya punya format
- * khusus yang sah RFC (lihat blok CAA/URI di bawah), bukan header +
- * byte mentah — byte mentah di value CAA / target URI tidak sah dan
- * resolver yang memvalidasi bisa membuangnya.
+ * URI (256) dan CAA (257) TIDAK di tabel ini: keduanya punya
+ * codec khusus raw + varian base32 lama (lihat blok CAA/URI).
  *   HDR 18: SIG/RRSIG (tipe tercakup+alg+label+TTL asal+2x waktu+key tag)
  *   HDR_NAME 1: A6 (panjang prefix), 2: MX/RT/KX (pilihan),
  *          6: SRV (prioritas+berat+port), 7: NAPTR (lihat atas)
@@ -496,41 +570,25 @@ static int reassemble_chunks(const uint8_t (*recs)[16], int nrec, int width,
 }
 
 /* ===== Mode CAA (257, RFC 8659) + URI (256, RFC 7553) =====
- * Data tunnel TIDAK ditaruh mentah di RDATA: value CAA "issue" harus
- * berbentuk nama domain dan target URI harus URI ASCII yang sah,
- * kalau tidak resolver yang memvalidasi format bisa membuang
- * jawabannya. Encoding yang dipakai base32 huruf kecil (a-z2-7,
- * tanpa padding, codec yang sama dengan nama query):
- *   - selamat normalisasi huruf besar/kecil: decoder menerima dua
- *     kasusnya, jadi resolver yang mengubah kasus value/target
- *     tidak merusak data (base64url TIDAK selamat: kasusnya
- *     menentukan nilai, dan '_' tidak sah di label domain);
- *   - karakternya sah di label domain maupun segmen path URI.
- * Bentuk per RR (stream framed dipotong per RR, urutan RR = urutan
- * stream, sama seperti mode nama lain):
- *   CAA: flags=0, tag="issue",
+ * Bentuk bawaan sekarang MENTAH, satu RR besar:
+ *   CAA: flags=0, tag="i", value = byte stream mentah
+ *        (overhead RDATA 3 byte).
+ *   URI: priority=0, weight=0, target = byte stream mentah
+ *        (overhead RDATA 4 byte; 0/0 adalah penanda raw).
+ * Resolver yang memvalidasi isi CAA/URI bisa membuang bentuk
+ * mentah ini, jadi bentuk lama yang sah RFC tetap tersedia
+ * sebagai varian caa-b32/uri-b32 dan decoder menerima keduanya:
+ *   CAA lama: flags=0, tag="issue",
  *        value = <base32 dipotong label <=63 dipisah '.'> ".x"
- *        (nama domain sah: label LDH, total <= 253, label terakhir
- *        huruf; kosong = ";" yang menurut RFC 8659 berarti tidak
- *        ada CA yang diizinkan — sah dan tidak membawa data).
- *   URI: priority=10, weight=1,
- *        target = "https://x/" <base32>   (URI sah; kosong =
- *        "https://x/"). Skema/host tidak menunjuk layanan nyata
- *        mana pun yang perlu dihubungi client — client hanya
- *        membaca path-nya.
- * Potongan per RR 145 byte -> 232 karakter base32: value CAA
- * terpanjang 63.63.63.43.x = 237 karakter (di bawah batas domain
- * 253 dengan margin), target URI terpanjang 242 karakter. URI
- * secara sintaks boleh lebih panjang dalam satu RR, tapi potongan
- * sebesar ini menjaga tiap RDATA tetap dalam ukuran yang wajar
- * untuk validator resolver; kapasitas jujurnya dihitung
- * dnstt_server_mode_capacity dari encoder ini sendiri.
- * Decoder juga menerima bentuk lama (header + byte mentah) HANYA
- * bila value/target jelas bukan bentuk baru (kosong atau diawali
- * byte framing < 0x20): server lama yang belum diperbarui tetap
- * bisa diajak bicara mode ini oleh client baru. Server baru tidak
- * pernah mengirim bentuk mentah itu. Bentuk baru yang rusak
- * (diawali karakter base32 tapi tidak sah) ditolak, bukan ditebak. */
+ *        (kosong = ";").
+ *   URI lama: priority=10, weight=1,
+ *        target = "https://x/" <base32> (kosong = "https://x/").
+ * Base32 lama selamat normalisasi huruf besar/kecil. Potongan
+ * lama per RR 145 byte -> 232 karakter base32: value CAA
+ * terpanjang 237 karakter, target URI terpanjang 242 karakter.
+ * Decoder juga menerima raw warisan server sangat lama (value/
+ * target kosong atau diawali byte framing < 0x20). Bentuk
+ * base32 yang rusak ditolak, bukan ditebak. */
 #define TEXT_CHUNK_BYTES 145   /* 145 byte -> 232 char base32 */
 static int ci_eq(const uint8_t *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
@@ -562,6 +620,12 @@ static int extract_caa_rr(const uint8_t *wire, size_t rd, size_t rdlen,
     if (taglen < 1 || taglen > 15 || rdlen < 2 + taglen) return -1;
     const uint8_t *val = wire + rd + 2 + taglen;
     size_t vlen = rdlen - 2 - taglen;
+    if (taglen == 1 && ci_eq(wire + rd + 2, "i", 1)) {
+        /* Bentuk raw baru: value adalah stream apa adanya. */
+        if (*total + vlen > out_cap) return -1;
+        memcpy(out + *total, val, vlen); *total += vlen;
+        return 0;
+    }
     if (taglen == 5 && ci_eq(wire + rd + 2, "issue", 5)) {
         if (vlen == 1 && val[0] == ';') return 0;      /* kosong, sah */
         if (vlen >= 3 && is_b32_char(val[0])) {  /* label boleh diawali angka 2-7 */
@@ -598,6 +662,12 @@ static int extract_uri_rr(const uint8_t *wire, size_t rd, size_t rdlen,
     if (rdlen < 4) return -1;
     const uint8_t *tgt = wire + rd + 4;
     size_t tlen = rdlen - 4;
+    if (wire[rd] == 0 && wire[rd + 1] == 0 && wire[rd + 2] == 0 && wire[rd + 3] == 0) {
+        /* Bentuk raw baru (juga header nol warisan): target mentah. */
+        if (*total + tlen > out_cap) return -1;
+        memcpy(out + *total, tgt, tlen); *total += tlen;
+        return 0;
+    }
     static const char PREFIX[] = "https://x/";
     if (tlen >= sizeof PREFIX - 1 && ci_eq(tgt, PREFIX, sizeof PREFIX - 1)) {
         char enc[512]; size_t e = 0;
@@ -614,15 +684,15 @@ static int extract_uri_rr(const uint8_t *wire, size_t rd, size_t rdlen,
     }
     return -1;
 }
-/* Bangun RDATA CAA/URI untuk satu potongan stream (<= TEXT_CHUNK_BYTES).
- * Mengembalikan panjang RDATA / -1. */
-static int build_text_rdata(dnstt_mode mode, const uint8_t *chunk, size_t clen,
-                            uint8_t *rdata, size_t cap) {
+/* Bangun RDATA CAA/URI base32 lama untuk satu potongan stream
+ * (<= TEXT_CHUNK_BYTES). Mengembalikan panjang RDATA / -1. */
+static int build_legacy_text_rdata(dnstt_mode mode, const uint8_t *chunk, size_t clen,
+                                   uint8_t *rdata, size_t cap) {
     char enc[TEXT_CHUNK_BYTES * 8 / 5 + 8];
     int enc_len = base32_encode(chunk, clen, enc, sizeof enc);
     if (enc_len < 0) return -1;
     size_t r = 0;
-    if (mode == DNSTT_MODE_CAA) {
+    if (mode == DNSTT_MODE_CAA || mode == DNSTT_MODE_CAA_B32) {
         if (cap < 7 + 1) return -1;
         rdata[r++] = 0; rdata[r++] = 5;
         memcpy(rdata + r, "issue", 5); r += 5;
@@ -699,6 +769,42 @@ static int extract_generic_rr(const uint8_t *wire, size_t len, size_t rd, size_t
     }
 }
 
+/* Ekstrak satu RR SVCB/HTTPS. Bentuk baru: SvcPriority>=1,
+ * TargetName (biasanya "."), lalu SvcParams; payload adalah
+ * value SvcParam ech (key 5). Parameter asing dilewati dengan
+ * aman. Bentuk lama: SvcPriority=0 AliasMode + TargetName
+ * base32. 0 = OK, -1 = rusak. */
+static int extract_svcb_rr(const uint8_t *wire, size_t len, size_t rd, size_t rdlen,
+                           const char *domain, uint8_t *out, size_t out_cap,
+                           size_t *total) {
+    if (rdlen < 2) return -1;
+    uint16_t priority = (uint16_t)((wire[rd] << 8) | wire[rd + 1]);
+    uint8_t labels[1024]; size_t cons = 0;
+    if (read_name(wire, len, rd + 2, labels, sizeof labels, &cons) < 0) return -1;
+    if (cons > rdlen - 2) return -1;
+    if (priority == 0)
+        return append_name_data(labels, domain, out, out_cap, total);
+    size_t p = rd + 2 + cons;
+    size_t end = rd + rdlen;
+    int found = 0;
+    while (p < end) {
+        if (end - p < 4) return -1;
+        uint16_t key = (uint16_t)((wire[p] << 8) | wire[p + 1]);
+        size_t vlen = ((size_t)wire[p + 2] << 8) | wire[p + 3];
+        p += 4;
+        if (vlen > end - p) return -1;
+        if (key == 5) {
+            if (found) return -1; /* ech ganda: rusak */
+            found = 1;
+            if (*total + vlen > out_cap) return -1;
+            memcpy(out + *total, wire + p, vlen);
+            *total += vlen;
+        }
+        p += vlen;
+    }
+    return found ? 0 : -1;
+}
+
 int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain,
                              dnstt_mode mode, uint8_t *out, size_t out_cap) {
     if (mode == DNSTT_MODE_TXT || mode == DNSTT_MODE_ATXT)
@@ -739,11 +845,7 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                 if (total + rdlen - 4 > out_cap) return -1;
                 memcpy(out + total, wire + rd + 4, rdlen - 4); total += rdlen - 4;
             } else if (mode == DNSTT_MODE_SVCB || mode == DNSTT_MODE_HTTPS) {
-                /* QTYPE 64/65: priority(2) + nama target base32. */
-                if (rdlen < 2) return -1;
-                uint8_t labels[1024]; size_t cons = 0;
-                if (read_name(wire, len, rd + 2, labels, sizeof labels, &cons) < 0) return -1;
-                if (append_name_data(labels, domain, out, out_cap, &total) < 0) return -1;
+                if (extract_svcb_rr(wire, len, rd, rdlen, domain, out, out_cap, &total) < 0) return -1;
             } else if (mode == DNSTT_MODE_SOA) {
                 uint8_t labels[1024]; size_t cons = 0, p = rd;
                 if (read_name(wire, len, p, labels, sizeof labels, &cons) < 0) return -1;
@@ -758,9 +860,9 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                 uint8_t labels[1024]; size_t cons = 0;
                 if (read_name(wire, len, rd, labels, sizeof labels, &cons) < 0) return -1;
                 if (append_name_data(labels, domain, out, out_cap, &total) < 0) return -1;
-            } else if (mode == DNSTT_MODE_CAA) {
+            } else if (mode == DNSTT_MODE_CAA || mode == DNSTT_MODE_CAA_B32) {
                 if (extract_caa_rr(wire, rd, rdlen, out, out_cap, &total) < 0) return -1;
-            } else if (mode == DNSTT_MODE_URI) {
+            } else if (mode == DNSTT_MODE_URI || mode == DNSTT_MODE_URI_B32) {
                 if (extract_uri_rr(wire, rd, rdlen, out, out_cap, &total) < 0) return -1;
             } else {
                 /* Mode generik baru (MX/PTR/dsb): bentuk RDATA dari tabel. */
@@ -912,17 +1014,22 @@ int dnstt_server_parse_query(const uint8_t *wire, size_t len, const char *domain
         qi->is_ours = ok;
     }
     if (!qi->is_ours) { qi->rcode = 3; return 0; }                     /* NXDOMAIN */
-    /* Marker datagram v2: label data TERAKHIR persis "d0" (panjang 2,
-     * case-insensitive). '0' tidak ada di alfabet base32, jadi query
-     * KCP normal tidak mungkin mengandung label ini. Label itu
-     * dikecualikan dari penggabungan base32 di bawah. */
+    /* Marker label data terakhir: "d0" = datagram v2, "l0" =
+     * client minta downstream CAA/URI base32 lama. '0' tidak ada
+     * di alfabet base32, jadi query normal tidak mungkin
+     * mengandung label ini. Datagram varian lama berbentuk
+     * <data>.d0.l0.<domain>; keduanya dikecualikan dari base32. */
     int ndata = nlab - dlab;
-    if (ndata > 0) {
+    for (int marker = 0; marker < 2 && ndata > 0; marker++) {
         const uint8_t *last = labels + lpos[ndata - 1];
-        if (last[0] == 2 && label_eq_ci(last + 1, (const uint8_t *)"d0", 2)) {
+        if (last[0] != 2) break;
+        if (!qi->legacy_text && label_eq_ci(last + 1, (const uint8_t *)"l0", 2)) {
+            qi->legacy_text = 1;
+            ndata--;
+        } else if (!qi->is_dgram && label_eq_ci(last + 1, (const uint8_t *)"d0", 2)) {
             qi->is_dgram = 1;
             ndata--;
-        }
+        } else break;
     }
     /* offset wire suffix domain di dalam nama question (dihitung atas
      * SEMUA label sebelum domain, termasuk "d0" bila ada — suffix
@@ -1028,7 +1135,9 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
     else if (mode == DNSTT_MODE_A) ancount = plen == 0 ? 0 : (int)((plen + 2) / 3);
     else if (mode == DNSTT_MODE_AAAA) ancount = plen == 0 ? 0 : (int)((plen + 14) / 15);
     else if (mode == DNSTT_MODE_NULL || mode == DNSTT_MODE_DNSKEY) ancount = 1;
-    else if (mode == DNSTT_MODE_CAA || mode == DNSTT_MODE_URI)
+    else if (mode == DNSTT_MODE_SVCB || mode == DNSTT_MODE_HTTPS) ancount = 1;
+    else if (mode == DNSTT_MODE_CAA || mode == DNSTT_MODE_URI) ancount = 1;
+    else if (mode == DNSTT_MODE_CAA_B32 || mode == DNSTT_MODE_URI_B32)
         ancount = plen == 0 ? 1 : (int)((plen + TEXT_CHUNK_BYTES - 1) / TEXT_CHUNK_BYTES);
     else if (is_generic) {
         if (gshape == DNSTT_SHAPE_RAW || gshape == DNSTT_SHAPE_HDR || gshape == DNSTT_SHAPE_TXTSTR) {
@@ -1082,18 +1191,17 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
         memcpy(rdata + 4, payload, plen);
         if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, plen + 4) < 0) return -1;
     } else if (mode == DNSTT_MODE_SVCB || mode == DNSTT_MODE_HTTPS) {
-        /* QTYPE 64/65: priority(2) = 0 + nama target berisi data base32. */
-        int per_name = HOST_CHUNK_BYTES * 8 / 5;
-        int names = enc_len == 0 ? 1 : (enc_len + per_name - 1) / per_name;
-        for (int n = 0; n < names; n++) {
-            uint8_t rdata[512 + 2]; size_t used;
-            size_t st = (size_t)n * per_name;
-            size_t cl = (size_t)enc_len - st > (size_t)per_name ? (size_t)per_name : (size_t)enc_len - st;
-            if (enc_len == 0) cl = 0;
-            rdata[0] = 0; rdata[1] = 0;                  /* priority 0 = AliasMode */
-            if (build_data_name(enc + st, cl, qi, rdata + 2, sizeof rdata - 2, &used) < 0) return -1;
-            if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, used + 2) < 0) return -1;
-        }
+        /* QTYPE 64/65 bentuk ringan: SvcPriority=1, TargetName
+         * "." (root = nama query), satu SvcParam ech key 5 berisi
+         * stream mentah. Overhead RDATA tepat 7 byte. */
+        uint8_t rdata[8192 + 7];
+        if (plen > 65535 || plen + 7 > sizeof rdata) return -1;
+        rdata[0] = 0; rdata[1] = 1;                      /* SvcPriority */
+        rdata[2] = 0;                                    /* TargetName "." */
+        rdata[3] = 0; rdata[4] = 5;                      /* ech key */
+        rdata[5] = (uint8_t)(plen >> 8); rdata[6] = (uint8_t)plen;
+        memcpy(rdata + 7, payload, plen);
+        if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, plen + 7) < 0) return -1;
     } else if (mode == DNSTT_MODE_SOA) {
         int per_name = HOST_CHUNK_BYTES * 8 / 5;
         int total_names = enc_len == 0 ? 1 : (enc_len + per_name - 1) / per_name;
@@ -1111,14 +1219,28 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, r) < 0) return -1;
         }
     } else if (mode == DNSTT_MODE_CAA || mode == DNSTT_MODE_URI) {
-        /* Satu RR per potongan stream; RDATA sah RFC (lihat codec di atas). */
+        /* Bentuk raw: satu RR besar. CAA overhead 3 byte
+         * (flags + taglen + "i"), URI overhead 4 byte
+         * (priority/weight 0/0 sebagai penanda raw). */
+        uint8_t rdata[8192 + 4];
+        size_t hdr = mode == DNSTT_MODE_CAA ? 3 : 4;
+        if (plen + hdr > sizeof rdata) return -1;
+        if (mode == DNSTT_MODE_CAA) {
+            rdata[0] = 0; rdata[1] = 1; rdata[2] = 'i';
+        } else {
+            memset(rdata, 0, 4);
+        }
+        memcpy(rdata + hdr, payload, plen);
+        if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, plen + hdr) < 0) return -1;
+    } else if (mode == DNSTT_MODE_CAA_B32 || mode == DNSTT_MODE_URI_B32) {
+        /* Varian lama: satu RR per potongan stream; RDATA sah RFC. */
         int chunks = plen == 0 ? 1 : (int)((plen + TEXT_CHUNK_BYTES - 1) / TEXT_CHUNK_BYTES);
         for (int n = 0; n < chunks; n++) {
             uint8_t rdata[512];
             size_t st = (size_t)n * TEXT_CHUNK_BYTES;
             size_t cl = plen - st > TEXT_CHUNK_BYTES ? TEXT_CHUNK_BYTES : plen - st;
             if (plen == 0) cl = 0;
-            int rl = build_text_rdata(mode, payload + st, cl, rdata, sizeof rdata);
+            int rl = build_legacy_text_rdata(mode, payload + st, cl, rdata, sizeof rdata);
             if (rl < 0) return -1;
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, (size_t)rl) < 0) return -1;
         }
@@ -1295,7 +1417,9 @@ int dnstt_server_mode_mtu(dnstt_mode mode, int max_udp, int requester_payload) {
     case DNSTT_MODE_OPENPGPKEY:
     case DNSTT_MODE_TKEY:
     case DNSTT_MODE_URI:
-    case DNSTT_MODE_CAA: {
+    case DNSTT_MODE_CAA:
+    case DNSTT_MODE_URI_B32:
+    case DNSTT_MODE_CAA_B32: {
         /* Mode A: angka 932 dari log HC berlaku untuk encoding mentah
          * lama (4 byte data/record); encoding chunked Tahap 9 membawa
          * 3 byte/record, jadi kapasitasnya lebih kecil dan MTU harus

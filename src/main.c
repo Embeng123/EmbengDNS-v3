@@ -311,37 +311,42 @@ static int hexval(char c) {
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;   /* versi lama menerima 'g'..'z' sebagai nilai >= 16 */
 }
-static int unhex(const char *s, uint8_t *out, size_t n) {
+/* PSK harus tepat 2*n karakter hex. File boleh punya whitespace
+ * di tepi; argumen -psk tidak. Kelebihan karakter ditolak,
+ * bukan diam-diam diabaikan. */
+static int unhex(const char *s, uint8_t *out, size_t n, int allow_ws) {
+    if (!s) return -1;
+    if (allow_ws) while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
     if (strlen(s) < 2 * n) return -1;
     for (size_t i = 0; i < n; i++) {
         int hi = hexval(s[2*i]), lo = hexval(s[2*i+1]);
         if (hi < 0 || lo < 0) return -1;
         out[i] = (uint8_t)(hi * 16 + lo);
     }
-    return 0;
+    const char *tail = s + 2 * n;
+    if (allow_ws) while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') tail++;
+    return *tail == 0 ? 0 : -1;
 }
 static void usage(const char *prog) {
     (void)prog;
     fprintf(stderr, "embengdns :: %s\n", embengdns_signature);
 }
 /* ---------- auto-trial tipe record (ala Tomato Tunnel) ---------- */
-/* Urutan trial baku: TXT -> SPF -> NULL -> CAA -> URI -> DNSKEY ->
- * HTTPS. SPF tepat sesudah TXT: format + kapasitasnya
- * sama dengan TXT, jadi bila operator menolak/men-throttle TXT tapi
- * meloloskan SPF, trial langsung dapat pengganti setara. Kasus umum
- * (TXT lolos) tidak melambat sama sekali; harga hanya +7 detik pada
- * jalur yang TXT-nya memang gagal.
- * CNAME + SVCB dibuang dari trial (perapian QTYPE 2026-12-12):
- * kapasitas kecil/bentuk sama HTTPS, hanya memakan 7 detik/tipe.
- * DNSKEY + HTTPS tetap ekor trial sebagai cadangan tak terlihat.
- * A/AAAA sengaja TIDAK masuk trial (Tomato juga tidak): di jalur yang
- * hanya meloloskan A/AAAA (opok XL), trial gagal setelah ~49 detik dan
- * mode a/aaaa harus dipilih manual. */
+/* Urutan trial baku: TXT -> OPENPGPKEY -> HTTPS -> NULL -> CAA ->
+ * URI -> SPF -> DNSKEY. OPENPGPKEY/HTTPS bentuk ringan sekarang
+ * di depan karena kapasitasnya setara TXT dan tampilannya lebih
+ * wajar. SPF tetap ikut di posisi belakang: di lapangan ada
+ * operator yang hanya meloloskan SPF+CAA, jadi auto harus bisa
+ * menemukan SPF walau TXT gagal. Harga terburuk +7 detik.
+ * A/AAAA sengaja TIDAK masuk trial: di jalur yang hanya
+ * meloloskan A/AAAA, trial gagal setelah ~56 detik dan mode
+ * a/aaaa harus dipilih manual. */
 #define TRIAL_MS 7000    /* batas waktu tiap tipe */
-#define MANUAL_MS 60000  /* batas waktu mode manual (diperpanjang 30 -> 60 detik: jalur loss butuh waktu lebih untuk menyelesaikan round-trip handshake KCP) */
+#define MANUAL_MS 60000  /* batas waktu mode manual (diperpanjang 30 -> 60 detik: jalur loss butuh waktu lebih untuk menyelesaikan round-trip handshake ENet) */
 static const dnstt_mode TRIAL_ORDER[] = {
-    DNSTT_MODE_TXT, DNSTT_MODE_SPF, DNSTT_MODE_NULL, DNSTT_MODE_CAA,
-    DNSTT_MODE_URI, DNSTT_MODE_DNSKEY, DNSTT_MODE_HTTPS,
+    DNSTT_MODE_TXT, DNSTT_MODE_OPENPGPKEY, DNSTT_MODE_HTTPS,
+    DNSTT_MODE_NULL, DNSTT_MODE_CAA, DNSTT_MODE_URI,
+    DNSTT_MODE_SPF, DNSTT_MODE_DNSKEY,
 };
 /* Jalur file ingatan mode: -r, lalu $HOME/.embengdns_last_mode.
  * NULL bila tidak ada (mode tidak diingat). */
@@ -459,8 +464,8 @@ int main(int argc, char **argv) {
         char hex[129] = {0};
         size_t r = fread(hex, 1, sizeof hex - 1, f); fclose(f);
         (void)r;
-        if (unhex(hex, psk, 32) != 0) { fputs(".\n", stderr); return 1; }
-    } else if (unhex(psk_hex, psk, 32) != 0) {
+        if (unhex(hex, psk, 32, 1) != 0) { fputs(".\n", stderr); return 1; }
+    } else if (unhex(psk_hex, psk, 32, 0) != 0) {
         fputs(".\n", stderr); return 1;
     }
     /* N soket UDP per terowongan (R6: -s 1/2/4, bawaan 1) —
