@@ -76,6 +76,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
     private lateinit var tvLogVersion: TextView
+    private lateinit var scrollContent: android.widget.ScrollView
     // Flush log digabung (maks ~4x/detik): listener lama memasang
     // teks penuh (s.d. 100 rb char) ke UI thread TIAP baris mesin —
     // di jalur AAAA baris .h/.s datang rapat, UI thread tenggelam
@@ -1089,22 +1090,19 @@ class MainActivity : AppCompatActivity() {
      * pengguna sedang membaca log lama di bagian atas area.
      */
     private fun setLogText(full: String) {
-        // tvLog menggulir sendiri (tanpa ScrollView — struktur
-        // bersarang itu tidak ter-gambar di HP Daniel, screenshot
-        // 2026-12-16 05:57). Ikuti baris terbaru hanya bila sedang
+        // Struktur terbukti 7dc3432: tvLog di dalam ScrollView
+        // scrollContent. Ikuti baris terbaru hanya bila sedang
         // di dekat bawah, supaya membaca log lama tidak melompat.
-        val layout = tvLog.layout
         val threshold = (48 * resources.displayMetrics.density).toInt()
-        val nearBottom = layout == null ||
-            tvLog.scrollY + tvLog.height >= layout.height - threshold
+        val child = if (scrollContent.childCount > 0) scrollContent.getChildAt(0) else null
+        val nearBottom = child == null ||
+            scrollContent.scrollY + scrollContent.height >= child.height - threshold
         // Tampilkan ekornya saja: layout teks 100 rb char tiap
         // flush tetap berat di HP kelas A51 walau sudah digabung.
         tvLog.text = if (full.length > 20000) full.substring(full.length - 20000) else full
         if (nearBottom) {
-            tvLog.post {
-                val l = tvLog.layout ?: return@post
-                val y = (l.height - tvLog.height).coerceAtLeast(0)
-                tvLog.scrollTo(0, y)
+            scrollContent.post {
+                scrollContent.fullScroll(View.FOCUS_DOWN)
             }
         }
     }
@@ -1239,12 +1237,10 @@ class MainActivity : AppCompatActivity() {
         setStatus("Belum terhubung", COLOR_OFF)
         tvLog = findViewById(R.id.tvLog)
         tvLogVersion = findViewById(R.id.tvLogVersion)
-        // tvLog menggulir sendiri di dalam kartunya.
-        tvLog.movementMethod = android.text.method.ScrollingMovementMethod()
+        scrollContent = findViewById(R.id.scrollContent)
         // Bukti di header: versi APK + tinggi terukur kartu/teks,
         // ditulis sekali sesudah layout final (bukan post yang bisa
-        // terukur sebelum relayout). Tinggi log sendiri tetap
-        // 180dp dari XML, tanpa lantai runtime/bobot.
+        // terukur sebelum relayout).
         val layoutLog = findViewById<View>(R.id.layoutLog)
         layoutLog.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
             override fun onLayoutChange(
@@ -1287,8 +1283,8 @@ class MainActivity : AppCompatActivity() {
                 // Tidak ada penangan link; abaikan tanpa crash.
             }
         }
-        // Kartu log LinearLayout: header anak pertama dipaku atas,
-        // tvLog langsung anak kartu (tanpa ScrollView) bobot 1.
+        // Kartu log struktur terbukti 7dc3432: header anak pertama,
+        // ScrollView bobot 1 berisi tvLog.
 
         val prefs = getSharedPreferences("embengdns", MODE_PRIVATE)
         TunnelLog.enabled = prefs.getBoolean("log_enabled", true)
