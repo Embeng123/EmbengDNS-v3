@@ -1,0 +1,65 @@
+#ifndef DNSTT_ENET_H
+#define DNSTT_ENET_H
+#include <stddef.h>
+#include <stdint.h>
+/* ENet + adaptive pacer pengganti KCP+enet (v3, 2026-12-15).
+ *
+ * TCP: satu kanal ENet reliable-ordered per aliran (maks 64),
+ * paket ENet dienkripsi PSK per paket, dibawa query DNS yang sama
+ * seperti paket KCP dulu (conv 4B + tipe 1B + body). Pacer token
+ * bucket adaptif menggerbang laju query keluar (AIMD loss+RTT,
+ * bukan Brutal) supaya resolver operator tidak rate-limit.
+ * UDP aplikasi TIDAK lewat sini: tetap datagram murni .d0.
+ * Fallback relay UDP = satu aliran TCP biasa di kanal ENet.
+ *
+ * API aliran meniru enet lama (open/accept/read/write/close)
+ * supaya pemanggil (main/server/relay) tidak berubah perilaku. */
+#define DNSTT_ENET_MAX_STREAMS 64
+typedef struct dnstt_enet_session dnstt_enet_session;
+typedef struct dnstt_enet_stream dnstt_enet_stream;
+typedef int (*dnstt_enet_output_fn)(const uint8_t *pkt, size_t len, void *user);
+/* Buat endpoint (host ENet + thread servis). mtu = budget paket
+ * wire per query (seperti MTU KCP dulu); MTU ENet = mtu - overhead
+ * conv/tipe/counter/tag. is_server: host menerima peer. */
+dnstt_enet_session *dnstt_enet_new(uint32_t conv, int mtu, int is_server,
+                                   dnstt_enet_output_fn out, void *user);
+/* Beri makan satu paket wire dari lapisan DNS (conv sudah cocok
+ * atau belum diperiksa pemanggil). 0 = diterima. Thread-safe. */
+int dnstt_enet_input(dnstt_enet_session *s, const uint8_t *pkt, size_t len);
+/* Handshake PSK + koneksi ENet (blocking). deadline_ms = jam
+ * monotonik absolut (dnstt_now_ms), 0 = tanpa batas (server
+ * memakai batas handshake). dgram_key_out boleh NULL.
+ * 0 ok, -1 gagal/timeout. Sekali panggil. */
+int dnstt_enet_handshake(dnstt_enet_session *s, const uint8_t psk[32],
+                         uint32_t deadline_ms, uint8_t dgram_key_out[32]);
+/* Seperti handshake, tapi on_key dipanggil begitu kunci datagram
+ * siap (server: hello diproses, SEBELUM koneksi ENet selesai) —
+ * server memasang cipher datagram di situ supaya query .d0. yang
+ * datang sangat awal tidak ditolak sebagai CID tak dikenal. */
+typedef void (*dnstt_enet_key_cb)(const uint8_t dgram_key[32], void *ctx);
+int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
+                            uint32_t deadline_ms, uint8_t dgram_key_out[32],
+                            dnstt_enet_key_cb on_key, void *cb_ctx);
+dnstt_enet_stream *dnstt_enet_open_stream(dnstt_enet_session *s);
+dnstt_enet_stream *dnstt_enet_accept_stream(dnstt_enet_session *s);
+int dnstt_enet_write(dnstt_enet_stream *st, const uint8_t *buf, size_t len);
+int dnstt_enet_write_try_all(dnstt_enet_stream *st, const uint8_t *buf, size_t len);
+long dnstt_enet_read(dnstt_enet_stream *st, uint8_t *buf, size_t len);
+long dnstt_enet_read_some(dnstt_enet_stream *st, uint8_t *buf, size_t cap);
+long dnstt_enet_read_some_timeout(dnstt_enet_stream *st, uint8_t *buf, size_t cap, int timeout_ms);
+int dnstt_enet_close_stream(dnstt_enet_stream *st);
+uint32_t dnstt_enet_stream_id(const dnstt_enet_stream *st);
+/* Tandai mati + bangunkan semua pembaca/penulis (tanpa bebaskan). */
+void dnstt_enet_kill(dnstt_enet_session *s);
+void dnstt_enet_session_free(dnstt_enet_session *s);
+void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans);
+/* Pacer: pengali plafon QPS (flag -w 1/2/4, global proses). */
+int dnstt_enet_set_pace_mult(int mult);
+/* Gerbang poll kosong client: 1 = boleh kirim poll sekarang. */
+int dnstt_enet_pace_poll(dnstt_enet_session *s);
+/* Lapor hasil query: rtt_ms >=0 dibalas, -1 hilang. */
+void dnstt_enet_pace_result(dnstt_enet_session *s, int rtt_ms);
+uint32_t dnstt_now_ms(void);
+/* MTU wire dari domain (anggaran qname), sama rumus KCP dulu. */
+int dnstt_enet_mtu_for_domain(const char *domain);
+#endif

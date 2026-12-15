@@ -1,8 +1,8 @@
 #pragma once
 #include <stddef.h>
-#include "dnstt_smux.h"
+#include "dnstt_enet.h"
 /* Terowongan paralel / bonding (kecepatan v1, 2026-12-10).
- * Satu "terowongan" = satu sesi DNSTT (ClientID + Noise + KCP + smux
+ * Satu "terowongan" = satu sesi DNSTT (ClientID + Noise + KCP + enet
  * sendiri) ke server yang sama. Client membuka N terowongan (default
  * 2, maks 7); tiap koneksi TCP lokal baru diarahkan ke salah satu
  * terowongan secara round-robin, jadi beban terbagi dan speed
@@ -18,9 +18,9 @@ typedef struct dnstt_tunnels dnstt_tunnels;
 dnstt_tunnels *dnstt_tunnels_new(int n);
 void dnstt_tunnels_free(dnstt_tunnels *t);
 int dnstt_tunnels_count(const dnstt_tunnels *t);
-/* Pasang sesi smux untuk terowongan idx (0..n-1). */
-void dnstt_tunnels_set(dnstt_tunnels *t, int idx, dnstt_smux_session *smux);
-dnstt_smux_session *dnstt_tunnels_smux(const dnstt_tunnels *t, int idx);
+/* Pasang sesi enet untuk terowongan idx (0..n-1). */
+void dnstt_tunnels_set(dnstt_tunnels *t, int idx, dnstt_enet_session *enet);
+dnstt_enet_session *dnstt_tunnels_smux(const dnstt_tunnels *t, int idx);
 /* Tandai terowongan idx mati (jangan dipakai lagi). */
 void dnstt_tunnels_mark_dead(dnstt_tunnels *t, int idx);
 int dnstt_tunnels_is_dead(const dnstt_tunnels *t, int idx);

@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include "dnstt_session.h"
+#include "dnstt_enet.h"
 #include "dnstt_tunnels.h"
 #include "dnstt_udp_relay.h"
 #include "dgram_udp_io.h" /* pompa datagram 18081 (start_dgram_pump) */
@@ -128,9 +129,9 @@ fail:
     freeaddrinfo(res);
     return -1;
 }
-/* ---------- forwarding lokal <-> smux (terowongan paralel) ---------- */
+/* ---------- forwarding lokal <-> enet (terowongan paralel) ---------- */
 /* N terowongan DNSTT ke server yang sama (default 2, maks 7, argumen
- * -t). Tiap terowongan punya sesi Noise/KCP/smux sendiri dan
+ * -t). Tiap terowongan punya sesi Noise/KCP/enet sendiri dan
  * soket UDP sendiri. Tiap koneksi TCP lokal baru diarahkan ke salah
  * satu terowongan secara round-robin (open_stream_any) — bila satu
  * terowongan mati, ia ditandai mati dan koneksi berikut memakai yang
@@ -153,31 +154,31 @@ static socklen_t g_q_resolver_len = 0;
 
 /* Buka stream di terowongan mana pun yang masih hidup (round-robin).
  * Terowongan yang gagal dibuka ditandai mati. NULL bila semua mati. */
-static dnstt_smux_stream *open_stream_any(void) {
+static dnstt_enet_stream *open_stream_any(void) {
     if (!g_tunnels) return NULL;
     int n = dnstt_tunnels_count(g_tunnels);
     for (int attempt = 0; attempt < n; attempt++) {
         int idx = dnstt_tunnels_pick(g_tunnels);
         if (idx < 0) return NULL;   /* semua mati */
-        dnstt_smux_session *smux = dnstt_tunnels_smux(g_tunnels, idx);
-        /* smux NULL = terowongan itu belum selesai dicoba (listener
+        dnstt_enet_session *enet = dnstt_tunnels_smux(g_tunnels, idx);
+        /* enet NULL = terowongan itu belum selesai dicoba (listener
          * kini buka sesudah terowongan pertama, sisanya menyusul)
          * atau gagal — lewati TANPA menandai mati, supaya yang
          * belakangan berhasil tetap bisa dipakai. */
-        if (!smux) continue;
-        dnstt_smux_stream *st = dnstt_smux_open_stream(smux);
+        if (!enet) continue;
+        dnstt_enet_stream *st = dnstt_enet_open_stream(enet);
         if (st) return st;
         dnstt_tunnels_mark_dead(g_tunnels, idx);
         fputs(".\n", stderr);
     }
     return NULL;
 }
-/* conn_ctx dipakai dua thread (tcp->smux & smux->tcp); umur objek diatur
+/* conn_ctx dipakai dua thread (tcp->enet & enet->tcp); umur objek diatur
  * refcount: fd hanya ditutup & memori dibebaskan oleh pelepas terakhir.
  * (Bug lama: handle_conn membebaskan ctx sementara stream_to_tcp masih
  * memakainya — blok memori/fd terpakai ulang oleh koneksi berikutnya,
  * thread yatim lalu men-shutdown fd koneksi baru. Perbaikan Tahap 8.) */
-struct conn_ctx { int fd; dnstt_smux_stream *st; atomic_int refs; };
+struct conn_ctx { int fd; dnstt_enet_stream *st; atomic_int refs; };
 static void ctx_release(struct conn_ctx *c) {
     if (atomic_fetch_sub(&c->refs, 1) == 1) { close(c->fd); free(c); }
 }
@@ -185,7 +186,7 @@ static void *stream_to_tcp(void *arg) {
     struct conn_ctx *c = arg;
     uint8_t buf[16384];
     for (;;) {
-        long n = dnstt_smux_read_some(c->st, buf, sizeof buf);
+        long n = dnstt_enet_read_some(c->st, buf, sizeof buf);
         if (n <= 0) break;
         size_t off = 0;
         while (off < (size_t)n) { ssize_t w = write(c->fd, buf + off, (size_t)n - off); if (w <= 0) goto done; off += (size_t)w; }
@@ -207,9 +208,9 @@ static void *handle_conn(void *arg) {
     for (;;) {
         ssize_t n = read(c->fd, buf, sizeof buf);
         if (n <= 0) break;
-        if (dnstt_smux_write(c->st, buf, (size_t)n) != 0) break;
+        if (dnstt_enet_write(c->st, buf, (size_t)n) != 0) break;
     }
-    dnstt_smux_close_stream(c->st);
+    dnstt_enet_close_stream(c->st);
     shutdown(c->fd, SHUT_RD);
     ctx_release(c);
     return NULL;
@@ -225,19 +226,19 @@ static void *handle_conn(void *arg) {
  * pertama) — dipanggil sebelum listener TCP menerima koneksi apa
  * pun. Bila gagal, semua UDP tetap jalan lewat datagram, hanya
  * fallback yang tidak aktif. */
-static void start_relay_stream(dnstt_session *sess, dnstt_smux_session *smux) {
+static void start_relay_stream(dnstt_session *sess, dnstt_enet_session *enet) {
     if (!sess) { fputs(".\n", stderr); return; }
-    if (!smux) { fputs(".\n", stderr); return; }
-    dnstt_smux_stream *st = dnstt_smux_open_stream(smux);
+    if (!enet) { fputs(".\n", stderr); return; }
+    dnstt_enet_stream *st = dnstt_enet_open_stream(enet);
     if (!st) { fputs(".\n", stderr); return; }
-    if (dnstt_smux_write(st, dnstt_udp_relay_magic, DNSTT_UDP_RELAY_MAGIC_LEN) != 0) {
+    if (dnstt_enet_write(st, dnstt_udp_relay_magic, DNSTT_UDP_RELAY_MAGIC_LEN) != 0) {
         fputs(".\n", stderr);
-        dnstt_smux_close_stream(st);
+        dnstt_enet_close_stream(st);
         return;
     }
     if (dnstt_session_attach_relay_stream(sess, st) != 0) {
         fputs(".\n", stderr);
-        dnstt_smux_close_stream(st);
+        dnstt_enet_close_stream(st);
         return;
     }
     fputs(".\n", stderr);
@@ -270,7 +271,7 @@ static void *accept_main(void *arg) {
  * berbarengan dengan fase cek Kotlin. Mengembalikan -1 hanya bila
  * listener gagal dibuka — pemanggil keluar proses supaya Kotlin
  * mencoba ulang, bukan jalan tanpa listener. */
-static int start_services_once(dnstt_session *sess, dnstt_smux_session *smux) {
+static int start_services_once(dnstt_session *sess, dnstt_enet_session *enet) {
     if (g_services_started) return 0;
     g_services_started = 1;
     if (!g_q_off && g_q_domain[0] && g_q_resolver_len > 0) {
@@ -282,7 +283,7 @@ static int start_services_once(dnstt_session *sess, dnstt_smux_session *smux) {
         (void)dnstt_decoy_start(&qcfg);
     }
     start_dgram_pump(sess);
-    start_relay_stream(sess, smux);
+    start_relay_stream(sess, enet);
     char host[256], port[32];
     const char *colon = g_listen_addr ? strrchr(g_listen_addr, ':') : NULL;
     if (!colon) { fputs(".\n", stderr); return -1; }
@@ -426,7 +427,7 @@ int main(int argc, char **argv) {
             usocks_arg = (int)v;
         }
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) {
-            /* Pengali jendela kirim: hanya 1, 2, atau 4 yang valid
+            /* Pengali plafon pacer: hanya 1, 2, atau 4 yang valid
              * (bukan rentang) — pola sama dengan -s; nilai lain
              * ditolak keras supaya mesin tidak jalan dengan setelan
              * yang tidak diuji. 1 = bawaan (tanpa flag sama persis).
@@ -436,7 +437,7 @@ int main(int argc, char **argv) {
             char *end = NULL;
             long v = strtol(argv[++i], &end, 10);
             if (!end || *end || (v != 1 && v != 2 && v != 4) ||
-                dnstt_kcp_set_window(512 * (int)v) != 0) {
+                dnstt_enet_set_pace_mult((int)v) != 0) {
                 fputs(".\n", stderr);
                 return 2;
             }
@@ -510,7 +511,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < sizeof TRIAL_ORDER / sizeof *TRIAL_ORDER; i++)
             if (!have_rem || TRIAL_ORDER[i] != rem) order[norder++] = TRIAL_ORDER[i];
         int stopped = 0; dnstt_mode won;
-        dnstt_smux_session *smux0 = NULL;
+        dnstt_enet_session *smux0 = NULL;
         fputs(".\n", stderr);
         sess[0] = dnstt_session_connect_auto(&tp[0], pos[0], psk, order, norder, TRIAL_MS, &won, &smux0, &stopped);
         if (!sess[0]) {
@@ -534,7 +535,7 @@ int main(int argc, char **argv) {
             if (!sess[i]) { fputs(".\n", stderr); continue; }
             dnstt_session_set_mode(sess[i], won);
             if (edns_given) dnstt_session_set_edns(sess[i], edns_arg);
-            dnstt_smux_session *sm = dnstt_session_connect_timeout(sess[i], psk, MANUAL_MS);
+            dnstt_enet_session *sm = dnstt_session_connect_timeout(sess[i], psk, MANUAL_MS);
             if (!sm) {
                 fputs(".\n", stderr);
                 dnstt_session_free(sess[i]); sess[i] = NULL; continue;
@@ -553,7 +554,7 @@ int main(int argc, char **argv) {
             dnstt_session_set_mode(sess[i], mode);
             if (edns_given) dnstt_session_set_edns(sess[i], edns_arg);
             if (i == 0) fputs(".\n", stderr);
-            dnstt_smux_session *sm = dnstt_session_connect_timeout(sess[i], psk, MANUAL_MS);
+            dnstt_enet_session *sm = dnstt_session_connect_timeout(sess[i], psk, MANUAL_MS);
             if (!sm) {
                 if (dnstt_session_got_response(sess[i]))
                     fputs(".\n", stderr);
@@ -574,7 +575,7 @@ int main(int argc, char **argv) {
         }
     }
     /* sess[] tetap dipegang main (tidak pernah return) supaya sesi +
-     * thread recv/poll-nya hidup selama proses; smux-nya di g_tunnels.
+     * thread recv/poll-nya hidup selama proses; enet-nya di g_tunnels.
      * Listener/pompa/relay/pendamping sudah dimulai oleh
      * start_services_once sesudah terowongan pertama siap. */
     (void)sess;

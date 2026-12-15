@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include "dnstt_server.h"
-#include "dnstt_kcp.h"   /* dnstt_kcp_set_window (jendela maksimum server) */
+#include "dnstt_enet.h"
 #include "dnstt_socks5.h"
 #include "dnstt_psk.h"
 /* Watermark pemilik: tertanam sebagai string di binary, tetap terbaca
@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
      * ikcp_wnd_unused lawan, dibaca di ikcp_input) — jadi server
      * tetap hanya mengirim sebanyak yang client iklankan. Antrean
      * downstream per CID (QUEUE_SIZE) sudah >= angka ini. */
-    dnstt_kcp_set_window(2048);
+    dnstt_enet_set_pace_mult(4);
     dnstt_server *sv = dnstt_server_new(&tp, pos[0], psk, pos[1], mode, max_udp);
     if (!sv) { fprintf(stderr, "embengdns-server: gagal inisialisasi\n"); return 1; }
     fprintf(stderr, "embengdns-server: mendengarkan UDP %s, domain %s, upstream %s, mode %s, mtu %d\n",

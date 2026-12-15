@@ -221,3 +221,171 @@ int dnstt_psk_dgram_key(dnstt_psk *p, uint8_t out32[32]) {
     memcpy(out32, p->dgram_key, 32);
     return 0;
 }
+
+/* ===== PSK per paket (ENet) ===== */
+#include <pthread.h>
+struct dnstt_psk_pkt {
+    uint8_t psk[32];
+    uint8_t salt_c[PSK_SALT_LEN];
+    int is_client;
+    int ready;
+    NoiseCipherState *send_cs, *recv_cs;
+    uint8_t dgram_key[32];
+    uint32_t send_ctr;
+    uint32_t recv_max;      /* counter tertinggi diterima */
+    uint8_t recv_win[128];  /* bitmap 1024 counter di bawah recv_max */
+    int recv_any;
+    pthread_mutex_t mu;
+};
+static dnstt_psk_pkt *pkt_alloc(const uint8_t psk[32], int is_client) {
+    dnstt_psk_pkt *st = calloc(1, sizeof *st);
+    if (!st) return NULL;
+    memcpy(st->psk, psk, 32);
+    st->is_client = is_client;
+    pthread_mutex_init(&st->mu, NULL);
+    return st;
+}
+static int pkt_derive(dnstt_psk_pkt *st, const uint8_t salt_s[PSK_SALT_LEN]) {
+    uint8_t salt[2 * PSK_SALT_LEN], kc[32], ks[32];
+    memcpy(salt, st->salt_c, PSK_SALT_LEN);
+    memcpy(salt + PSK_SALT_LEN, salt_s, PSK_SALT_LEN);
+    if (hkdf(st->psk, 32, salt, sizeof salt, "embeng-psk-v1 c2s", kc) != 0) return -1;
+    if (hkdf(st->psk, 32, salt, sizeof salt, "embeng-psk-v1 s2c", ks) != 0) return -1;
+    if (hkdf(st->psk, 32, salt, sizeof salt, "embeng-dgram-v2", st->dgram_key) != 0) return -1;
+    st->send_cs = cs_new(st->is_client ? kc : ks);
+    st->recv_cs = cs_new(st->is_client ? ks : kc);
+    memset(kc, 0, sizeof kc); memset(ks, 0, sizeof ks);
+    if (!st->send_cs || !st->recv_cs) return -1;
+    st->ready = 1;
+    return 0;
+}
+int dnstt_psk_pkt_client_hello(const uint8_t psk[32], uint8_t hello[DNSTT_PSK_HELLO_LEN],
+                               dnstt_psk_pkt **state_out) {
+    dnstt_psk_pkt *st = pkt_alloc(psk, 1);
+    if (!st) return -1;
+    uint8_t kproof[32];
+    if (sys_rng(st->salt_c, PSK_SALT_LEN) != 0) goto fail;
+    if (hkdf(psk, 32, st->salt_c, PSK_SALT_LEN, "embeng-psk-v1 proof-c", kproof) != 0) goto fail;
+    memcpy(hello, st->salt_c, PSK_SALT_LEN);
+    if (proof_make(kproof, "embeng-psk-v1", hello + PSK_SALT_LEN) != 0) { memset(kproof,0,32); goto fail; }
+    memset(kproof, 0, sizeof kproof);
+    *state_out = st;
+    return 0;
+fail:
+    dnstt_psk_pkt_free(st);
+    return -1;
+}
+int dnstt_psk_pkt_client_finish(dnstt_psk_pkt *st, const uint8_t *reply, size_t len) {
+    if (!st || st->ready || len != DNSTT_PSK_HELLO_LEN) return -1;
+    if (pkt_derive(st, reply) != 0) return -1;
+    uint8_t salt[2 * PSK_SALT_LEN], ks[32];
+    memcpy(salt, st->salt_c, PSK_SALT_LEN);
+    memcpy(salt + PSK_SALT_LEN, reply, PSK_SALT_LEN);
+    if (hkdf(st->psk, 32, salt, sizeof salt, "embeng-psk-v1 s2c", ks) != 0) return -1;
+    int ok = proof_check(ks, "embeng-psk-v1", reply + PSK_SALT_LEN);
+    memset(ks, 0, sizeof ks);
+    if (ok != 0) { st->ready = 0; return -1; }
+    memset(st->psk, 0, 32);
+    return 0;
+}
+int dnstt_psk_pkt_server_hello(const uint8_t psk[32], const uint8_t *hello, size_t len,
+                               uint8_t reply[DNSTT_PSK_HELLO_LEN],
+                               dnstt_psk_pkt **state_out) {
+    if (len != DNSTT_PSK_HELLO_LEN) return -1;
+    uint8_t kproof[32];
+    if (hkdf(psk, 32, hello, PSK_SALT_LEN, "embeng-psk-v1 proof-c", kproof) != 0) return -1;
+    int ok = proof_check(kproof, "embeng-psk-v1", hello + PSK_SALT_LEN);
+    memset(kproof, 0, sizeof kproof);
+    if (ok != 0) return -1;
+    dnstt_psk_pkt *st = pkt_alloc(psk, 0);
+    if (!st) return -1;
+    memcpy(st->salt_c, hello, PSK_SALT_LEN);
+    uint8_t salt_s[PSK_SALT_LEN];
+    if (sys_rng(salt_s, sizeof salt_s) != 0) goto fail;
+    if (pkt_derive(st, salt_s) != 0) goto fail;
+    {
+        uint8_t salt[2 * PSK_SALT_LEN], ks[32];
+        memcpy(salt, st->salt_c, PSK_SALT_LEN);
+        memcpy(salt + PSK_SALT_LEN, salt_s, PSK_SALT_LEN);
+        if (hkdf(psk, 32, salt, sizeof salt, "embeng-psk-v1 s2c", ks) != 0) goto fail;
+        memcpy(reply, salt_s, PSK_SALT_LEN);
+        ok = proof_make(ks, "embeng-psk-v1", reply + PSK_SALT_LEN);
+        memset(ks, 0, sizeof ks);
+        if (ok != 0) goto fail;
+    }
+    memset(st->psk, 0, 32);
+    *state_out = st;
+    return 0;
+fail:
+    dnstt_psk_pkt_free(st);
+    return -1;
+}
+long dnstt_psk_pkt_encrypt(dnstt_psk_pkt *st, const uint8_t *plain, size_t len,
+                           uint8_t *out, size_t cap) {
+    if (!st || !st->ready || cap < len + 4 + 16) return -1;
+    pthread_mutex_lock(&st->mu);
+    uint32_t ctr = st->send_ctr++;
+    out[0] = (uint8_t)ctr; out[1] = (uint8_t)(ctr >> 8);
+    out[2] = (uint8_t)(ctr >> 16); out[3] = (uint8_t)(ctr >> 24);
+    memcpy(out + 4, plain, len);
+    noise_cipherstate_set_nonce(st->send_cs, ctr);
+    NoiseBuffer b; noise_buffer_set_inout(b, out + 4, len, cap - 4);
+    int rc = noise_cipherstate_encrypt(st->send_cs, &b);
+    pthread_mutex_unlock(&st->mu);
+    return rc == NOISE_ERROR_NONE ? (long)(4 + b.size) : -1;
+}
+long dnstt_psk_pkt_decrypt(dnstt_psk_pkt *st, const uint8_t *pkt, size_t len,
+                           uint8_t *out, size_t cap) {
+    if (!st || !st->ready || len < 4 + 16 || cap < len - 4 - 16) return -1;
+    uint32_t ctr = (uint32_t)pkt[0] | ((uint32_t)pkt[1] << 8) |
+                   ((uint32_t)pkt[2] << 16) | ((uint32_t)pkt[3] << 24);
+    pthread_mutex_lock(&st->mu);
+    /* Replay window: tolak counter yang sudah pernah diterima. */
+    if (st->recv_any) {
+        if (ctr <= st->recv_max) {
+            uint32_t back = st->recv_max - ctr;
+            if (back >= 1024) { pthread_mutex_unlock(&st->mu); return -1; }
+            if (st->recv_win[back / 8] & (1u << (back % 8))) {
+                pthread_mutex_unlock(&st->mu); return -1;
+            }
+        }
+    }
+    memcpy(out, pkt + 4, len - 4);
+    noise_cipherstate_set_nonce(st->recv_cs, ctr);
+    NoiseBuffer b; noise_buffer_set_inout(b, out, len - 4, cap);
+    int rc = noise_cipherstate_decrypt(st->recv_cs, &b);
+    if (rc != NOISE_ERROR_NONE) { pthread_mutex_unlock(&st->mu); return -1; }
+    if (!st->recv_any || ctr > st->recv_max) {
+        uint32_t shift = st->recv_any ? ctr - st->recv_max : 0;
+        if (shift >= 1024) memset(st->recv_win, 0, sizeof st->recv_win);
+        else if (shift > 0) {
+            /* geser bitmap: bit i (jarak dari max) -> i+shift */
+            uint8_t nw[128]; memset(nw, 0, sizeof nw);
+            for (uint32_t i = 0; i + shift < 1024; i++)
+                if (st->recv_win[i / 8] & (1u << (i % 8)))
+                    nw[(i + shift) / 8] |= (uint8_t)(1u << ((i + shift) % 8));
+            memcpy(st->recv_win, nw, sizeof nw);
+        }
+        st->recv_max = ctr;
+        st->recv_any = 1;
+        st->recv_win[0] |= 1;
+    } else {
+        uint32_t back = st->recv_max - ctr;
+        st->recv_win[back / 8] |= (uint8_t)(1u << (back % 8));
+    }
+    pthread_mutex_unlock(&st->mu);
+    return (long)b.size;
+}
+int dnstt_psk_pkt_dgram_key(dnstt_psk_pkt *st, uint8_t out32[32]) {
+    if (!st || !st->ready) return -1;
+    memcpy(out32, st->dgram_key, 32);
+    return 0;
+}
+void dnstt_psk_pkt_free(dnstt_psk_pkt *st) {
+    if (!st) return;
+    if (st->send_cs) noise_cipherstate_free(st->send_cs);
+    if (st->recv_cs) noise_cipherstate_free(st->recv_cs);
+    pthread_mutex_destroy(&st->mu);
+    memset(st, 0, sizeof *st);
+    free(st);
+}

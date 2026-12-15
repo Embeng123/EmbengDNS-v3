@@ -1,0 +1,704 @@
+#define _POSIX_C_SOURCE 200809L
+#include "dnstt_enet.h"
+#include "dnstt_psk.h"
+#include "enet_vsock.h"
+#include "pacer.h"
+#include <enet/enet.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* Overhead wire: conv4 + tipe1 + len2 + counter4 + tag16 = 27.
+ * Len eksplisit: mode NS downstream menggabungkan paket mentah
+ * dalam satu respons, penerima harus bisa memisahkannya. */
+#define WIRE_OVERHEAD 27
+#define HDR_LEN 5 /* tipe1 + gen4 di payload kanal */
+#define WRITE_CHUNK 8192
+#define INTRANSIT_WAIT (256 * 1024)
+#define INTRANSIT_TRY_MAX (512 * 1024)
+#define RECV_BUF_MAX (4 * 1024 * 1024)
+#define OUTQ_MAX 32 /* kecil: antrean panjang = RTO meledak, biar ENet retransmit */
+
+uint32_t dnstt_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+int dnstt_enet_mtu_for_domain(const char *domain) {
+    int capacity = 255 - 1;
+    const char *p = domain;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        size_t l = dot ? (size_t)(dot - p) : strlen(p);
+        capacity -= (int)l + 1;
+        if (!dot) break;
+        p = dot + 1;
+    }
+    capacity = capacity * 63 / 64;
+    capacity = capacity * 5 / 8;
+    int mtu = capacity - 8 - 1 - 3 - 1;
+    return mtu < 80 ? -1 : mtu;
+}
+static _Atomic int g_pace_mult = 1;
+int dnstt_enet_set_pace_mult(int mult) {
+    if (mult != 1 && mult != 2 && mult != 4) return -1;
+    atomic_store(&g_pace_mult, mult);
+    return 0;
+}
+
+typedef struct out_node { uint8_t *data; size_t len; struct out_node *next; } out_node;
+struct dnstt_enet_stream {
+    dnstt_enet_session *sess;
+    int channel;
+    uint32_t gen;
+    int used;          /* slot terpakai aliran ini */
+    int accepted;      /* sudah diserahkan ke accept (server) / dibuka (client) */
+    int fin_sent, fin_recv;
+    uint8_t *buf; size_t buf_len, buf_cap, buf_off;
+};
+struct dnstt_enet_session {
+    uint32_t conv;
+    int mtu;           /* budget wire */
+    int is_server;
+    dnstt_enet_output_fn out;
+    void *user;
+    ENetHost *host;
+    ENetPeer *peer;
+    dnstt_psk_pkt *psk;
+    uint8_t hello[DNSTT_PSK_HELLO_LEN]; /* client: hello kita; server: reply kita */
+    int hs_state;      /* 0 belum, 1 hello terkirim/menunggu, 2 PSK siap */
+    int connected;
+    volatile int dead;
+    pthread_t svc_thread;
+    int svc_started;
+    pthread_mutex_t mu;       /* state aliran + handshake */
+    pthread_cond_t cond;
+    pthread_mutex_t enet_mu;  /* semua panggilan ENet */
+    pthread_mutex_t pace_mu;
+    embeng_pacer pacer;
+    out_node *out_head, *out_tail;
+    int out_count;
+    dnstt_enet_stream streams[DNSTT_ENET_MAX_STREAMS];
+    dnstt_enet_stream *accept_q[DNSTT_ENET_MAX_STREAMS];
+    int accept_head, accept_tail;
+    uint32_t next_gen;
+    uint8_t srv_hello[DNSTT_PSK_HELLO_LEN];
+    int srv_hello_ready;
+};
+
+/* ----- antrean keluar (pacer gate) ----- */
+static int outq_push(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
+    out_node *n = malloc(sizeof *n);
+    if (!n) return -1;
+    n->data = malloc(len ? len : 1);
+    if (!n->data) { free(n); return -1; }
+    memcpy(n->data, pkt, len); n->len = len; n->next = NULL;
+    pthread_mutex_lock(&s->pace_mu);
+    if (s->out_count >= OUTQ_MAX) {
+        pthread_mutex_unlock(&s->pace_mu);
+        free(n->data); free(n);
+        return -1; /* penuh: paket hilang, ENet retransmit */
+    }
+    if (s->out_tail) s->out_tail->next = n; else s->out_head = n;
+    s->out_tail = n; s->out_count++;
+    pthread_mutex_unlock(&s->pace_mu);
+    return 0;
+}
+/* Kirim antrean keluar sebatas token pacer. Handshake (tipe H)
+ * tidak lewat sini — langsung, supaya connect tidak tertahan. */
+static void outq_flush(dnstt_enet_session *s) {
+    for (;;) {
+        pthread_mutex_lock(&s->pace_mu);
+        out_node *n = s->out_head;
+        if (!n) { pthread_mutex_unlock(&s->pace_mu); return; }
+        if (!pacer_try_send(&s->pacer, dnstt_now_ms())) {
+            pthread_mutex_unlock(&s->pace_mu);
+            return;
+        }
+        s->out_head = n->next;
+        if (!s->out_head) s->out_tail = NULL;
+        s->out_count--;
+        pthread_mutex_unlock(&s->pace_mu);
+        if (s->out(n->data, n->len, s->user) != 0) {
+            /* in-flight penuh / transport gagal: kembalikan ke
+             * kepala antrean, coba lagi tick berikut. Token sudah
+             * terpotong — itu pacing yang benar. */
+            pthread_mutex_lock(&s->pace_mu);
+            n->next = s->out_head;
+            s->out_head = n;
+            if (!s->out_tail) s->out_tail = n;
+            s->out_count++;
+            pthread_mutex_unlock(&s->pace_mu);
+            return;
+        }
+        free(n->data); free(n);
+    }
+}
+int dnstt_enet_pace_poll(dnstt_enet_session *s) {
+    if (!s) return 1;
+    pthread_mutex_lock(&s->pace_mu);
+    int ok = pacer_try_send(&s->pacer, dnstt_now_ms());
+    pthread_mutex_unlock(&s->pace_mu);
+    return ok;
+}
+void dnstt_enet_pace_result(dnstt_enet_session *s, int rtt_ms) {
+    if (!s) return;
+    pthread_mutex_lock(&s->pace_mu);
+    pacer_on_result(&s->pacer, rtt_ms, dnstt_now_ms());
+    pthread_mutex_unlock(&s->pace_mu);
+}
+
+/* Paket ENet plaintext dari host -> bungkus conv+tipe+PSK -> antre. */
+static int vsock_send(void *user, const uint8_t *pkt, size_t len) {
+    dnstt_enet_session *s = user;
+    if (!s->psk) return -1;
+    size_t cap = 7 + 4 + len + 16;
+    uint8_t *wire = malloc(cap);
+    if (!wire) return -1;
+    wire[0] = (uint8_t)s->conv; wire[1] = (uint8_t)(s->conv >> 8);
+    wire[2] = (uint8_t)(s->conv >> 16); wire[3] = (uint8_t)(s->conv >> 24);
+    wire[4] = 'E';
+    long n = dnstt_psk_pkt_encrypt(s->psk, pkt, len, wire + 7, cap - 7);
+    if (n > 0) { wire[5] = (uint8_t)n; wire[6] = (uint8_t)(n >> 8); }
+    int rc = n > 0 ? outq_push(s, wire, (size_t)(7 + n)) : -1;
+    free(wire);
+    return rc;
+}
+static int send_hello(dnstt_enet_session *s) {
+    uint8_t wire[7 + DNSTT_PSK_HELLO_LEN];
+    wire[0] = (uint8_t)s->conv; wire[1] = (uint8_t)(s->conv >> 8);
+    wire[2] = (uint8_t)(s->conv >> 16); wire[3] = (uint8_t)(s->conv >> 24);
+    wire[4] = 'H';
+    wire[5] = DNSTT_PSK_HELLO_LEN; wire[6] = 0;
+    memcpy(wire + 7, s->hello, DNSTT_PSK_HELLO_LEN);
+    return s->out(wire, sizeof wire, s->user);
+}
+
+/* ----- aliran ----- */
+static void stream_reset_locked(dnstt_enet_stream *st) {
+    st->used = 0; st->accepted = 0;
+    st->fin_sent = 0; st->fin_recv = 0;
+    st->buf_len = 0; st->buf_off = 0;
+}
+static void maybe_free_slot_locked(dnstt_enet_stream *st) {
+    if (st->used && st->fin_sent && st->fin_recv && st->buf_off >= st->buf_len)
+        stream_reset_locked(st);
+}
+static int send_ctrl(dnstt_enet_session *s, int channel, uint32_t gen,
+                     uint8_t type, const uint8_t *data, size_t len) {
+    uint8_t *buf = malloc(HDR_LEN + len);
+    if (!buf) return -1;
+    buf[0] = type;
+    buf[1] = (uint8_t)gen; buf[2] = (uint8_t)(gen >> 8);
+    buf[3] = (uint8_t)(gen >> 16); buf[4] = (uint8_t)(gen >> 24);
+    if (len) memcpy(buf + HDR_LEN, data, len);
+    pthread_mutex_lock(&s->enet_mu);
+    int rc = -1;
+    if (s->peer) {
+        ENetPacket *p = enet_packet_create(buf, HDR_LEN + len, ENET_PACKET_FLAG_RELIABLE);
+        if (p) {
+            rc = enet_peer_send(s->peer, (enet_uint8)channel, p);
+            if (rc != 0) enet_packet_destroy(p);
+        }
+    }
+    pthread_mutex_unlock(&s->enet_mu);
+    free(buf);
+    return rc;
+}
+static void handle_receive(dnstt_enet_session *s, int channel,
+                           const uint8_t *data, size_t len) {
+    if (channel < 0 || channel >= DNSTT_ENET_MAX_STREAMS || len < HDR_LEN) return;
+    uint8_t type = data[0];
+    uint32_t gen = (uint32_t)data[1] | ((uint32_t)data[2] << 8) |
+                   ((uint32_t)data[3] << 16) | ((uint32_t)data[4] << 24);
+    pthread_mutex_lock(&s->mu);
+    dnstt_enet_stream *st = &s->streams[channel];
+    if (type == 'O') {
+        if (!st->used) {
+            stream_reset_locked(st);
+            st->used = 1; st->gen = gen;
+            int nt = (s->accept_tail + 1) % DNSTT_ENET_MAX_STREAMS;
+            if (nt != s->accept_head) {
+                s->accept_q[s->accept_tail] = st;
+                s->accept_tail = nt;
+            }
+        }
+    } else if (st->used && st->gen == gen) {
+        if (type == 'D' && len > HDR_LEN) {
+            size_t add = len - HDR_LEN;
+            if (st->buf_len - st->buf_off + add <= RECV_BUF_MAX) {
+                if (st->buf_off > 0 && st->buf_off == st->buf_len) {
+                    st->buf_len = 0; st->buf_off = 0;
+                }
+                if (st->buf_len + add > st->buf_cap) {
+                    size_t ncap = st->buf_cap ? st->buf_cap : 16384;
+                    while (ncap < st->buf_len + add) ncap *= 2;
+                    uint8_t *nb = realloc(st->buf, ncap);
+                    if (nb) { st->buf = nb; st->buf_cap = ncap; }
+                }
+                if (st->buf_len + add <= st->buf_cap) {
+                    memcpy(st->buf + st->buf_len, data + HDR_LEN, add);
+                    st->buf_len += add;
+                }
+            }
+        } else if (type == 'F') {
+            st->fin_recv = 1;
+            maybe_free_slot_locked(st);
+        }
+    }
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* ----- thread servis ----- */
+static void *svc_main(void *arg) {
+    dnstt_enet_session *s = arg;
+    while (!s->dead) {
+        ENetEvent ev;
+        pthread_mutex_lock(&s->enet_mu);
+        int rc = enet_host_service(s->host, &ev, 0);
+        pthread_mutex_unlock(&s->enet_mu);
+        if (rc > 0) {
+            if (ev.type == ENET_EVENT_TYPE_CONNECT) {
+                pthread_mutex_lock(&s->enet_mu);
+                s->peer = ev.peer;
+                enet_peer_ping_interval(ev.peer, 5000);
+                enet_peer_timeout(ev.peer, 64, 10000, 60000);
+                /* Throttle bawaan ENet dimatikan: pacer kita yang
+                 * mengatur laju, throttle ganda bikin window ciut. */
+                enet_peer_throttle_configure(ev.peer, 60000, 32, 0);
+                pthread_mutex_unlock(&s->enet_mu);
+                pthread_mutex_lock(&s->mu);
+                s->connected = 1;
+                pthread_cond_broadcast(&s->cond);
+                pthread_mutex_unlock(&s->mu);
+            } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+                handle_receive(s, ev.channelID, ev.packet->data, ev.packet->dataLength);
+                enet_packet_destroy(ev.packet);
+            } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+                pthread_mutex_lock(&s->mu);
+                s->connected = 0;
+                pthread_cond_broadcast(&s->cond);
+                pthread_mutex_unlock(&s->mu);
+            }
+            continue; /* kuras event berikutnya segera */
+        }
+        outq_flush(s);
+        /* Adaptasi pacer dari RTT/loss ENet (selain laporan hasil
+         * query DNS dari sesi client): tiap 500 ms. */
+        {
+            static _Thread_local uint32_t last_adj;
+            uint32_t now = dnstt_now_ms();
+            if (now - last_adj >= 500) {
+                last_adj = now;
+                pthread_mutex_lock(&s->enet_mu);
+                int rtt = -1; uint32_t loss = 0;
+                if (s->peer && s->connected) {
+                    rtt = (int)s->peer->roundTripTime;
+                    loss = s->peer->packetLoss;
+                }
+                pthread_mutex_unlock(&s->enet_mu);
+                if (rtt >= 0) {
+                    dnstt_enet_pace_result(s, rtt);
+                    if (loss > 6553) dnstt_enet_pace_result(s, -1);
+                    pthread_mutex_lock(&s->pace_mu);
+                    double qps = s->pacer.qps;
+                    pthread_mutex_unlock(&s->pace_mu);
+                    double win = qps * (s->mtu - WIRE_OVERHEAD) * 0.5; /* ~rate x RTT target 0,5 dtk */
+                    if (win < 1024) win = 1024;
+                    if (win > 16384) win = 16384;
+                    pthread_mutex_lock(&s->enet_mu);
+                    enet_host_bandwidth_limit(s->host,
+                        (enet_uint32)(win * 16), (enet_uint32)(win * 16));
+                    pthread_mutex_unlock(&s->enet_mu);
+                }
+            }
+        }
+        /* Bangunkan penulis yang menunggu in-transit turun. */
+        pthread_mutex_lock(&s->mu);
+        pthread_cond_broadcast(&s->cond);
+        pthread_mutex_unlock(&s->mu);
+        struct timespec ts = { 0, 3 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+dnstt_enet_session *dnstt_enet_new(uint32_t conv, int mtu, int is_server,
+                                   dnstt_enet_output_fn out, void *user) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    /* enet_initialize kita no-op, tapi panggil sekali untuk rapi. */
+    pthread_once(&once, (void (*)(void))enet_initialize);
+    dnstt_enet_session *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->conv = conv; s->mtu = mtu; s->is_server = is_server;
+    s->out = out; s->user = user;
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_cond_init(&s->cond, NULL);
+    pthread_mutex_init(&s->enet_mu, NULL);
+    pthread_mutex_init(&s->pace_mu, NULL);
+    for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++) {
+        s->streams[i].sess = s;
+        s->streams[i].channel = i;
+    }
+    int mult = atomic_load(&g_pace_mult);
+    if (is_server)
+        pacer_init(&s->pacer, 240, 40, 1920, 64, dnstt_now_ms());
+    else
+        pacer_init(&s->pacer, 80, 20, 240.0 * mult, 16, dnstt_now_ms());
+    ENetAddress addr;
+    addr.host = EMBENG_VSOCK_PEER_HOST;
+    addr.port = EMBENG_VSOCK_PEER_PORT;
+    s->host = enet_host_create(is_server ? &addr : NULL, 1,
+                               DNSTT_ENET_MAX_STREAMS, 0, 0);
+    if (!s->host) { free(s); return NULL; }
+    int enet_mtu = mtu - WIRE_OVERHEAD;
+    if (enet_mtu < 80) enet_mtu = 80;
+    s->host->mtu = (enet_uint32)enet_mtu;
+    /* Window ENet dibatasi bandwidth supaya tidak membanjiri
+     * pacer: window ~ bandwidth/16, awal 1024 byte. */
+    enet_host_bandwidth_limit(s->host, 32768, 32768);
+    embeng_vsock_attach(s->host->socket, vsock_send, s);
+    if (pthread_create(&s->svc_thread, NULL, svc_main, s) != 0) {
+        enet_host_destroy(s->host);
+        free(s);
+        return NULL;
+    }
+    s->svc_started = 1;
+    return s;
+}
+
+static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
+    if (len < 7) return -1;
+    uint32_t conv = (uint32_t)pkt[0] | ((uint32_t)pkt[1] << 8) |
+                    ((uint32_t)pkt[2] << 16) | ((uint32_t)pkt[3] << 24);
+    if (conv != s->conv) return -1;
+    size_t blen = (size_t)pkt[5] | ((size_t)pkt[6] << 8);
+    if (7 + blen > len) return -1;
+    const uint8_t *body = pkt + 7;
+    if (pkt[4] == 'H') {
+        pthread_mutex_lock(&s->mu);
+        int st = s->hs_state;
+        pthread_mutex_unlock(&s->mu);
+        if (s->is_server) {
+            if (st == 2) { send_hello(s); return 0; }
+            if (blen == DNSTT_PSK_HELLO_LEN) {
+                pthread_mutex_lock(&s->mu);
+                memcpy(s->srv_hello, body, DNSTT_PSK_HELLO_LEN);
+                s->srv_hello_ready = 1;
+                pthread_cond_broadcast(&s->cond);
+                pthread_mutex_unlock(&s->mu);
+                return 0;
+            }
+            return -1;
+        }
+        if (st == 1 && s->psk) {
+            if (dnstt_psk_pkt_client_finish(s->psk, body, blen) == 0) {
+                pthread_mutex_lock(&s->mu);
+                s->hs_state = 2;
+                pthread_cond_broadcast(&s->cond);
+                pthread_mutex_unlock(&s->mu);
+                return 0;
+            }
+            return -1;
+        }
+        return st == 2 ? 0 : -1;
+    }
+    if (pkt[4] != 'E' || !s->psk) return -1;
+    uint8_t plain[4096];
+    long n = dnstt_psk_pkt_decrypt(s->psk, body, blen, plain, sizeof plain);
+    if (n <= 0) return -1;
+    return embeng_vsock_inject(s->host->socket, plain, (size_t)n);
+}
+int dnstt_enet_input(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
+    if (!s || len < 7) return -1;
+    /* Satu respons NS mentah bisa berisi beberapa paket wire
+     * berurutan: proses semuanya. */
+    int any = -1;
+    size_t off = 0;
+    while (off + 7 <= len) {
+        size_t blen = (size_t)pkt[off + 5] | ((size_t)pkt[off + 6] << 8);
+        if (off + 7 + blen > len) break;
+        if (enet_input_one(s, pkt + off, 7 + blen) == 0) any = 0;
+        off += 7 + blen;
+    }
+    return any;
+}
+
+int dnstt_enet_handshake(dnstt_enet_session *s, const uint8_t psk[32],
+                         uint32_t deadline_ms, uint8_t dgram_key_out[32]) {
+    return dnstt_enet_handshake_cb(s, psk, deadline_ms, dgram_key_out, NULL, NULL);
+}
+int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
+                            uint32_t deadline_ms, uint8_t dgram_key_out[32],
+                            dnstt_enet_key_cb on_key, void *cb_ctx) {
+    int key_notified = 0;
+    if (!s) return -1;
+    if (!s->is_server) {
+        if (dnstt_psk_pkt_client_hello(psk, s->hello, &s->psk) != 0) return -1;
+        pthread_mutex_lock(&s->mu);
+        s->hs_state = 1;
+        pthread_mutex_unlock(&s->mu);
+        uint32_t last_send = 0;
+        for (;;) {
+            pthread_mutex_lock(&s->mu);
+            int done = s->hs_state == 2;
+            pthread_mutex_unlock(&s->mu);
+            if (done) break;
+            uint32_t now = dnstt_now_ms();
+            if (deadline_ms && (int32_t)(now - deadline_ms) >= 0) return -1;
+            if (s->dead) return -1;
+            if (now - last_send >= 1000 || last_send == 0) {
+                send_hello(s);
+                last_send = now;
+            }
+            struct timespec ts = { 0, 20 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        /* Koneksi ENet. */
+        ENetAddress addr;
+        addr.host = EMBENG_VSOCK_PEER_HOST;
+        addr.port = EMBENG_VSOCK_PEER_PORT;
+        pthread_mutex_lock(&s->enet_mu);
+        s->peer = enet_host_connect(s->host, &addr, DNSTT_ENET_MAX_STREAMS, 0);
+        pthread_mutex_unlock(&s->enet_mu);
+        if (!s->peer) return -1;
+    }
+    /* Tunggu peer terhubung (client: sesudah connect; server:
+     * handshake PSK diproses saat hello tiba — lihat catatan di
+     * dnstt_enet_server_hello_input). */
+    for (;;) {
+        if (s->is_server && s->hs_state != 2) {
+            pthread_mutex_lock(&s->mu);
+            int ready = s->srv_hello_ready;
+            uint8_t hello[DNSTT_PSK_HELLO_LEN];
+            if (ready) memcpy(hello, s->srv_hello, sizeof hello);
+            pthread_mutex_unlock(&s->mu);
+            if (ready) {
+                uint8_t reply[DNSTT_PSK_HELLO_LEN];
+                dnstt_psk_pkt *pkt = NULL;
+                if (dnstt_psk_pkt_server_hello(psk, hello, sizeof hello,
+                                               reply, &pkt) != 0)
+                    return -1; /* PSK salah: diam, sesi mati */
+                s->psk = pkt;
+                memcpy(s->hello, reply, sizeof reply);
+                pthread_mutex_lock(&s->mu);
+                s->hs_state = 2;
+                pthread_cond_broadcast(&s->cond);
+                pthread_mutex_unlock(&s->mu);
+                send_hello(s);
+            }
+        }
+        if (on_key && !key_notified && s->psk) {
+            pthread_mutex_lock(&s->mu);
+            int hs2 = s->hs_state;
+            pthread_mutex_unlock(&s->mu);
+            if (hs2 == 2) {
+                uint8_t dk[32];
+                if (dnstt_psk_pkt_dgram_key(s->psk, dk) == 0)
+                    on_key(dk, cb_ctx);
+                key_notified = 1;
+            }
+        }
+        pthread_mutex_lock(&s->mu);
+        int conn = s->connected;
+        int hs = s->hs_state;
+        pthread_mutex_unlock(&s->mu);
+        if (conn && hs == 2) break;
+        uint32_t now = dnstt_now_ms();
+        if (deadline_ms && (int32_t)(now - deadline_ms) >= 0) return -1;
+        if (s->dead) return -1;
+        struct timespec ts = { 0, 20 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (dgram_key_out && s->psk)
+        return dnstt_psk_pkt_dgram_key(s->psk, dgram_key_out);
+    return 0;
+}
+
+dnstt_enet_stream *dnstt_enet_open_stream(dnstt_enet_session *s) {
+    if (!s) return NULL;
+    pthread_mutex_lock(&s->mu);
+    dnstt_enet_stream *st = NULL;
+    for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++) {
+        if (!s->streams[i].used) { st = &s->streams[i]; break; }
+    }
+    if (!st || s->dead) { pthread_mutex_unlock(&s->mu); return NULL; }
+    stream_reset_locked(st);
+    st->used = 1; st->accepted = 1;
+    st->gen = ++s->next_gen;
+    int channel = st->channel;
+    uint32_t gen = st->gen;
+    pthread_mutex_unlock(&s->mu);
+    if (send_ctrl(s, channel, gen, 'O', NULL, 0) != 0) {
+        pthread_mutex_lock(&s->mu);
+        stream_reset_locked(st);
+        pthread_mutex_unlock(&s->mu);
+        return NULL;
+    }
+    return st;
+}
+dnstt_enet_stream *dnstt_enet_accept_stream(dnstt_enet_session *s) {
+    if (!s) return NULL;
+    pthread_mutex_lock(&s->mu);
+    while (s->accept_head == s->accept_tail && !s->dead)
+        pthread_cond_wait(&s->cond, &s->mu);
+    dnstt_enet_stream *st = NULL;
+    if (s->accept_head != s->accept_tail) {
+        st = s->accept_q[s->accept_head];
+        s->accept_head = (s->accept_head + 1) % DNSTT_ENET_MAX_STREAMS;
+        st->accepted = 1;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return st;
+}
+static uint32_t in_transit(dnstt_enet_session *s) {
+    pthread_mutex_lock(&s->enet_mu);
+    uint32_t v = s->peer ? s->peer->reliableDataInTransit : 0;
+    pthread_mutex_unlock(&s->enet_mu);
+    return v;
+}
+int dnstt_enet_write(dnstt_enet_stream *st, const uint8_t *buf, size_t len) {
+    if (!st) return -1;
+    dnstt_enet_session *s = st->sess;
+    size_t off = 0;
+    while (off < len) {
+        if (s->dead) return -1;
+        while (in_transit(s) > INTRANSIT_WAIT && !s->dead) {
+            struct timespec ts = { 0, 5 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        size_t chunk = len - off > WRITE_CHUNK ? WRITE_CHUNK : len - off;
+        pthread_mutex_lock(&s->mu);
+        int channel = st->channel; uint32_t gen = st->gen;
+        int bad = !st->used || st->fin_sent;
+        pthread_mutex_unlock(&s->mu);
+        if (bad) return -1;
+        if (send_ctrl(s, channel, gen, 'D', buf + off, chunk) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+int dnstt_enet_write_try_all(dnstt_enet_stream *st, const uint8_t *buf, size_t len) {
+    if (!st) return -1;
+    dnstt_enet_session *s = st->sess;
+    if (s->dead || in_transit(s) > INTRANSIT_TRY_MAX) return -1;
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off > WRITE_CHUNK ? WRITE_CHUNK : len - off;
+        pthread_mutex_lock(&s->mu);
+        int channel = st->channel; uint32_t gen = st->gen;
+        int bad = !st->used || st->fin_sent;
+        pthread_mutex_unlock(&s->mu);
+        if (bad) return -1;
+        if (send_ctrl(s, channel, gen, 'D', buf + off, chunk) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+static long read_common(dnstt_enet_stream *st, uint8_t *buf, size_t cap,
+                        int exact, int timeout_ms) {
+    if (!st) return -1;
+    if (cap == 0) return 0; /* baca 0 byte (payload relay kosong) */
+    dnstt_enet_session *s = st->sess;
+    size_t got = 0;
+    uint32_t deadline = timeout_ms >= 0 ? dnstt_now_ms() + (uint32_t)timeout_ms : 0;
+    pthread_mutex_lock(&s->mu);
+    for (;;) {
+        size_t avail = st->buf_len - st->buf_off;
+        if (avail > 0) {
+            size_t take = avail < cap - got ? avail : cap - got;
+            memcpy(buf + got, st->buf + st->buf_off, take);
+            st->buf_off += take;
+            got += take;
+            if (st->buf_off == st->buf_len) { st->buf_len = 0; st->buf_off = 0; }
+            maybe_free_slot_locked(st);
+            if (!exact || got == cap) break;
+            continue;
+        }
+        if (st->fin_recv || s->dead || !st->used) break;
+        if (timeout_ms >= 0) {
+            uint32_t now = dnstt_now_ms();
+            if ((int32_t)(now - deadline) >= 0) break;
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            uint32_t wait = deadline - now;
+            ts.tv_sec += wait / 1000;
+            ts.tv_nsec += (long)(wait % 1000) * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&s->cond, &s->mu, &ts);
+        } else {
+            pthread_cond_wait(&s->cond, &s->mu);
+        }
+    }
+    int fin = st->fin_recv || s->dead || !st->used;
+    pthread_mutex_unlock(&s->mu);
+    if (got > 0) return (long)got;
+    if (fin) return exact ? -1 : 0;
+    return -2; /* timeout */
+}
+long dnstt_enet_read(dnstt_enet_stream *st, uint8_t *buf, size_t len) {
+    long r = read_common(st, buf, len, 1, -1);
+    return r == -2 ? -1 : r;
+}
+long dnstt_enet_read_some(dnstt_enet_stream *st, uint8_t *buf, size_t cap) {
+    long r = read_common(st, buf, cap, 0, -1);
+    return r == -2 ? -1 : r;
+}
+long dnstt_enet_read_some_timeout(dnstt_enet_stream *st, uint8_t *buf, size_t cap, int timeout_ms) {
+    return read_common(st, buf, cap, 0, timeout_ms);
+}
+int dnstt_enet_close_stream(dnstt_enet_stream *st) {
+    if (!st) return -1;
+    dnstt_enet_session *s = st->sess;
+    pthread_mutex_lock(&s->mu);
+    if (!st->used || st->fin_sent) { pthread_mutex_unlock(&s->mu); return 0; }
+    st->fin_sent = 1;
+    int channel = st->channel; uint32_t gen = st->gen;
+    maybe_free_slot_locked(st);
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+    return send_ctrl(s, channel, gen, 'F', NULL, 0);
+}
+uint32_t dnstt_enet_stream_id(const dnstt_enet_stream *st) {
+    return st ? (uint32_t)st->channel + 1 : 0;
+}
+void dnstt_enet_kill(dnstt_enet_session *s) {
+    if (!s) return;
+    s->dead = 1;
+    pthread_mutex_lock(&s->mu);
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+}
+void dnstt_enet_session_free(dnstt_enet_session *s) {
+    if (!s) return;
+    dnstt_enet_kill(s);
+    if (s->svc_started) pthread_join(s->svc_thread, NULL);
+    if (s->host) enet_host_destroy(s->host);
+    if (s->psk) dnstt_psk_pkt_free(s->psk);
+    out_node *n = s->out_head;
+    while (n) { out_node *nx = n->next; free(n->data); free(n); n = nx; }
+    for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++) free(s->streams[i].buf);
+    pthread_mutex_destroy(&s->mu);
+    pthread_cond_destroy(&s->cond);
+    pthread_mutex_destroy(&s->enet_mu);
+    pthread_mutex_destroy(&s->pace_mu);
+    free(s);
+}
+void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans) {
+    uint32_t u = 0, r = 0;
+    if (s) {
+        pthread_mutex_lock(&s->enet_mu);
+        if (s->peer) {
+            int m = s->mtu - WIRE_OVERHEAD;
+            u = m > 0 ? s->peer->reliableDataInTransit / (uint32_t)m : 0;
+            r = s->peer->packetsLost;
+        }
+        pthread_mutex_unlock(&s->enet_mu);
+    }
+    if (unacked) *unacked = u;
+    if (retrans) *retrans = r;
+}

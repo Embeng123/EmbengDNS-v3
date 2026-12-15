@@ -398,7 +398,7 @@ void dnstt_udp_transport_destroy(dnstt_udp_transport *tp) {
 
 /* ---------- pompa relay ---------- */
 typedef struct {
-    dnstt_smux_stream *st;
+    dnstt_enet_stream *st;
     const dnstt_udp_transport *udp;
     uint64_t *down;   /* byte payload server->client (di sini: transport -> stream) */
 } udp_to_stream_ctx;
@@ -406,24 +406,24 @@ typedef struct {
 /* Tulis satu frame relay ke stream, bertahap paling banyak
  * DNSTT_UDP_RELAY_WRITE_CHUNK byte per panggilan smux_write, supaya
  * frame besar tidak menahan jalur tulis lama. Pemotongan di sini
- * TIDAK mengubah format: smux adalah aliran byte, penerima
- * (dnstt_smux_read) merangkai kembali potongan jadi satu frame utuh.
+ * TIDAK mengubah format: enet adalah aliran byte, penerima
+ * (dnstt_enet_read) merangkai kembali potongan jadi satu frame utuh.
  * Bila frame melebihi satu potongan, dicatat di log (bukan diam-diam).
  * Return 0 ok, -1 bila tulis gagal di tengah jalan. */
-static int relay_write_chunked(dnstt_smux_stream *st, const uint8_t *frame, size_t flen) {
+static int relay_write_chunked(dnstt_enet_stream *st, const uint8_t *frame, size_t flen) {
     if (flen > DNSTT_UDP_RELAY_WRITE_CHUNK)
         fputs(".\n", stderr);
     size_t off = 0;
     while (off < flen) {
         size_t chunk = flen - off;
         if (chunk > DNSTT_UDP_RELAY_WRITE_CHUNK) chunk = DNSTT_UDP_RELAY_WRITE_CHUNK;
-        if (dnstt_smux_write(st, frame + off, chunk) != 0) return -1;
+        if (dnstt_enet_write(st, frame + off, chunk) != 0) return -1;
         off += chunk;
     }
     return 0;
 }
 
-int dnstt_udp_relay_send_frame(dnstt_smux_stream *st, const uint8_t ip[4], uint16_t port,
+int dnstt_udp_relay_send_frame(dnstt_enet_stream *st, const uint8_t ip[4], uint16_t port,
                                const uint8_t *payload, size_t len) {
     if (!st || !ip || len > DNSTT_UDP_RELAY_MAX_PAYLOAD) return -1;
     if (len > 0 && !payload) return -1;
@@ -437,7 +437,7 @@ int dnstt_udp_relay_send_frame(dnstt_smux_stream *st, const uint8_t ip[4], uint1
     return rc;
 }
 
-int dnstt_udp_relay_send_frame_try(dnstt_smux_stream *st, const uint8_t ip[4], uint16_t port,
+int dnstt_udp_relay_send_frame_try(dnstt_enet_stream *st, const uint8_t ip[4], uint16_t port,
                                    const uint8_t *payload, size_t len) {
     if (!st || !ip || len > DNSTT_UDP_RELAY_MAX_PAYLOAD) return -1;
     if (len > 0 && !payload) return -1;
@@ -448,9 +448,9 @@ int dnstt_udp_relay_send_frame_try(dnstt_smux_stream *st, const uint8_t ip[4], u
     if (flen < 0) { free(frame); return -1; }
     /* Sekali jalan, tanpa potongan bertahap: try_all mengembalikan -1
      * tanpa mengirim apa pun bila frame tidak muat utuh (lihat
-     * dnstt_smux_write_try_all) — frame setengah terkirim merusak
+     * dnstt_enet_write_try_all) — frame setengah terkirim merusak
      * framing di penerima. */
-    int rc = dnstt_smux_write_try_all(st, frame, (size_t)flen);
+    int rc = dnstt_enet_write_try_all(st, frame, (size_t)flen);
     free(frame);
     return rc;
 }
@@ -458,7 +458,7 @@ int dnstt_udp_relay_send_frame_try(dnstt_smux_stream *st, const uint8_t ip[4], u
 static void *udp_to_stream_main(void *arg) {
     udp_to_stream_ctx *c = arg;
     uint8_t *frame = malloc(DNSTT_UDP_RELAY_FRAME_HDR + DNSTT_UDP_RELAY_MAX_PAYLOAD);
-    if (!frame) { dnstt_smux_close_stream(c->st); return NULL; }
+    if (!frame) { dnstt_enet_close_stream(c->st); return NULL; }
     for (;;) {
         uint8_t ip[4]; uint16_t port;
         size_t n = 0;
@@ -477,11 +477,11 @@ static void *udp_to_stream_main(void *arg) {
     }
     free(frame);
     /* Bangunkan pembaca stream (arah berlawanan) supaya serve kembali. */
-    dnstt_smux_close_stream(c->st);
+    dnstt_enet_close_stream(c->st);
     return NULL;
 }
 
-int dnstt_udp_relay_serve_rate(dnstt_smux_stream *st,
+int dnstt_udp_relay_serve_rate(dnstt_enet_stream *st,
                                const dnstt_udp_transport *udp,
                                uint64_t *up, uint64_t *down,
                                dnstt_udp_rate *bucket) {
@@ -510,13 +510,13 @@ int dnstt_udp_relay_serve_rate(dnstt_smux_stream *st,
     }
     for (;;) {
         /* Baca persis header frame; FIN/error di tengah = selesai. */
-        long h = dnstt_smux_read(st, hdr, sizeof hdr);
+        long h = dnstt_enet_read(st, hdr, sizeof hdr);
         if (h != (long)sizeof hdr) break;
         uint8_t ip[4]; uint16_t port, plen;
         if (dnstt_udp_frame_decode_hdr(hdr, ip, &port, &plen) != 0) break;
         /* Frame rusak (panjang > batas): tutup stream, jangan coba
          * resync — batas datagram berikutnya sudah tak bisa dipercaya. */
-        long r = dnstt_smux_read(st, payload, plen);
+        long r = dnstt_enet_read(st, payload, plen);
         if (r != plen) break;
         /* Egress relay = kebijakan yang sama dengan datagram:
          * tujuan terblokir / kena rate-limit dibuang + dihitung
@@ -543,7 +543,7 @@ int dnstt_udp_relay_serve_rate(dnstt_smux_stream *st,
     if (own_bucket) dnstt_udp_rate_destroy(bucket);
     return 0;
 }
-int dnstt_udp_relay_serve(dnstt_smux_stream *st,
+int dnstt_udp_relay_serve(dnstt_enet_stream *st,
                           const dnstt_udp_transport *udp,
                           uint64_t *up, uint64_t *down) {
     return dnstt_udp_relay_serve_rate(st, udp, up, down, NULL);

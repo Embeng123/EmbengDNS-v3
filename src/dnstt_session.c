@@ -17,7 +17,7 @@ struct dnstt_session {
     dnstt_dns_transport tp;
     char domain[256];
     dnstt_client_id cid;
-    dnstt_kcp_stream *ks;
+    dnstt_enet_session *ks;
     pthread_t recv_thread, poll_thread;
     int recv_started, poll_started;
     volatile int dead;
@@ -139,7 +139,7 @@ struct dnstt_session {
      * ditulis pompa, dibaca thread balasan relay (relay_thread).
      * relay_dead = 1 bila stream tutup / thread berhenti — semua
      * UDP tetap lewat datagram, fallback tidak aktif. */
-    dnstt_smux_stream *relay_st;
+    dnstt_enet_stream *relay_st;
     pthread_t relay_thread;
     int relay_started;
     volatile int relay_dead;
@@ -287,7 +287,7 @@ static void in_flight_window_check(dnstt_session *s) {
  * ter-ACK, jadi KCP mengirimnya ulang belakangan; state=-1 sesudah
  * dead_link (20x kirim-ulang) pun tidak dibaca di mana pun di
  * ikcp.c (hanya ditulis). */
-static int dnstt_kcp_in_flight_limit(int cap) {
+static int dnstt_enet_in_flight_limit(int cap) {
     int reserve = cap / 8;
     if (reserve > 16) reserve = 16;
     int lim = cap - reserve;
@@ -304,7 +304,7 @@ static int session_send_packet(dnstt_session *s, const uint8_t *pkt, size_t len)
      * kirim — return -1 tanpa mengirim dan tanpa menaikkan
      * in_flight (slot di atas batas ini cadangan datagram). Poll
      * kosong ikut kena gate yang sama. */
-    if (s->in_flight >= dnstt_kcp_in_flight_limit(s->in_flight_cap)) {
+    if (s->in_flight >= dnstt_enet_in_flight_limit(s->in_flight_cap)) {
         pthread_mutex_unlock(&s->send_mu);
         return -1;
     }
@@ -390,7 +390,7 @@ static int session_send_dgram(dnstt_session *s, const uint8_t *fragment, size_t 
  * burst prioritas gugur sesudah tunggu 200 ms. Cadangan =
  * cap/4 dijepit 4..16 (cap 128 -> biasa maks 112, prioritas 128;
  * cap 64 -> 48/64; cap 16 -> 12/16). KCP sudah dibatasi lebih
- * ketat lagi (cap - min(16,cap/8), lihat dnstt_kcp_in_flight_limit).
+ * ketat lagi (cap - min(16,cap/8), lihat dnstt_enet_in_flight_limit).
  * Fungsi murni supaya bisa dites langsung. */
 int dnstt_dgram_burst_limit(int cap, int prio) {
     if (prio) return cap;
@@ -424,7 +424,7 @@ static int session_send_dgram_burst(dnstt_session *s, const uint8_t *frags,
         nanosleep(&ts, NULL);
     }
 }
-static int kcp_output(const uint8_t *pkt, size_t len, void *user) {
+static int enet_output(const uint8_t *pkt, size_t len, void *user) {
     dnstt_session *s = user;
     /* ikcp tidak pernah mengeluarkan paket > MTU kita (< 224 sesuai kapasitas nama). */
     return session_send_packet(s, pkt, len);
@@ -432,7 +432,7 @@ static int kcp_output(const uint8_t *pkt, size_t len, void *user) {
 struct feed_ctx { dnstt_session *s; int any; };
 static void feed_cb(const uint8_t *pkt, size_t n, void *ctx) {
     struct feed_ctx *fc = ctx;
-    if (dnstt_kcp_stream_input(fc->s->ks, pkt, n) == 0) fc->any = 1;
+    if (dnstt_enet_input(fc->s->ks, pkt, n) == 0) fc->any = 1;
 }
 
 /* ===== fallback otomatis per-tujuan datagram -> relay =====
@@ -751,10 +751,10 @@ static void *recv_main(void *arg) {
      * respons kosong untuk tiap poll tanpa data — jadi dihitung
      * terpisah (rx_extract_empty), bukan digabung dengan yang
      * benar-benar rusak (plen < 0, rx_extract_fail). */
-    uint32_t rx_total = 0, rx_extract_empty = 0, rx_extract_fail = 0, rx_kcp_ok = 0, rx_kcp_reject = 0;
+    uint32_t rx_total = 0, rx_extract_empty = 0, rx_extract_fail = 0, rx_enet_ok = 0, rx_enet_reject = 0;
     uint32_t rx_dgram_ok = 0, rx_dgram_fail = 0;
     uint32_t last_summary_ms = dnstt_now_ms();
-    uint32_t last_summary_kcp_ok = 0;
+    uint32_t last_summary_enet_ok = 0;
     uint32_t last_h_signal_ms = 0, last_k_signal_ms = 0;
     int h_signal_sent = 0, k_signal_sent = 0;
     while (!s->dead) {
@@ -767,10 +767,10 @@ static void *recv_main(void *arg) {
              * sejak ringkas terakhir — Kotlin membacanya sebagai
              * bukti data segar, jadi ringkas tanpa fragmen baru
              * tidak boleh tercetak (positif-palsu). */
-            if (rx_kcp_ok > last_summary_kcp_ok) {
+            if (rx_enet_ok > last_summary_enet_ok) {
                 fprintf(stderr, ".s %u %u %u %u %u %u %u\n",
-                        rx_total, rx_extract_empty, rx_extract_fail, rx_kcp_ok, rx_kcp_reject, rx_dgram_ok, rx_dgram_fail);
-                last_summary_kcp_ok = rx_kcp_ok;
+                        rx_total, rx_extract_empty, rx_extract_fail, rx_enet_ok, rx_enet_reject, rx_dgram_ok, rx_dgram_fail);
+                last_summary_enet_ok = rx_enet_ok;
             }
             last_summary_ms = now;
         }
@@ -793,6 +793,8 @@ static void *recv_main(void *arg) {
          * dihitung per urutan kirim). */
         pthread_mutex_lock(&s->send_mu);
         if (s->in_flight > 0) s->in_flight--;
+        uint32_t pace_rtt = s->loss_ring_len > 0
+            ? now - s->loss_ring[s->loss_ring_head] : 0;
         loss_ring_pop_oldest(s);
         s->responses++;
         for (int i = 0; i < DNSTT_DGRAM_RING; i++) {
@@ -804,6 +806,7 @@ static void *recv_main(void *arg) {
             }
         }
         pthread_mutex_unlock(&s->send_mu);
+        dnstt_enet_pace_result(s->ks, (int)pace_rtt);
         int plen = dnstt_extract_downstream(wire, (size_t)n, s->domain, s->mode, payload, sizeof payload);
         if (is_dgram) {
             /* VERIFIKASI: question response datagram mengandung label
@@ -846,7 +849,7 @@ static void *recv_main(void *arg) {
         }
         struct feed_ctx fc = { s, 0 };
         dnstt_decode_downstream_mode(payload, (size_t)plen, s->mode, feed_cb, &fc);
-        if (fc.any) rx_kcp_ok++; else rx_kcp_reject++;
+        if (fc.any) rx_enet_ok++; else rx_enet_reject++;
         if (fc.any) {
             /* Jawaban valid pertama: EDNS yang dipakai terbukti jalan,
              * jangan pernah fallback. (Baca/tulis tanpa kunci: hanya
@@ -914,10 +917,12 @@ static void *poll_main(void *arg) {
          * tapi per-kueri, bukan borongan, dan loss-nya terhitung
          * sehingga pemotong adaptif bisa bereaksi. */
         pthread_mutex_lock(&s->send_mu);
+        int pace_lost = 0;
         while (s->loss_ring_len > 0 &&
                (int32_t)(now - s->loss_ring[s->loss_ring_head]) > DNSTT_IN_FLIGHT_STALE_MS) {
             loss_ring_pop_oldest(s);
             s->loss_win_lost++;
+            pace_lost++;
             if (s->in_flight > 0) s->in_flight--;
         }
         /* Evaluasi jendela loss HANYA saat kirim (regresi #74 §7 #2:
@@ -926,12 +931,17 @@ static void *poll_main(void *arg) {
          * overshoot-nya nyata (cap terjepit ke lantai 16 pulih
          * ~12–22 menit). Perilaku #72 yang terbukti jalan. */
         pthread_mutex_unlock(&s->send_mu);
+        for (int i = 0; i < pace_lost; i++) dnstt_enet_pace_result(s->ks, -1);
         if (s->poll_now) {
             s->poll_now = 0;
+            /* Extra poll dipicu jawaban data: self-clocking (laju =
+             * laju jawaban), bebas pacer supaya pipeline downstream
+             * tidak kering. Poll timer di bawah tetap digerbang. */
             session_send_packet(s, NULL, 0);
             delay = POLL_INIT_MS; next_poll = now + delay;
         } else if ((int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
-            session_send_packet(s, NULL, 0);
+            if (dnstt_enet_pace_poll(s->ks))
+                session_send_packet(s, NULL, 0);
             delay = delay * 2 > POLL_MAX_MS ? POLL_MAX_MS : delay * 2;
             next_poll = dnstt_now_ms() + delay;
         } else if ((int32_t)(now - next_poll) >= 0) {
@@ -1373,7 +1383,7 @@ static void *dgram_pump_main(void *arg) {
              * yang hidup). Cap sesi kedua TIDAK tercetak: pompa
              * hanya memegang pointer sesinya sendiri; daftar sesi
              * (sess[]) lokal di main() dan dnstt_tunnels hanya
-             * menyimpan smux, bukan dnstt_session — menjangkaunya
+             * menyimpan enet, bukan dnstt_session — menjangkaunya
              * butuh registry global baru (hack), jadi tidak
              * dilakukan. Sesi kedua pun tidak punya pompa/
              * heartbeat sendiri. */
@@ -1521,11 +1531,11 @@ static void *relay_reply_main(void *arg) {
     uint8_t *payload = malloc(DNSTT_UDP_RELAY_MAX_PAYLOAD);
     if (!payload) { s->relay_dead = 1; return NULL; }
     for (;;) {
-        long h = dnstt_smux_read(s->relay_st, hdr, sizeof hdr);
+        long h = dnstt_enet_read(s->relay_st, hdr, sizeof hdr);
         if (h != (long)sizeof hdr) break; /* FIN/error: stream tutup */
         uint8_t ip[4]; uint16_t port, plen;
         if (dnstt_udp_frame_decode_hdr(hdr, ip, &port, &plen) != 0) break;
-        long r = dnstt_smux_read(s->relay_st, payload, plen);
+        long r = dnstt_enet_read(s->relay_st, payload, plen);
         if (r != plen) break;
         struct sockaddr_in sender;
         int have_sender = 0;
@@ -1549,7 +1559,7 @@ static void *relay_reply_main(void *arg) {
     s->relay_dead = 1;
     return NULL;
 }
-int dnstt_session_attach_relay_stream(dnstt_session *s, dnstt_smux_stream *st) {
+int dnstt_session_attach_relay_stream(dnstt_session *s, dnstt_enet_stream *st) {
     if (!s || !st) return -1;
     if (!s->dgram_started) return -1; /* butuh io.send untuk balasan */
     if (s->relay_started) return -1;
@@ -1603,7 +1613,7 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     s->tp = *tp;
     snprintf(s->domain, sizeof s->domain, "%s", domain);
     sys_rng(s->cid.id, 8);
-    if (mtu < 0) mtu = dnstt_kcp_mtu_for_domain(domain);
+    if (mtu < 0) mtu = dnstt_enet_mtu_for_domain(domain);
     if (mtu < 80) { free(s); return NULL; }
     s->mtu = mtu;
     pthread_mutex_init(&s->send_mu, NULL);
@@ -1614,7 +1624,7 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     sys_rng((uint8_t *)&s->dgram_id_next, 4);
     if (s->dgram_id_next == 0) s->dgram_id_next = 1;
     sys_rng((uint8_t *)&s->dns_id, 2);
-    s->ks = dnstt_kcp_stream_new(rand_u32(), mtu, kcp_output, s);
+    s->ks = dnstt_enet_new(rand_u32(), mtu, 0, enet_output, s);
     if (!s->ks) { free(s); return NULL; }
     s->in_flight_cap = DNSTT_MAX_IN_FLIGHT;
     s->last_send_ms = dnstt_now_ms();
@@ -1629,23 +1639,21 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     s->poll_started = 1;
     return s;
 }
-struct psk_io_ctx { dnstt_psk *n; };
-static int psk_io_write(void *ctx, const uint8_t *buf, size_t len) {
-    struct psk_io_ctx *nc = ctx;
-    return dnstt_psk_write(nc->n, buf, len);
-}
-static int psk_io_read(void *ctx, uint8_t *buf, size_t len) {
-    struct psk_io_ctx *nc = ctx;
-    return dnstt_psk_read(nc->n, buf, len);
-}
-dnstt_smux_session *dnstt_session_connect_timeout(dnstt_session *s, const uint8_t psk[32], uint32_t timeout_ms) {
-    if (timeout_ms) dnstt_kcp_stream_set_read_deadline(s->ks, dnstt_now_ms() + timeout_ms);
-    dnstt_smux_session *smux = dnstt_session_connect(s, psk);
-    /* Deadline hanya untuk handshake. Setelah berhasil, baca smux
-     * tidak boleh dibatasi waktu. Setelah gagal pun bersihkan supaya
-     * sesi yang dipakai ulang (bukan pola trial) tidak mewarisi batas. */
-    if (timeout_ms) dnstt_kcp_stream_set_read_deadline(s->ks, 0);
-    return smux;
+dnstt_enet_session *dnstt_session_connect_timeout(dnstt_session *s, const uint8_t psk[32], uint32_t timeout_ms) {
+    uint32_t deadline = timeout_ms ? dnstt_now_ms() + timeout_ms : 0;
+    uint8_t key[32];
+    if (dnstt_enet_handshake(s->ks, psk, deadline, key) != 0) return NULL;
+    s->dgram_up = dnstt_dgram_cipher_new(key, 0);
+    s->dgram_down = dnstt_dgram_cipher_new(key, 1);
+    s->dgram_ready = (s->dgram_up && s->dgram_down);
+    if (s->dgram_ready) memcpy(s->dgram_key, key, 32);
+    else {
+        dnstt_dgram_cipher_free(s->dgram_up);
+        dnstt_dgram_cipher_free(s->dgram_down);
+        s->dgram_up = s->dgram_down = NULL;
+    }
+    memset(key, 0, sizeof key);
+    return s->ks;
 }
 int dnstt_session_got_response(dnstt_session *s) {
     if (!s) return 0;
@@ -1656,76 +1664,40 @@ int dnstt_session_got_response(dnstt_session *s) {
 }
 dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const char *domain,
     const uint8_t psk[32], const dnstt_mode *order, int norder,
-    uint32_t trial_ms, dnstt_mode *mode_out, dnstt_smux_session **smux_out,
+    uint32_t trial_ms, dnstt_mode *mode_out, dnstt_enet_session **enet_out,
     int *stopped_early) {
     if (stopped_early) *stopped_early = 0;
     for (int i = 0; i < norder; i++) {
         dnstt_mode m = order[i];
-        /* Sesi baru tiap percobaan: ClientID + conv KCP + dns_id baru,
-         * supaya jawaban nyasar dari percobaan sebelumnya ditolak.
-         * Query A/AAAA (MTU 132, R4) — jawaban untuk query panjang
-         * bisa hilang di DNS operator XL. */
         dnstt_session *s = dnstt_session_new(tp, domain, dnstt_mode_is_addr(m) ? 132 : -1);
         if (!s) continue;
         dnstt_session_set_mode(s, m);
-        dnstt_smux_session *smux = dnstt_session_connect_timeout(s, psk, trial_ms);
-        if (smux) {
+        dnstt_enet_session *enet = dnstt_session_connect_timeout(s, psk, trial_ms);
+        if (enet) {
             if (mode_out) *mode_out = m;
-            if (smux_out) *smux_out = smux;
+            if (enet_out) *enet_out = enet;
             return s;
         }
         int got = dnstt_session_got_response(s);
         dnstt_session_free(s);
         if (got) {
-            /* Server menjawab tapi handshake tidak selesai: masalahnya
-             * bukan tipe recordnya (kunci/domain salah, atau jawaban
-             * dirusak di tengah jalan). Lanjut ke tipe lain percuma. */
             if (stopped_early) *stopped_early = 1;
             return NULL;
         }
     }
     return NULL;
 }
-dnstt_smux_session *dnstt_session_connect(dnstt_session *s, const uint8_t psk[32]) {
-    dnstt_io kio = dnstt_kcp_stream_io(s->ks);
-    dnstt_psk *enc = dnstt_psk_client_new(&kio, psk);
-    if (!enc) return NULL;
-    /* Kunci datagram v2: diturunkan dari handshake hash PSK sesi
-     * (HKDF, label "embeng-dgram-v1"). Bila -1 -> dgram_ready = 0,
-     * jalur datagram mati fail-closed, TCP tetap jalan. */
-    uint8_t key[32];
-    if (dnstt_psk_dgram_key(enc, key) == 0) {
-        memcpy(s->dgram_key, key, 32);
-        s->dgram_up = dnstt_dgram_cipher_new(key, 0);
-        s->dgram_down = dnstt_dgram_cipher_new(key, 1);
-        s->dgram_ready = (s->dgram_up && s->dgram_down);
-        if (!s->dgram_ready) {
-            dnstt_dgram_cipher_free(s->dgram_up);
-            dnstt_dgram_cipher_free(s->dgram_down);
-            s->dgram_up = s->dgram_down = NULL;
-            memset(s->dgram_key, 0, sizeof s->dgram_key);
-        }
-    } else {
-        s->dgram_ready = 0;
-        fputs(".\n", stderr);
-    }
-    memset(key, 0, sizeof key);
-    /* Bungkus PSK sebagai dnstt_io untuk smux. PSK struct bocor umur
-     * sesi (disengaja, sama seperti Go: ditutup saat proses berakhir). */
-    struct psk_io_ctx *nc = malloc(sizeof *nc);
-    if (!nc) { dnstt_psk_free(enc); return NULL; }
-    nc->n = enc;
-    dnstt_io nio = { nc, psk_io_write, psk_io_read };
-    return dnstt_smux_client_new(&nio);
+dnstt_enet_session *dnstt_session_connect(dnstt_session *s, const uint8_t psk[32]) {
+    return dnstt_session_connect_timeout(s, psk, 0);
 }
 void dnstt_session_free(dnstt_session *s) {
     if (!s) return;
     s->dead = 1;
     /* Tutup stream relay dulu: membangunkan thread balasan yang
-     * sedang menunggu di dnstt_smux_read, supaya join di bawah
+     * sedang menunggu di dnstt_enet_read, supaya join di bawah
      * tidak menggantung. Pompa yang sedang menulis frame relay ke
      * stream yang ditutup cukup gagal (datagram itu dibuang). */
-    if (s->relay_started && s->relay_st) dnstt_smux_close_stream(s->relay_st);
+    if (s->relay_started && s->relay_st) dnstt_enet_close_stream(s->relay_st);
     /* Bangunkan pompa datagram yang sedang menunggu di io.recv. */
     if (s->dgram_started && s->dgram_io.close) s->dgram_io.close(s->dgram_io.ctx);
     /* Join thread dulu: tanpa ini thread recv/poll bisa menyentuh s dan
@@ -1737,7 +1709,7 @@ void dnstt_session_free(dnstt_session *s) {
     if (s->poll_started) pthread_join(s->poll_thread, NULL);
     if (s->dgram_started) pthread_join(s->dgram_thread, NULL);
     if (s->relay_started) pthread_join(s->relay_thread, NULL);
-    if (s->ks) dnstt_kcp_stream_free(s->ks);
+    if (s->ks) dnstt_enet_session_free(s->ks);
     dnstt_dgram_cipher_free(s->dgram_up);
     dnstt_dgram_cipher_free(s->dgram_down);
     if (s->dgram_reasm) dnstt_dgram_reasm_free(s->dgram_reasm);

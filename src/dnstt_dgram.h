@@ -5,7 +5,7 @@
 #include <netinet/in.h>
 #include "dnstt_dns.h"
 /* Jalur datagram murni v2 (EmbengDNS v3): datagram UDP aplikasi dibawa
- * langsung sebagai query DNS, tanpa lewat stream TCP smux/KCP.
+ * langsung sebagai query DNS, tanpa lewat aliran TCP ENet.
  *
  * Satu fragmen (di dalam payload DNS, sesudah CID+padding di upstream /
  * di dalam unit framed downstream):

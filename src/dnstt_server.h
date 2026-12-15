@@ -12,7 +12,7 @@
  * - sesi turbotunnel per (ClientID, conv KCP), antrean downstream
  *   per ClientID, stash 1 paket, response ditahan maks 0,4 detik menunggu
  *   paket downstream pertama (terpotong bila query baru datang),
- * - per sesi: KCP -> PSK responder -> smux server -> relay TCP upstream. */
+ * - per sesi: KCP -> PSK responder -> enet server -> relay TCP upstream. */
 typedef struct {
     void *ctx;
     int (*send_wire)(void *ctx, const void *addr, size_t addr_len, const uint8_t *wire, size_t len);

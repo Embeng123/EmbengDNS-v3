@@ -14,7 +14,7 @@ typedef struct {
  * Paulina 2026-12-15: tanpa forward secrecy diterima, yang penting
  * ringan + cepat). Framing SAMA persis jalur Noise lama: prefix
  * panjang uint16 BE, plaintext <=4096 byte per pesan, tag 16 byte.
- * Jadi KCP/smux/datagram di atasnya tidak berubah.
+ * Jadi KCP/enet/datagram di atasnya tidak berubah.
  *
  * Kunci: PSK 32 byte = hex 64 char di link akun
  * (embeng://<hex>@...), label UI "Kunci (PSK)". Hex itu RAHASIA:
@@ -57,3 +57,33 @@ void dnstt_psk_free(dnstt_psk *p);
 /* Kunci datagram murni sesi ini (32 byte). 0 ok. */
 int dnstt_psk_dgram_key(dnstt_psk *p, uint8_t out32[32]);
 #endif
+/* ===== PSK per paket (ENet v3) =====
+ * Handshake sama (salt dua arah + proof), tapi dibawa sebagai
+ * paket DNS utuh, bukan frame stream. Sesudah handshake tiap
+ * paket ENet dienkripsi ChaChaPoly dengan nonce counter yang
+ * ikut dikirim (4 byte LE di depan ciphertext) karena paket DNS
+ * bisa hilang/berurutan acak — counter stream tidak bisa dipakai.
+ * Replay: jendela geser 1024 counter di penerima.
+ * Ukuran hello/reply: DNSTT_PSK_HELLO_LEN byte. */
+#define DNSTT_PSK_HELLO_LEN 45
+typedef struct dnstt_psk_pkt dnstt_psk_pkt;
+/* Client: buat hello; state disimpan di *state_out (bebaskan
+ * dengan dnstt_psk_pkt_free bila reply tidak pernah datang). */
+int dnstt_psk_pkt_client_hello(const uint8_t psk[32], uint8_t hello[DNSTT_PSK_HELLO_LEN],
+                               dnstt_psk_pkt **state_out);
+/* Client: proses reply server -> kunci sesi siap. 0 ok. */
+int dnstt_psk_pkt_client_finish(dnstt_psk_pkt *st, const uint8_t *reply, size_t len);
+/* Server: proses hello client, buat reply + kunci sesi siap.
+ * -1 = proof salah (PSK salah/sampah): diam, jangan balas. */
+int dnstt_psk_pkt_server_hello(const uint8_t psk[32], const uint8_t *hello, size_t len,
+                               uint8_t reply[DNSTT_PSK_HELLO_LEN],
+                               dnstt_psk_pkt **state_out);
+/* Enkripsi satu paket: out = counter(4) || ct || tag(16).
+ * Return panjang out, -1 gagal. Aman multi-thread. */
+long dnstt_psk_pkt_encrypt(dnstt_psk_pkt *st, const uint8_t *plain, size_t len,
+                           uint8_t *out, size_t cap);
+/* Dekripsi satu paket; -1 = tag salah/replay/terlalu tua. */
+long dnstt_psk_pkt_decrypt(dnstt_psk_pkt *st, const uint8_t *pkt, size_t len,
+                           uint8_t *out, size_t cap);
+int dnstt_psk_pkt_dgram_key(dnstt_psk_pkt *st, uint8_t out32[32]);
+void dnstt_psk_pkt_free(dnstt_psk_pkt *st);

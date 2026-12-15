@@ -2,9 +2,8 @@
 #define DNSTT_SESSION_H
 #include <stddef.h>
 #include <stdint.h>
-#include "dnstt_kcp_stream.h"
 #include "dnstt_psk.h"
-#include "dnstt_smux.h"
+#include "dnstt_enet.h"
 /* Transport DNS: mengirim 1 wire query & menerima 1 wire response.
  * recv_wire: >0 panjang, 0 timeout, <0 error. */
 typedef struct {
@@ -34,12 +33,12 @@ int dnstt_edns_should_fallback(int edns_size, int got_valid,
  * yang tercatat selama sesi. Extra polls yang bekerja menaikkan angka
  * ini jauh di atas 1. */
 int dnstt_session_max_in_flight(dnstt_session *s);
-/* Handshake PSK (blocking) lalu buka sesi smux. Sekali panggil. */
-dnstt_smux_session *dnstt_session_connect(dnstt_session *s, const uint8_t psk[32]);
+/* Handshake PSK (blocking) lalu buka sesi enet. Sekali panggil. */
+dnstt_enet_session *dnstt_session_connect(dnstt_session *s, const uint8_t psk[32]);
 /* Sama, tapi handshake dibatasi timeout_ms (0 = tanpa batas). Dipakai
  * auto-trial dan mode manual: handshake yang lewat batas dianggap gagal
  * supaya percobaan berikutnya bisa jalan. */
-dnstt_smux_session *dnstt_session_connect_timeout(dnstt_session *s, const uint8_t psk[32], uint32_t timeout_ms);
+dnstt_enet_session *dnstt_session_connect_timeout(dnstt_session *s, const uint8_t psk[32], uint32_t timeout_ms);
 /* Apakah sudah ada jawaban DNS yang masuk sejak sesi dibuat? Dipakai
  * auto-trial untuk membedakan "server diam" (tipe diblokir) dari
  * "server menjawab tapi handshake gagal" (kemungkinan kunci/domain
@@ -49,15 +48,15 @@ int dnstt_session_got_response(dnstt_session *s);
  * (tiap percobaan = sesi baru dengan ClientID/conv baru, diberi waktu
  * trial_ms untuk menyelesaikan handshake PSK).
  * Berhasil -> sesi yang masih hidup (pemilik wajib dnstt_session_free)
- * dan smux-nya lewat smux_out, mode yang menang lewat mode_out.
+ * dan enet-nya lewat smux_out, mode yang menang lewat mode_out.
  * Gagal semua -> NULL. Bila server sempat menjawab tapi handshake
  * gagal, *stopped_early = 1 dan trial berhenti (tidak lanjut ke tipe
  * berikut). Parameter mode_out/smux_out/stopped_early boleh NULL. */
 dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const char *domain,
     const uint8_t psk[32], const dnstt_mode *order, int norder,
-    uint32_t trial_ms, dnstt_mode *mode_out, dnstt_smux_session **smux_out,
+    uint32_t trial_ms, dnstt_mode *mode_out, dnstt_enet_session **smux_out,
     int *stopped_early);
-/* ===== Jalur datagram murni v2 (tanpa stream smux/KCP) =====
+/* ===== Jalur datagram murni v2 (tanpa stream enet/KCP) =====
  * Datagram UDP aplikasi (format 18081, lihat dnstt_udp_relay.h)
  * dibawa langsung sebagai query DNS bermarker "d0", difragmentasi
  * + AEAD (dnstt_dgram.h), tanpa lewat stream TCP. Satu sesi = satu
@@ -149,7 +148,7 @@ int dnstt_dgram_burst_limit(int cap, int prio);
 int dnstt_session_dgram_fb_stats(dnstt_session *s, uint64_t *events_out,
                                  uint64_t *relay_pkts_out,
                                  uint64_t *blocked_out);
-int dnstt_session_attach_relay_stream(dnstt_session *s, dnstt_smux_stream *st);
+int dnstt_session_attach_relay_stream(dnstt_session *s, dnstt_enet_stream *st);
 /* 1 bila stream relay terpasang dan thread balasannya masih hidup,
  * 0 bila tidak terpasang / sudah mati. */
 int dnstt_session_relay_alive(dnstt_session *s);

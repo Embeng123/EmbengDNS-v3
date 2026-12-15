@@ -60,10 +60,13 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
     double bloat = (p->rtt_min_ms > 0)
         ? p->rtt_ewma_ms / p->rtt_min_ms : 1.0;
 
-    if (loss > 0.10 || bloat > 3.0) {
+    /* Bloat hanya bila RTT mutlak juga besar: RTT DNS normal
+     * 100-500 ms, rasio saja gampang memotong QPS sampai lantai
+     * padahal antrean sendiri yang menaikkan RTT. */
+    if (loss > 0.10 || (bloat > 3.0 && p->rtt_ewma_ms > 1000)) {
         /* Jalur ditahan operator: potong 30%. */
         p->qps = clampd(p->qps * 0.70, p->qps_min, p->qps_max);
-    } else if (loss > 0.03 || bloat > 2.0) {
+    } else if (loss > 0.03 || (bloat > 2.0 && p->rtt_ewma_ms > 700)) {
         p->qps = clampd(p->qps * 0.90, p->qps_min, p->qps_max);
     } else {
         /* Bersih: naik pelan +5% + 1 QPS. */

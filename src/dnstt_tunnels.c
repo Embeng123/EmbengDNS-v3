@@ -5,7 +5,7 @@
 
 struct dnstt_tunnels {
     int n;
-    dnstt_smux_session *smux[DNSTT_TUNNELS_MAX];
+    dnstt_enet_session *enet[DNSTT_TUNNELS_MAX];
     atomic_int dead[DNSTT_TUNNELS_MAX];
     atomic_int rr;   /* penghitung round-robin */
 };
@@ -23,14 +23,14 @@ dnstt_tunnels *dnstt_tunnels_new(int n) {
 void dnstt_tunnels_free(dnstt_tunnels *t) { free(t); }
 int dnstt_tunnels_count(const dnstt_tunnels *t) { return t ? t->n : 0; }
 
-void dnstt_tunnels_set(dnstt_tunnels *t, int idx, dnstt_smux_session *smux) {
+void dnstt_tunnels_set(dnstt_tunnels *t, int idx, dnstt_enet_session *enet) {
     if (!t || idx < 0 || idx >= t->n) return;
-    t->smux[idx] = smux;
-    atomic_store(&t->dead[idx], smux ? 0 : 1);
+    t->enet[idx] = enet;
+    atomic_store(&t->dead[idx], enet ? 0 : 1);
 }
-dnstt_smux_session *dnstt_tunnels_smux(const dnstt_tunnels *t, int idx) {
+dnstt_enet_session *dnstt_tunnels_smux(const dnstt_tunnels *t, int idx) {
     if (!t || idx < 0 || idx >= t->n) return NULL;
-    return t->smux[idx];
+    return t->enet[idx];
 }
 void dnstt_tunnels_mark_dead(dnstt_tunnels *t, int idx) {
     if (!t || idx < 0 || idx >= t->n) return;

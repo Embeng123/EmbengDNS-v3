@@ -4,8 +4,8 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <netinet/in.h>
-#include "dnstt_smux.h"
-/* Relay UDP v2 (EmbengDNS v3): satu smux stream khusus membawa
+#include "dnstt_enet.h"
+/* Relay UDP v2 (EmbengDNS v3): satu enet stream khusus membawa
  * datagram UDP bolak-balik lewat terowongan DNS.
  *
  * Kontrak antarmuka (dipakai engine C + aplikasi Kotlin, JANGAN diubah
@@ -17,11 +17,11 @@
  * - Engine -> aplikasi, datagram balasan:
  *     [IP sumber IPv4 4 byte BE][port sumber 2 byte BE][payload...]
  *   dikirim balik ke alamat/port sumber UDP aplikasi yang mengirim.
- * - Di dalam terowongan (smux stream), framing WAJIB pakai panjang:
+ * - Di dalam terowongan (enet stream), framing WAJIB pakai panjang:
  *     [IP 4B BE][port 2B BE][panjang payload 2B BE][payload]
  *   Arah client->server pakai IP/port TUJUAN, arah server->client
  *   pakai IP/port SUMBER.
- * - Satu smux stream khusus per sesi untuk relay UDP; stream itu
+ * - Satu enet stream khusus per sesi untuk relay UDP; stream itu
  *   adalah stream PERTAMA yang dibuka client sesudah handshake, dan
  *   5 byte pertamanya adalah magic di bawah (penanda + verifikasi).
  * - IPv4 saja. IPv6 tidak bisa diungkapkan format ini (IP cuma 4 byte)
@@ -38,7 +38,7 @@
 #define DNSTT_UDP_RELAY_MAGIC_LEN 5
 #define DNSTT_UDP_RELAY_FRAME_HDR 8
 #define DNSTT_UDP_RELAY_MAX_PAYLOAD 16384
-/* Batas satu panggilan tulis relay ke smux (bukan batas datagram:
+/* Batas satu panggilan tulis relay ke enet (bukan batas datagram:
  * datagram sampai 16384 tetap utuh, hanya ditulis bertahap).
  * Frame balasan DNS yang besar (s.d. 16 KB) bila ditulis sekaligus
  * menahan jalur tulis lama saat terowongan macet; dipotong 4096 byte
@@ -137,18 +137,18 @@ dnstt_udp_transport *dnstt_udp_socket_transport_new(void);
 dnstt_udp_transport *dnstt_udp_app_transport_new(int udp_fd);
 void dnstt_udp_transport_destroy(dnstt_udp_transport *tp);
 
-/* ---------- pompa relay: smux stream <-> transport UDP ---------- */
+/* ---------- pompa relay: enet stream <-> transport UDP ---------- */
 /* Kirim SATU frame relay [IP][port][len][payload] ke stream (dipakai
  * pompa datagram untuk fallback per-tujuan / fallback 443).
  * Tulis bertahap
- * 4096 byte seperti relay_write_chunked (jalur tulis smux yang sama
+ * 4096 byte seperti relay_write_chunked (jalur tulis enet yang sama
  * dengan pompa relay lama). 0 ok, -1 bila payload > batas / alokasi
  * gagal / tulis gagal di tengah jalan. Pemanggil tidak perlu
- * memegang kunci apa pun: dnstt_smux_write sudah aman multi-thread. */
-int dnstt_udp_relay_send_frame(dnstt_smux_stream *st, const uint8_t ip[4], uint16_t port,
+ * memegang kunci apa pun: dnstt_enet_write sudah aman multi-thread. */
+int dnstt_udp_relay_send_frame(dnstt_enet_stream *st, const uint8_t ip[4], uint16_t port,
                                const uint8_t *payload, size_t len);
 /* Seperti send_frame, tapi TIDAK PERNAH menunggu: frame dikirim utuh
- * dalam satu panggilan dnstt_smux_write_try_all (frame relay maks
+ * dalam satu panggilan dnstt_enet_write_try_all (frame relay maks
  * 6+16384 byte < MAX_FRAME 32768, jadi tidak perlu dipotong
  * bertahap). Return 0 = frame terantre utuh, -1 = frame TIDAK
  * dikirim sama sekali (window/antrean penuh, sesi/stream mati, atau
@@ -157,7 +157,7 @@ int dnstt_udp_relay_send_frame(dnstt_smux_stream *st, const uint8_t ip[4], uint1
  * dan pompa lanjut. Sisi server (udp_to_stream_main) TETAP memakai
  * send_frame yang menunggu, supaya relay server tidak mati hanya
  * karena window penuh sesaat. */
-int dnstt_udp_relay_send_frame_try(dnstt_smux_stream *st, const uint8_t ip[4], uint16_t port,
+int dnstt_udp_relay_send_frame_try(dnstt_enet_stream *st, const uint8_t ip[4], uint16_t port,
                                    const uint8_t *payload, size_t len);
 /* Jalankan relay sampai stream ditutup (FIN/error) atau transport
  * mati. Dua arah jalan bersamaan (thread bantu untuk UDP -> stream).
@@ -165,7 +165,7 @@ int dnstt_udp_relay_send_frame_try(dnstt_smux_stream *st, const uint8_t ip[4], u
  * (up) dan server->client (down), TANPA header frame 8 byte.
  * Return 0 bila stream selesai normal, -1 bila thread bantu gagal
  * dibuat (relay tidak jalan). Pemanggil menutup stream sesudahnya. */
-int dnstt_udp_relay_serve(dnstt_smux_stream *st,
+int dnstt_udp_relay_serve(dnstt_enet_stream *st,
                           const dnstt_udp_transport *udp,
                           uint64_t *up, uint64_t *down);
 
@@ -224,7 +224,7 @@ void dnstt_udp_rate_stats(dnstt_udp_rate *r, uint64_t *blocked_out,
 /* Seperti dnstt_udp_relay_serve, tapi egress memakai bucket
  * bersama sesi (blokir tujuan + rate-limit yang sama dengan
  * jalur datagram). bucket NULL = bucket lokal bawaan. */
-int dnstt_udp_relay_serve_rate(dnstt_smux_stream *st,
+int dnstt_udp_relay_serve_rate(dnstt_enet_stream *st,
                                const dnstt_udp_transport *udp,
                                uint64_t *up, uint64_t *down,
                                dnstt_udp_rate *bucket);
