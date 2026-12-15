@@ -1806,6 +1806,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Sinkronkan ulang log (regresi 2026-12-15: saklar nyala
+        // tapi log tidak muncul): listener/enabled/teks dipasang
+        // lagi dari sumber kebenaran tiap layar kembali terlihat,
+        // jadi activity yang dibuat ulang atau listener yang
+        // terlepas di onDestroy tidak membuat log bisu.
+        if (::tvLog.isInitialized && ::swLog.isInitialized) {
+            TunnelLog.enabled = getSharedPreferences("embengdns", MODE_PRIVATE)
+                .getBoolean("log_enabled", true)
+            if (swLog.isChecked != TunnelLog.enabled)
+                swLog.isChecked = TunnelLog.enabled
+            tvLog.text = TunnelLog.text()
+            TunnelLog.listener = { full ->
+                runOnUiThread { if (!isFinishing) setLogText(full) }
+            }
+        }
         // Tombol terkunci hanya selama menunggu jawaban dialog izin VPN.
         btnConnect.isEnabled = !pendingStart
         // Samakan status layar dengan mesin VPN (lihat reconcileUiState),

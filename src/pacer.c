@@ -37,6 +37,14 @@ int pacer_try_send(embeng_pacer *p, uint64_t now_ms) {
     return 1;
 }
 
+int pacer_try_send_reserve(embeng_pacer *p, uint64_t now_ms, double reserve) {
+    refill(p, now_ms);
+    if (p->tokens < 1.0 + reserve) return 0;
+    p->tokens -= 1.0;
+    p->sent++;
+    return 1;
+}
+
 uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms) {
     refill(p, now_ms);
     if (p->tokens >= 1.0) return 0;
@@ -152,6 +160,14 @@ void pacer_shared_set_max(embeng_pacer_shared *sp, double qps_max) {
 int pacer_shared_try_send(embeng_pacer_shared *sp, uint64_t now_ms) {
     pthread_mutex_lock(&sp->mu);
     int ok = sp->initialized && pacer_try_send(&sp->pacer, now_ms);
+    pthread_mutex_unlock(&sp->mu);
+    return ok;
+}
+int pacer_shared_try_send_reserve(embeng_pacer_shared *sp, uint64_t now_ms,
+                                  double reserve) {
+    pthread_mutex_lock(&sp->mu);
+    int ok = sp->initialized &&
+             pacer_try_send_reserve(&sp->pacer, now_ms, reserve);
     pthread_mutex_unlock(&sp->mu);
     return ok;
 }

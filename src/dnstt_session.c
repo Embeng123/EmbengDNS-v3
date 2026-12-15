@@ -45,6 +45,8 @@ struct dnstt_session {
     uint32_t sent_win;           /* kiriman dalam jendela hitung loss */
     uint32_t loss_win_lost;      /* kueri kedaluwarsa dalam jendela hitung loss */
     int in_flight_clean_streak;  /* jendela bersih beruntun (gerbang cap >128) */
+    int id_unmatched_streak;     /* respons beruntun tanpa pasangan DNS ID */
+    int id_fifo_mode;            /* resolver menulis ulang DNS ID: akuntansi FIFO */
     uint32_t window_eval_count;  /* jumlah evaluasi jendela (sent_win >= 100);
                                   * telemetri heartbeat — naik tiap kali
                                   * in_flight_window_check benar-benar
@@ -246,16 +248,37 @@ static void loss_ring_remove(dnstt_session *s, int idx) {
 }
 /* Cocokkan respons dengan query-nya lewat DNS ID. Return RTT ms
  * atau -1 bila tidak ada entri (duplikat/telat sesudah kedaluwarsa/
- * bukan query kita): respons seperti itu TIDAK boleh mengurangi
- * in_flight, mengeluarkan entri loss tertua, atau mengumpan RTT
- * palsu ke pacer. Panggil dengan send_mu terkunci. */
-static int loss_ring_match(dnstt_session *s, uint16_t id, uint32_t now_ms) {
+ * bukan query kita). Panggil dengan send_mu terkunci.
+ *
+ * REGRESI 2026-12-15 (PR #4): pencocokan ID murni mengasumsikan
+ * resolver meneruskan DNS ID apa adanya. Resolver operator yang
+ * menulis ulang/menolkan ID membuat SEMUA respons "tidak cocok":
+ * in_flight tidak pernah turun kecuali kedaluwarsa 2 dtk, dan
+ * pacer hanya menerima laporan loss dari kedaluwarsa tanpa satu
+ * pun sukses — QPS runtuh ke lantai agregat, handshake/data
+ * kelaparan token, sesi gagal beruntun di lapangan walau e2e
+ * lokal (ID utuh) hijau. Obat: 4 respons sah beruntun tanpa
+ * pasangan ID = resolver menulis ulang ID, sesi beralih ke
+ * akuntansi FIFO lama (respons mengeluarkan entri tertua)
+ * sampai ada respons yang ID-nya cocok lagi. Duplikat sesekali
+ * di resolver normal tidak mencapai ambang itu. */
+static int loss_ring_match(dnstt_session *s, uint16_t id, uint32_t now_ms,
+                           int is_response) {
     for (int i = 0; i < s->loss_ring_len; i++) {
         if (s->loss_ring[i].id == id) {
             uint32_t sent = s->loss_ring[i].sent_ms;
             loss_ring_remove(s, i);
+            s->id_unmatched_streak = 0;
+            s->id_fifo_mode = 0;
             return (int)(now_ms - sent);
         }
+    }
+    if (!is_response) return -1;
+    if (++s->id_unmatched_streak >= 4) s->id_fifo_mode = 1;
+    if (s->id_fifo_mode && s->loss_ring_len > 0) {
+        uint32_t sent = s->loss_ring[0].sent_ms;
+        loss_ring_remove(s, 0);
+        return (int)(now_ms - sent);
     }
     return -1;
 }
@@ -886,11 +909,12 @@ static void *recv_main(void *arg) {
          * keluarkan entri stempel kirim TERTUA (FIFO — jawaban
          * dihitung per urutan kirim). */
         pthread_mutex_lock(&s->send_mu);
-        /* Cocokkan DNS ID: duplikat/telat tidak mengurangi
-         * in_flight dan tidak mengumpan RTT. Payload tetap
-         * diproses di bawah (data telat yang sah tidak dibuang;
-         * replay ditolak lapisan PSK/reassembler). */
-        int matched_rtt = loss_ring_match(s, rx_id, now);
+        /* Cocokkan DNS ID (dengan fallback FIFO bila resolver
+         * terbukti menulis ulang ID — lihat loss_ring_match).
+         * Payload tetap diproses di bawah (data telat yang sah
+         * tidak dibuang; replay ditolak lapisan PSK/reassembler). */
+        int matched_rtt = loss_ring_match(s, rx_id, now,
+                                          n >= 3 && (wire[2] & 0x80) != 0);
         uint32_t pace_rtt = matched_rtt >= 0 ? (uint32_t)(matched_rtt > 0 ? matched_rtt : 1) : 0;
         if (matched_rtt >= 0 && s->in_flight > 0) s->in_flight--;
         s->responses++;

@@ -1497,6 +1497,17 @@ static void send_record(dnstt_server *sv, record *rec) {
      * cuma 1 segmen. Bila resolver/client hanya mengiklankan 1400
      * (fallback), anggaran otomatis turun ke 1400. */
     int limit = rec->qi.requester_payload < 4096 ? rec->qi.requester_payload : 4096;
+    /* Mode A/AAAA: bila resolver sudah menjepit EDNS di bawah
+     * 4096 (lapangan 2026-12-15: by.U menjepit ke 1472 dan
+     * server mengisi penuh sampai wire ~1472 B; respons sebesar
+     * itu terfragmentasi di jalur seluler dan hilang merata),
+     * jepit sekalian ke 1400. Kapasitas AAAA hanya turun
+     * 615 -> 585 B. Resolver yang sanggup 4096 penuh tidak
+     * dijepit (kapasitas besar tetap), mode raw besar (TXT dll)
+     * tidak dijepit. */
+    if ((mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA) &&
+        limit > 1400 && limit < 4096)
+        limit = 1400;
     int budget = mode_capacity_cached(mode, limit);
     int framed = dnstt_mode_framed(mode);
     uint8_t *payload = malloc(8192);

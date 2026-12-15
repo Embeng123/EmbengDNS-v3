@@ -241,6 +241,7 @@
         android:layout_marginBottom="8dp"
         android:layout_weight="1"
         android:background="@drawable/bg_card"
+        android:minHeight="160dp"
         android:orientation="vertical"
         android:paddingStart="8dp"
         android:paddingTop="12dp"
@@ -296,6 +297,7 @@
             android:layout_marginTop="8dp"
             android:layout_weight="1"
             android:fillViewport="true"
+            android:minHeight="96dp"
             android:scrollbars="none">
 
             <TextView
@@ -306,6 +308,7 @@
                 android:fontFamily="monospace"
                 android:gravity="top"
                 android:lineSpacingExtra="1dp"
+                android:minHeight="96dp"
                 android:padding="8dp"
                 android:textColor="@color/embeng_text_secondary"
                 android:textSize="10.5sp" />
