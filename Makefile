@@ -90,7 +90,7 @@ test: $(SRC) src/dnstt_decoy.c tests/test_main.c tests/test_decoy.c libnoise.a
 android-arm64:
 	@test -n "$$ANDROID_NDK_HOME" || (echo "ANDROID_NDK_HOME belum diset" && exit 1)
 	$(MAKE) clean
-	$(MAKE) CC="$$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" \
+	$(MAKE) CC="$$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" \
 		CFLAGS="-O3 -flto -Wall -Wextra -std=c11 -fvisibility=hidden -DNDEBUG -fPIE -pie" LDLIBS= embengdns
 	mkdir -p android/app/src/main/jniLibs/arm64-v8a
 	cp embengdns android/app/src/main/jniLibs/arm64-v8a/libembengdns.so
@@ -101,7 +101,7 @@ android-arm64:
 android-armv7:
 	@test -n "$$ANDROID_NDK_HOME" || (echo "ANDROID_NDK_HOME belum diset" && exit 1)
 	$(MAKE) clean
-	$(MAKE) CC="$$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi24-clang" \
+	$(MAKE) CC="$$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang" \
 		CFLAGS="-O3 -flto -Wall -Wextra -std=c11 -fvisibility=hidden -DNDEBUG -fPIE -pie" LDLIBS= GOLD_ARCH=arch_32 embengdns
 	mkdir -p android/app/src/main/jniLibs/armeabi-v7a
 	cp embengdns android/app/src/main/jniLibs/armeabi-v7a/libembengdns.so

@@ -170,33 +170,38 @@ class MainActivity : AppCompatActivity() {
     private var pingIntervalSec = 10
     private var pingFailLimit = 9
 
-    // QTYPE (record) ditampilkan sebagai nama DNS asli; yang disimpan
-    // & dikirim ke mesin tetap kode teksnya. Dropdown hanya memajang
-    // yang berguna (keputusan Paulina 2026-12-12): Otomatis, AAAA,
-    // TXT, NULL, CAA, URI, SPF, A. TXT/NULL di sini ASLI (kode "txt"/
-    // "null") — label warisan HC lama dibuang karena menipu: "TXT"
-    // lama berkode "1" sebenarnya QTYPE A (duplikat "A"), "NULL" lama
-    // berkode "2" sebenarnya NS, ST/FT/RX/VX itu MD/MF/CNAME/SOA
-    // jadul, HTTPS turun dari dropdown (tetap cadangan auto-trial).
-    // "" = Otomatis: mesin trial otomatis (TXT -> SPF -> NULL -> CAA ->
-    // URI -> DNSKEY -> HTTPS, 7 detik/tipe, yang berhasil diingat).
-    // "SPF" (kode "spf", type 99) formatnya sama persis TXT.
-    // Pemetaan profil/link lama TIDAK berubah arti: kode "1" tampil
-    // "A" (QTYPE sama, tersimpan ulang jadi "a"), "2"/"ns" tampil "NS"
-    // (bukan diam-diam jadi NULL asli), "3".."6" tampil MD/MF/CNAME/
-    // SOA, "https"/"atxt"/mode generik lain tampil nama aslinya huruf
-    // besar — semuanya tidak dipajang di dropdown tapi tetap terbaca
-    // mesin dan tersimpan ulang sebagai kode nama yang sama artinya.
-    // Kode "txt" lama kini tampil "TXT" apa adanya (dulu ditampilkan
-    // "Otomatis" lalu tersimpan jadi "" — itu mengubah arti diam-diam).
-    private val modeNames = arrayOf("Otomatis", "AAAA", "TXT", "NULL", "CAA", "URI", "SPF", "A")
-    private val modeCodes = arrayOf("", "aaaa", "txt", "null", "caa", "uri", "spf", "a")
+    // QTYPE ditampilkan sebagai nama DNS asli; yang disimpan &
+    // dikirim ke mesin tetap kode teksnya. Dropdown: Otomatis,
+    // AAAA, HTTPS, OPENPGPKEY, TXT, CAA, CAA lama, URI, URI lama,
+    // SPF, A. HTTPS/OPENPGPKEY bentuk ringan sekarang pilihan
+    // manual juga. CAA/URI = bentuk raw ringan; "lama" = base32
+    // sah-RFC untuk resolver yang membuang bentuk raw. SPF tetap
+    // dipajang: ada operator yang hanya meloloskan SPF+CAA.
+    // NULL turun dari dropdown tapi kode lama "null" tetap
+    // terbaca dan tersimpan ulang apa adanya.
+    // "" = Otomatis: trial TXT -> OPENPGPKEY -> HTTPS -> NULL ->
+    // CAA -> URI -> SPF -> DNSKEY, 7 detik/tipe, yang berhasil
+    // diingat. A/AAAA manual saja (trial terlalu lama di jalur
+    // yang hanya meloloskan A/AAAA).
+    // Pemetaan profil/link lama tidak berubah arti: "1" tampil
+    // "A", "2"/"ns" tampil "NS", "3".."6" tampil MD/MF/CNAME/SOA,
+    // "atxt" tampil peringatan legacy, mode generik lain tampil
+    // nama aslinya huruf besar.
+    private val modeNames = arrayOf(
+        "Otomatis", "AAAA", "HTTPS", "OPENPGPKEY", "TXT",
+        "CAA", "CAA lama", "URI", "URI lama", "SPF", "A"
+    )
+    private val modeCodes = arrayOf(
+        "", "aaaa", "https", "openpgpkey", "txt",
+        "caa", "caa-b32", "uri", "uri-b32", "spf", "a"
+    )
 
-    // Nama tampilan kode lama di luar dropdown (arti QTYPE tetap sama).
+    // Nama tampilan kode lama di luar dropdown (arti tetap sama).
     private val legacyModeNames = mapOf(
         "1" to "A", "2" to "NS", "ns" to "NS",
         "3" to "MD", "md" to "MD", "4" to "MF", "mf" to "MF",
-        "5" to "CNAME", "cname" to "CNAME", "6" to "SOA", "soa" to "SOA"
+        "5" to "CNAME", "cname" to "CNAME", "6" to "SOA", "soa" to "SOA",
+        "null" to "NULL", "atxt" to "ATXT (lama, tidak disarankan)"
     )
 
     private fun modeCodeToDisplay(code: String): String {
@@ -210,9 +215,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun modeDisplayToCode(text: String): String {
         val t = text.trim()
+        if (t.startsWith("ATXT", ignoreCase = true)) return "atxt"
         val i = modeNames.indexOfFirst { it.equals(t, ignoreCase = true) }
         return if (i >= 0) modeCodes[i] else t.lowercase()
     }
+
+    /** ATXT hanya untuk server lama mode tetap ATXT. Terhadap
+     *  server auto ia gagal diam-diam, jadi jangan pernah
+     *  terpilih tanpa peringatan yang terlihat. */
+    private fun warnIfAtxt(code: String) {
+        if (!code.equals("atxt", ignoreCase = true)) return
+        val msg = "Mode ATXT lama: hanya untuk server ATXT lama, " +
+            "tidak jalan di server auto. Pakai Otomatis/AAAA bila ragu."
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        TunnelLog.add(msg)
+    }
+
+    private fun isPskHex(value: String): Boolean =
+        value.matches(Regex("[0-9a-fA-F]{64}"))
 
     private fun setModeField(code: String) {
         val disp = modeCodeToDisplay(code)
@@ -1144,9 +1164,12 @@ class MainActivity : AppCompatActivity() {
             .setOnClickListener { applyPreset("maksimal") }
         findViewById<Button>(R.id.btnResetSettings)
             .setOnClickListener { resetSettingsToDefault() }
-        // Saklar log di UI utama (kartu log): mati = log berhenti ditulis.
+        // Saklar log di UI utama (kartu log): mati = log berhenti
+        // ditulis; pilihan disimpan supaya tidak reset tiap buka.
         swLog.setOnCheckedChangeListener { _, isChecked ->
             TunnelLog.enabled = isChecked
+            getSharedPreferences("embengdns", MODE_PRIVATE).edit()
+                .putBoolean("log_enabled", isChecked).apply()
         }
         // Kolom ketik manual hanya muncul kalau "Manual" dipilih (terakhir).
         (etResolver as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
@@ -1192,6 +1215,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val prefs = getSharedPreferences("embengdns", MODE_PRIVATE)
+        TunnelLog.enabled = prefs.getBoolean("log_enabled", true)
         etDns.setText(prefs.getString("dns", ""))
         setResolverField(prefs.getString("resolver", "") ?: "")
         etDomain.setText(prefs.getString("domain", ""))
@@ -1314,11 +1338,12 @@ class MainActivity : AppCompatActivity() {
                 openSettings()
                 return@setOnClickListener
             }
-            if (dns.isEmpty() || domain.isEmpty() || psk.length != 64) {
+            if (dns.isEmpty() || domain.isEmpty() || !isPskHex(psk)) {
                 TunnelLog.add("Akun belum lengkap. Tempel link akun dulu.")
                 setStatus("Akun belum lengkap", COLOR_OFF)
                 return@setOnClickListener
             }
+            warnIfAtxt(mode)
             val pidx = applyAccountNameFromField()
             saveFields(dns, domain, psk, mode, dnsInternet, resolver, ednsValue, usocksValue, operatorValue, pendampingValue, windowValue, modeJalurValue)
             // Tulis balik isian (termasuk nama + resolver + DNS
@@ -1482,7 +1507,7 @@ class MainActivity : AppCompatActivity() {
             (dns.substringAfter(':').toIntOrNull() ?: 0) in 1..65535
         val domainOk = domain.matches(
             Regex("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"))
-        val pskOk = psk.matches(Regex("[0-9a-f]{64}"))
+        val pskOk = isPskHex(psk)
         if (!dnsOk || !domainOk || !pskOk) {
             TunnelLog.add("Akun belum lengkap. Periksa lagi isiannya.")
             Toast.makeText(this, "Akun belum lengkap", Toast.LENGTH_SHORT).show()
@@ -1521,6 +1546,7 @@ class MainActivity : AppCompatActivity() {
             saveAccounts()
             refreshProfiles()
         }
+        warnIfAtxt(mode)
         Toast.makeText(this, "Tersimpan", Toast.LENGTH_SHORT).show()
     }
 
@@ -1540,6 +1566,7 @@ class MainActivity : AppCompatActivity() {
             .putString("reconnect_speed", reconnectSpeedValue)
             .putInt("ping_interval_sec", pingIntervalSec)
             .putInt("ping_fail_limit", pingFailLimit)
+            .putBoolean("log_enabled", TunnelLog.enabled)
             .putString("account_name", accountName).apply()
         saveAppWhitelist()
     }
@@ -1583,10 +1610,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         found["dns"]?.let { etDns.setText(it) }
-        found["resolver"]?.let { setResolverField(it) }
+        // Link sumber kebenaran: tanpa &resolver= berarti Auto,
+        // tanpa &mode= berarti Otomatis — bukan mewarisi profil lama.
+        setResolverField(found["resolver"] ?: "auto")
         found["domain"]?.let { etDomain.setText(it) }
         found["psk"]?.let { etPsk.setText(it) }
-        found["mode"]?.let { setModeField(it) }
+        setModeField(found["mode"] ?: "")
+        warnIfAtxt(found["mode"] ?: "")
         // Link adalah sumber kebenaran profil — tanpa &edns= berarti
         // default 4096 (""), BUKAN mewarisi nilai profil lama (bila
         // tidak direset, nilai lama akan menempel ke profil baru).
@@ -1652,7 +1682,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val uri = Uri.parse(m.value)
                 val out = mutableMapOf<String, String>()
-                uri.userInfo?.let { if (it.length == 64) out["psk"] = it.lowercase() }
+                uri.userInfo?.let { if (isPskHex(it)) out["psk"] = it.lowercase() }
                 uri.host?.let { h ->
                     out["dns"] = if (uri.port > 0) "$h:${uri.port}" else h
                 }
@@ -1686,6 +1716,9 @@ class MainActivity : AppCompatActivity() {
             val k = keyMap[m.groupValues[1].lowercase().replace(" ", "")] ?: continue
             out[k] = m.groupValues[2]
         }
+        // PSK eksplisit yang bukan tepat 64 hex dibuang, lalu
+        // tebakan otomatis di bawah boleh menemukan yang sah.
+        out["psk"]?.let { if (!isPskHex(it)) out.remove("psk") else out["psk"] = it.lowercase() }
         // 3) Tebakan otomatis
         if ("psk" !in out) {
             Regex("""\b[0-9a-fA-F]{64}\b""").find(text)?.let { out["psk"] = it.value.lowercase() }
@@ -1723,7 +1756,7 @@ class MainActivity : AppCompatActivity() {
         // jalur serta Jendela kirim tidak pernah ditulis ke link
         // hasil bagikan.
         val edns = normalizeEdns(a.edns)
-        if (dns.isEmpty() || domain.isEmpty() || psk.length != 64) {
+        if (dns.isEmpty() || domain.isEmpty() || !isPskHex(psk)) {
             return
         }
         val host = dns.substringBefore(":")

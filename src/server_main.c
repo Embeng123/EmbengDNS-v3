@@ -31,14 +31,20 @@ static int hexval(char c) {
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;   /* versi lama menerima 'g'..'z' sebagai nilai >= 16 */
 }
-static int unhex(const char *s, uint8_t *out, size_t n) {
+/* PSK tepat 2*n hex; file boleh whitespace di tepi, argumen
+ * tidak. Kelebihan karakter ditolak. */
+static int unhex(const char *s, uint8_t *out, size_t n, int allow_ws) {
+    if (!s) return -1;
+    if (allow_ws) while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
     if (strlen(s) < 2 * n) return -1;
     for (size_t i = 0; i < n; i++) {
         int hi = hexval(s[2*i]), lo = hexval(s[2*i+1]);
         if (hi < 0 || lo < 0) return -1;
         out[i] = (uint8_t)(hi * 16 + lo);
     }
-    return 0;
+    const char *tail = s + 2 * n;
+    if (allow_ws) while (*tail == ' ' || *tail == '\t' || *tail == '\r' || *tail == '\n') tail++;
+    return *tail == 0 ? 0 : -1;
 }
 static void tohex(const uint8_t *in, size_t n, char *out) {
     static const char *H = "0123456789abcdef";
@@ -52,10 +58,8 @@ static int read_key_file(const char *path, uint8_t key[32]) {
     size_t r = fread(hex, 1, sizeof hex - 1, f);
     fclose(f);
     (void)r;
-    /* hex, spasi/newline di sekitar ditoleransi */
-    char *p = hex;
-    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
-    return unhex(p, key, 32);
+    /* hex tepat 64; spasi/newline di tepi ditoleransi */
+    return unhex(hex, key, 32, 1);
 }
 static int write_key_file(const char *path, const uint8_t key[32]) {
     /* PSK rahasia: file hanya untuk pemilik. */
@@ -72,9 +76,10 @@ static void usage(const char *prog) {
     fprintf(stderr,
         "embengdns-server :: %s\n"
         "usage: %s -gen-key [-psk-file F]\n"
-        "       %s -udp <addr> -psk-file <file> [-mode txt|atxt|1|2|3|4|5|6|10|28|48|64|65|auto] [-mtu N] <domain> <upstream>\n"
-        "       mode: txt=DNSTT ori, atxt=header AAAA + body TXT (legacy XL), 1=A 2=NS 3=MD 4=MF 5=CNAME 6=SOA (modif HC), 10=NULL 28=AAAA asli 48=DNSKEY 64=SVCB 65=HTTPS, auto=ikut QTYPE client\n"
-        "       mode manual lain (nama atau nomor QTYPE): uri(256), caa(257), mx(15), ptr(12), srv(33), cert(37), ds(43), sshfp(44), rrsig(46), nsec(47), nsec3(50), tlsa(52), smimea(53), hip(55), cds(59), openpgpkey(61), spf(99), hinfo(13), rp(17), naptr(35), kx(36), dname(39), mg(8), mr(9), wks(11), minfo(14), rt(21), sig(24), key(25), px(26), nxt(30), atma(34), a6(38), sink(40), apl(42), ipseckey(45), dhcid(49), nsec3param(51), ninfo(56), tkey(249)\n",
+        "       %s -udp <addr> -psk-file <file> [-mode auto|txt|atxt|1|2|3|4|5|6|10|28|48|64|65|caa|caa-b32|uri|uri-b32|spf|openpgpkey] [-mtu N] <domain> <upstream>\n"
+        "       mode bawaan auto=ikut QTYPE client; txt=DNSTT ori, atxt=header AAAA + body TXT (legacy), 1=A 2=NS 3=MD 4=MF 5=CNAME 6=SOA, 10=NULL 28=AAAA asli 48=DNSKEY 64=SVCB 65=HTTPS\n"
+        "       caa/uri=bentuk raw ringan; caa-b32/uri-b32=bentuk base32 lama. -mtu harus bilangan 512..4096\n"
+        "       mode manual lain (nama atau nomor QTYPE): mx(15), ptr(12), srv(33), cert(37), ds(43), sshfp(44), rrsig(46), nsec(47), nsec3(50), tlsa(52), smimea(53), hip(55), cds(59), openpgpkey(61), spf(99), hinfo(13), rp(17), naptr(35), kx(36), dname(39), mg(8), mr(9), wks(11), minfo(14), rt(21), sig(24), key(25), px(26), nxt(30), atma(34), a6(38), sink(40), apl(42), ipseckey(45), dhcid(49), nsec3param(51), ninfo(56), tkey(249)\n",
         embengdns_server_signature, prog, prog);
 }
 int main(int argc, char **argv) {
@@ -90,7 +95,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-psk") && i + 1 < argc) psk_hex = argv[++i];
         else if (!strcmp(argv[i], "-psk-file") && i + 1 < argc) psk_file = argv[++i];
         else if (!strcmp(argv[i], "-mode") && i + 1 < argc) mode_str = argv[++i];
-        else if (!strcmp(argv[i], "-mtu") && i + 1 < argc) max_udp = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-mtu") && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end || v < 512 || v > 4096) {
+                fprintf(stderr, "embengdns-server: -mtu harus bilangan 512..4096\n");
+                return 2;
+            }
+            max_udp = (int)v;
+        }
         else if (argv[i][0] == '-') { usage(argv[0]); return 2; }
         else if (npos < 2) pos[npos++] = argv[i];
         else { usage(argv[0]); return 2; }
@@ -114,12 +127,14 @@ int main(int argc, char **argv) {
     if (psk_file) {
         if (read_key_file(psk_file, psk) != 0) { fprintf(stderr, "embengdns-server: psk-file tidak valid: %s\n", psk_file); return 1; }
     } else if (psk_hex) {
-        if (unhex(psk_hex, psk, 32) != 0) { fprintf(stderr, "embengdns-server: psk harus 64 hex\n"); return 1; }
+        if (unhex(psk_hex, psk, 32, 0) != 0) { fprintf(stderr, "embengdns-server: psk harus tepat 64 hex\n"); return 1; }
     } else {
         fprintf(stderr, "embengdns-server: -psk-file wajib (atau -psk)\n");
         return 2;
     }
-    dnstt_mode mode = DNSTT_MODE_TXT;
+    /* Bawaan auto: server mengikuti QTYPE client, sama seperti
+     * contoh deploy. Mode tetap hanya bila diminta eksplisit. */
+    dnstt_mode mode = DNSTT_MODE_AUTO;
     if (mode_str) {
         if (dnstt_mode_parse(mode_str, &mode) != 0) { fprintf(stderr, "embengdns-server: mode tidak dikenal: %s\n", mode_str); return 2; }
     }
@@ -156,7 +171,7 @@ int main(int argc, char **argv) {
     dnstt_server *sv = dnstt_server_new(&tp, pos[0], psk, pos[1], mode, max_udp);
     if (!sv) { fprintf(stderr, "embengdns-server: gagal inisialisasi\n"); return 1; }
     fprintf(stderr, "embengdns-server: mendengarkan UDP %s, domain %s, upstream %s, mode %s, mtu %d\n",
-            udp_addr, pos[0], pos[1], mode_str ? mode_str : "txt", max_udp);
+            udp_addr, pos[0], pos[1], mode_str ? mode_str : "auto", max_udp);
     /* SOCKS5 built-in (pengganti 3proxy): listener di 127.0.0.1:1080.
      * Relay stream server mendial upstream (biasanya 127.0.0.1:1080)
      * dan sesi SOCKS5 dari HP diteruskan ke listener ini. Bila bind
