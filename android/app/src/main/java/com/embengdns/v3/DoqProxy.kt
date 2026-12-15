@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicLong
  * (127.0.0.1:18082). Proxy meneruskan tiap kueri lewat DNS-over-QUIC
  * (RFC 9250) ke penyedia DoQ terpilih (ALPN "doq"),
  * satu stream QUIC per kueri, lalu mengembalikan jawaban sebagai paket
- * UDP ke mesin. Server VPS tetap UDP 53, Noise/KCP/smux sama persis.
+ * UDP ke mesin. Server VPS tetap UDP 53, PSK/ENet sama persis.
  *
  * Aturan RFC 9250 yang ditangani di sini:
  * - DNS Message ID di atas DoQ WAJIB 0: ID asli mesin disimpan, di-nol-kan

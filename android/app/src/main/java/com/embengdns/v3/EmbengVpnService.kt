@@ -246,7 +246,7 @@ class EmbengVpnService : VpnService() {
     // segar mengalir" untuk Cek 2/3: bila probe gagal tapi data KCP
     // tiba <10 dtk terakhir (dan sesudah Cek 2/3 mulai), terowongan
     // dianggap hidup walau balasan [5,0] probe-nya hilang di jalan.
-    @Volatile private var lastKcpRxMs = 0L
+    @Volatile private var lastEnetRxMs = 0L
     // Waktu (ms) sinyal respons DNS terakhir dari mesin C (baris
     // ".h" polos = ada respons DNS apa pun; ".k"/".s" juga bukti
     // respons). Dipakai fail-fast Cek 1/3: percobaan hanya
@@ -823,11 +823,11 @@ class EmbengVpnService : VpnService() {
             processByGen[gen] = proc
             lastEngineProgressMs = System.currentTimeMillis()
             // Baseline sinyal percobaan ini (fail-fast Cek 1/3):
-            // lastDnsRxMs/lastKcpRxMs tidak di-reset per percobaan,
+            // lastDnsRxMs/lastEnetRxMs tidak di-reset per percobaan,
             // jadi snapshot di sini — sinyal BARU berarti nilainya
             // maju melewati snapshot ini.
             val dnsBaselineMs = lastDnsRxMs
-            val kcpBaselineMs = lastKcpRxMs
+            val enetBaselineMs = lastEnetRxMs
             connectPhase = "handshake"
             // Generasi sudah berganti sebelum proses sempat dicatat
             // (PUTUSKAN->SAMBUNGKAN cepat): matikan proses ini sampai
@@ -885,7 +885,7 @@ class EmbengVpnService : VpnService() {
                             if (it == ".h" || it == ".k" || it.startsWith(".s ")) {
                                 lastDnsRxMs = System.currentTimeMillis()
                             }
-                            if (it == ".k" || it.startsWith(".s ")) lastKcpRxMs = System.currentTimeMillis()
+                            if (it == ".k" || it.startsWith(".s ")) lastEnetRxMs = System.currentTimeMillis()
                             // Baris mesin TIDAK diteruskan ke log layar
                             // (log ringkas aman dibagikan, 2026-12-12):
                             // isinya detail daleman. Di sini barisnya
@@ -916,7 +916,7 @@ class EmbengVpnService : VpnService() {
             // kosong sekalipun) membatalkan fail-fast — handshake
             // yang sedang berjalan di jalur lossy tidak dibunuh.
             val noRespMs = if (mode.isNotEmpty() && !mode.equals("txt", ignoreCase = true)) 25_000L else 0L
-            when (waitPort(EMBENG_LOCAL_PORT, 130000, proc, noRespMs, dnsBaselineMs, kcpBaselineMs)) {
+            when (waitPort(EMBENG_LOCAL_PORT, 130000, proc, noRespMs, dnsBaselineMs, enetBaselineMs)) {
                 PortResult.OPEN -> {}
                 PortResult.STOPPED -> {
                     TunnelLog.add("Dibatalkan.")
@@ -1153,7 +1153,7 @@ class EmbengVpnService : VpnService() {
      * Dicoba sampai 3x; tiap ronde = 3 probe PARALEL (cek80 #3),
      * masing-masing connect 5 dtk + baca 20 dtk (cek77 #2b: connect
      * localhost ke listener yang sudah buka praktis instan; baca
-     * 20 dtk karena round-trip greeting lewat stream-smux + KCP yang
+     * 20 dtk karena round-trip greeting lewat stream-enet + KCP yang
      * macet butuh waktu). Satu [5,0] = ronde lolos; ketiganya
      * timeout = ronde gagal. Worst-case ≈ 3×20 + 4 ≈ 64 dtk
      * (tenggat ronde 20 dtk memotong ekor probe — tidak lebih lama
@@ -1192,7 +1192,7 @@ class EmbengVpnService : VpnService() {
             // terowongan hidup. Watchdog pasca-konek tetap jadi
             // jaring pengaman bila terowongan ternyata memang mati.
             val now = System.currentTimeMillis()
-            if (lastKcpRxMs >= cek2StartMs && now - lastKcpRxMs < 10_000) {
+            if (lastEnetRxMs >= cek2StartMs && now - lastEnetRxMs < 10_000) {
                 return ProbeResult.OK
             }
             if (attempt < 2) {
@@ -1323,7 +1323,7 @@ class EmbengVpnService : VpnService() {
         proc: Process?,
         noRespMs: Long = 0,
         dnsBaselineMs: Long = 0L,
-        kcpBaselineMs: Long = 0L
+        enetBaselineMs: Long = 0L
     ): PortResult {
         val startMs = System.currentTimeMillis()
         val deadline = startMs + timeoutMs
@@ -1346,7 +1346,7 @@ class EmbengVpnService : VpnService() {
             // respons saja cukup membatalkan fail-fast ini.
             if (noRespMs > 0 && System.currentTimeMillis() - startMs >= noRespMs
                 && lastDnsRxMs <= dnsBaselineMs
-                && lastKcpRxMs <= kcpBaselineMs
+                && lastEnetRxMs <= enetBaselineMs
             ) {
                 return PortResult.NO_RESP
             }
