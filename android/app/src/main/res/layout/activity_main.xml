@@ -812,7 +812,7 @@
                             android:id="@+id/etJendela"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="KCP Window"
+                            android:hint="Pacer"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -826,7 +826,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Window KCP. Makin besar makin ngebut di jalur longgar (XL). Di jalur ketat (by.U) bisa boros dan gampang putus. Standar paling aman."
+                        android:text="Pacer adaptif. Makin agresif makin ngebut di jalur longgar (XL). Di jalur ketat (by.U) bisa boros dan gampang putus. Standar paling aman."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
