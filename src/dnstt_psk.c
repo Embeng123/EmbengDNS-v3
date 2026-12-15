@@ -225,8 +225,12 @@ int dnstt_psk_dgram_key(dnstt_psk *p, uint8_t out32[32]) {
 /* ===== PSK per paket (ENet) ===== */
 #include <pthread.h>
 struct dnstt_psk_pkt {
-    uint8_t psk[32];
+    uint8_t psk[32]; /* disimpan selama sesi: re-handshake bila sesi
+                      * lawan dibuat ulang di tengah connect (lihat
+                      * client_finish); di-nol-kan di pkt_free */
     uint8_t salt_c[PSK_SALT_LEN];
+    uint8_t salt_s[PSK_SALT_LEN];
+    int have_salt_s;
     int is_client;
     int ready;
     NoiseCipherState *send_cs, *recv_cs;
@@ -246,6 +250,8 @@ static dnstt_psk_pkt *pkt_alloc(const uint8_t psk[32], int is_client) {
     return st;
 }
 static int pkt_derive(dnstt_psk_pkt *st, const uint8_t salt_s[PSK_SALT_LEN]) {
+    memcpy(st->salt_s, salt_s, PSK_SALT_LEN);
+    st->have_salt_s = 1;
     uint8_t salt[2 * PSK_SALT_LEN], kc[32], ks[32];
     memcpy(salt, st->salt_c, PSK_SALT_LEN);
     memcpy(salt + PSK_SALT_LEN, salt_s, PSK_SALT_LEN);
@@ -276,7 +282,24 @@ fail:
     return -1;
 }
 int dnstt_psk_pkt_client_finish(dnstt_psk_pkt *st, const uint8_t *reply, size_t len) {
-    if (!st || st->ready || len != DNSTT_PSK_HELLO_LEN) return -1;
+    if (!st || len != DNSTT_PSK_HELLO_LEN) return -1;
+    /* Reply duplikat dari sesi server yang sama (salt_s sama):
+     * abaikan. Salt_s BEDA = sesi server dibuat ulang di tengah
+     * connect (deadline/reaper) — kunci lama tidak akan pernah
+     * diterima server baru, jadi turunkan ulang + reset counter/
+     * replay. Tanpa ini client terjebak selamanya mengirim paket
+     * 'E' berkunci lama ke sesi yang menunggu hello. */
+    if (st->ready && st->have_salt_s &&
+        memcmp(st->salt_s, reply, PSK_SALT_LEN) == 0) return 0;
+    pthread_mutex_lock(&st->mu);
+    if (st->send_cs) { noise_cipherstate_free(st->send_cs); st->send_cs = NULL; }
+    if (st->recv_cs) { noise_cipherstate_free(st->recv_cs); st->recv_cs = NULL; }
+    st->ready = 0;
+    st->send_ctr = 0;
+    st->recv_max = 0;
+    st->recv_any = 0;
+    memset(st->recv_win, 0, sizeof st->recv_win);
+    pthread_mutex_unlock(&st->mu);
     if (pkt_derive(st, reply) != 0) return -1;
     uint8_t salt[2 * PSK_SALT_LEN], ks[32];
     memcpy(salt, st->salt_c, PSK_SALT_LEN);
@@ -285,7 +308,6 @@ int dnstt_psk_pkt_client_finish(dnstt_psk_pkt *st, const uint8_t *reply, size_t 
     int ok = proof_check(ks, "embeng-psk-v1", reply + PSK_SALT_LEN);
     memset(ks, 0, sizeof ks);
     if (ok != 0) { st->ready = 0; return -1; }
-    memset(st->psk, 0, 32);
     return 0;
 }
 int dnstt_psk_pkt_server_hello(const uint8_t psk[32], const uint8_t *hello, size_t len,
@@ -313,7 +335,6 @@ int dnstt_psk_pkt_server_hello(const uint8_t psk[32], const uint8_t *hello, size
         memset(ks, 0, sizeof ks);
         if (ok != 0) goto fail;
     }
-    memset(st->psk, 0, 32);
     *state_out = st;
     return 0;
 fail:

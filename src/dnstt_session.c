@@ -806,7 +806,14 @@ static void *recv_main(void *arg) {
             }
         }
         pthread_mutex_unlock(&s->send_mu);
-        dnstt_enet_pace_result(s->ks, (int)pace_rtt);
+        /* pace_rtt = umur entri FIFO tertua, bukan RTT jawaban ini
+         * (jawaban resolver bisa acak urutan; entri tertua bisa
+         * query yang memang hilang, umurnya mendekati tenggat
+         * 2 dtk). Mengumpan angka itu ke pacer membuat bloat
+         * palsu dan QPS dipotong ke lantai. Hanya umpan yang
+         * masuk akal sebagai RTT. */
+        if (pace_rtt > 0 && pace_rtt < 1500)
+            dnstt_enet_pace_result(s->ks, (int)pace_rtt);
         int plen = dnstt_extract_downstream(wire, (size_t)n, s->domain, s->mode, payload, sizeof payload);
         if (is_dgram) {
             /* VERIFIKASI: question response datagram mengandung label
@@ -917,12 +924,10 @@ static void *poll_main(void *arg) {
          * tapi per-kueri, bukan borongan, dan loss-nya terhitung
          * sehingga pemotong adaptif bisa bereaksi. */
         pthread_mutex_lock(&s->send_mu);
-        int pace_lost = 0;
         while (s->loss_ring_len > 0 &&
                (int32_t)(now - s->loss_ring[s->loss_ring_head]) > DNSTT_IN_FLIGHT_STALE_MS) {
             loss_ring_pop_oldest(s);
             s->loss_win_lost++;
-            pace_lost++;
             if (s->in_flight > 0) s->in_flight--;
         }
         /* Evaluasi jendela loss HANYA saat kirim (regresi #74 §7 #2:
@@ -931,7 +936,14 @@ static void *poll_main(void *arg) {
          * overshoot-nya nyata (cap terjepit ke lantai 16 pulih
          * ~12–22 menit). Perilaku #72 yang terbukti jalan. */
         pthread_mutex_unlock(&s->send_mu);
-        for (int i = 0; i < pace_lost; i++) dnstt_enet_pace_result(s->ks, -1);
+        /* Query kedaluwarsa TIDAK diumpan ke pacer sebagai loss:
+         * penyebut loss pacer adalah paket yang lolos token,
+         * sedangkan query yang kedaluwarsa mencakup poll ekstra,
+         * datagram, dan hello yang tidak pernah memakai token —
+         * rasio loss jadi menggelembung dan QPS dipotong 30%
+         * tiap 500 ms sampai lantai. Loss untuk pacer cukup dari
+         * RTT/loss ENet di thread servis; loss_win_lost tetap
+         * mengatur cap in-flight seperti dulu. */
         if (s->poll_now) {
             s->poll_now = 0;
             /* Extra poll dipicu jawaban data: self-clocking (laju =
@@ -940,7 +952,11 @@ static void *poll_main(void *arg) {
             session_send_packet(s, NULL, 0);
             delay = POLL_INIT_MS; next_poll = now + delay;
         } else if ((int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
-            if (dnstt_enet_pace_poll(s->ks))
+            /* Poll sebelum terhubung bebas pacer: jawaban
+             * handshake/VERIFY_CONNECT hanya bisa turun lewat
+             * poll, menggerbangnya memperpanjang connect melewati
+             * deadline server. */
+            if (!dnstt_enet_is_connected(s->ks) || dnstt_enet_pace_poll(s->ks))
                 session_send_packet(s, NULL, 0);
             delay = delay * 2 > POLL_MAX_MS ? POLL_MAX_MS : delay * 2;
             next_poll = dnstt_now_ms() + delay;

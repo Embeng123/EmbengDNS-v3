@@ -55,6 +55,8 @@ void dnstt_enet_session_free(dnstt_enet_session *s);
 void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans);
 /* Pacer: pengali plafon QPS (flag -w 1/2/4, global proses). */
 int dnstt_enet_set_pace_mult(int mult);
+/* 1 = peer ENet sudah terhubung (handshake selesai). */
+int dnstt_enet_is_connected(dnstt_enet_session *s);
 /* Gerbang poll kosong client: 1 = boleh kirim poll sekarang. */
 int dnstt_enet_pace_poll(dnstt_enet_session *s);
 /* Lapor hasil query: rtt_ms >=0 dibalas, -1 hilang. */

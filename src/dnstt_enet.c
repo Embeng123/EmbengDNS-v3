@@ -114,7 +114,12 @@ static void outq_flush(dnstt_enet_session *s) {
         pthread_mutex_lock(&s->pace_mu);
         out_node *n = s->out_head;
         if (!n) { pthread_mutex_unlock(&s->pace_mu); return; }
-        if (!pacer_try_send(&s->pacer, dnstt_now_ms())) {
+        /* Selama handshake/connect belum selesai, pacer TIDAK
+         * menggerbang: paket CONNECT/ACK yang tertahan token
+         * membuat server melewati deadline handshake-nya, lalu
+         * sesi dibuat ulang dan connect tidak pernah selesai
+         * (gejala lapangan 2026-12-15). Pacer hanya untuk data. */
+        if (s->connected && !pacer_try_send(&s->pacer, dnstt_now_ms())) {
             pthread_mutex_unlock(&s->pace_mu);
             return;
         }
@@ -136,6 +141,13 @@ static void outq_flush(dnstt_enet_session *s) {
         }
         free(n->data); free(n);
     }
+}
+int dnstt_enet_is_connected(dnstt_enet_session *s) {
+    if (!s) return 0;
+    pthread_mutex_lock(&s->mu);
+    int c = s->connected;
+    pthread_mutex_unlock(&s->mu);
+    return c;
 }
 int dnstt_enet_pace_poll(dnstt_enet_session *s) {
     if (!s) return 1;
@@ -384,7 +396,25 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
         int st = s->hs_state;
         pthread_mutex_unlock(&s->mu);
         if (s->is_server) {
-            if (st == 2) { send_hello(s); return 0; }
+            if (st == 2) {
+                /* Hello dengan salt_c beda sebelum terhubung =
+                 * client memulai ulang: proses ulang supaya kunci
+                 * tidak basi. Salt sama: balas reply yang sama. */
+                pthread_mutex_lock(&s->mu);
+                int conn = s->connected;
+                int same = s->srv_hello_ready &&
+                    memcmp(s->srv_hello, body, DNSTT_PSK_HELLO_LEN) == 0;
+                if (!conn && !same && blen == DNSTT_PSK_HELLO_LEN) {
+                    memcpy(s->srv_hello, body, DNSTT_PSK_HELLO_LEN);
+                    s->srv_hello_ready = 1;
+                    s->hs_state = 1;
+                    pthread_cond_broadcast(&s->cond);
+                    pthread_mutex_unlock(&s->mu);
+                    return 0;
+                }
+                pthread_mutex_unlock(&s->mu);
+                send_hello(s); return 0;
+            }
             if (blen == DNSTT_PSK_HELLO_LEN) {
                 pthread_mutex_lock(&s->mu);
                 memcpy(s->srv_hello, body, DNSTT_PSK_HELLO_LEN);
@@ -395,7 +425,15 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
             }
             return -1;
         }
-        if (st == 1 && s->psk) {
+        if ((st == 1 || st == 2) && s->psk) {
+            /* st==2 tapi belum terhubung: reply bisa dari sesi
+             * server yang dibuat ulang (salt_s beda) — finish
+             * menurunkan ulang kunci; duplikat salt sama diabaikan
+             * di dalam finish. */
+            pthread_mutex_lock(&s->mu);
+            int conn = s->connected;
+            pthread_mutex_unlock(&s->mu);
+            if (st == 2 && conn) return 0;
             if (dnstt_psk_pkt_client_finish(s->psk, body, blen) == 0) {
                 pthread_mutex_lock(&s->mu);
                 s->hs_state = 2;
@@ -405,7 +443,7 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
             }
             return -1;
         }
-        return st == 2 ? 0 : -1;
+        return -1;
     }
     if (pkt[4] != 'E' || !s->psk) return -1;
     uint8_t plain[4096];
@@ -469,7 +507,15 @@ int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
     }
     /* Tunggu peer terhubung (client: sesudah connect; server:
      * handshake PSK diproses saat hello tiba — lihat catatan di
-     * dnstt_enet_server_hello_input). */
+     * dnstt_enet_server_hello_input).
+     * Hello/reply DIULANG tiap 1 detik sampai terhubung, bukan
+     * berhenti sesudah PSK lolos: bila sesi lawan mati/dibuat
+     * ulang di tengah connect (deadline server 15 dtk dulu vs
+     * client 60 dtk), sesi baru menunggu hello yang tidak akan
+     * pernah datang lagi dan semua paket 'E' ditolak — gagal
+     * beruntun selamanya (log lapangan 2026-12-15: satu sesi
+     * hidup, sesi lain handshake/enet gagal tiap 15 dtk). */
+    uint32_t last_hello_send = 0;
     for (;;) {
         if (s->is_server && s->hs_state != 2) {
             pthread_mutex_lock(&s->mu);
@@ -483,7 +529,9 @@ int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
                 if (dnstt_psk_pkt_server_hello(psk, hello, sizeof hello,
                                                reply, &pkt) != 0)
                     return -1; /* PSK salah: diam, sesi mati */
+                if (s->psk) dnstt_psk_pkt_free(s->psk);
                 s->psk = pkt;
+                key_notified = 0; /* kunci datagram ikut berubah */
                 memcpy(s->hello, reply, sizeof reply);
                 pthread_mutex_lock(&s->mu);
                 s->hs_state = 2;
@@ -508,6 +556,10 @@ int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
         int hs = s->hs_state;
         pthread_mutex_unlock(&s->mu);
         if (conn && hs == 2) break;
+        if (hs == 2 && dnstt_now_ms() - last_hello_send >= 1000) {
+            send_hello(s);
+            last_hello_send = dnstt_now_ms();
+        }
         uint32_t now = dnstt_now_ms();
         if (deadline_ms && (int32_t)(now - deadline_ms) >= 0) return -1;
         if (s->dead) return -1;

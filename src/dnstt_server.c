@@ -75,7 +75,7 @@
                                            * menjawab query basi lebih telat —
                                            * buang + hitung (drop_record_queue)
                                            * lebih baik, client poll lagi. */
-#define HANDSHAKE_TIMEOUT_MS 15000        /* audit 2026-12-12: sesi yang
+#define HANDSHAKE_TIMEOUT_MS 65000        /* audit 2026-12-12: sesi yang
                                            * handshake PSK-nya tidak selesai
                                            * dalam 15 dtk dibunuh (dulu: tanpa
                                            * deadline, zombie sampai timeout
@@ -1006,7 +1006,12 @@ static void hs_key_cb(const uint8_t dk[32], void *ctx) {
         return;
     }
     pthread_mutex_lock(&c->sv->tab_mu);
-    if (!c->ss->dgram_ready) {
+    if (!c->ss->dgram_ready || memcmp(c->ss->dgram_key, dk, 32) != 0) {
+        /* Kunci berubah = re-handshake (sesi lawan dibuat ulang):
+         * cipher lama harus diganti, kalau tidak datagram .d0.
+         * berkunci baru ditolak selamanya. */
+        dnstt_dgram_cipher_free(c->ss->dgram_up);
+        dnstt_dgram_cipher_free(c->ss->dgram_down);
         memcpy(c->ss->dgram_key, dk, 32);
         c->ss->dgram_up = up; c->ss->dgram_down = down; c->ss->dgram_ready = 1;
         c->ss->dgram_next_id = (uint32_t)(dnstt_now_ms() ^ (c->ss->conv * 2654435761u) ^ 0x9e3779b9u);
