@@ -64,6 +64,8 @@ struct dnstt_enet_session {
     int mtu;           /* budget wire */
     int is_server;
     dnstt_enet_output_fn out;
+    dnstt_enet_batch_output_fn batch_out;
+    size_t batch_max_units;
     void *user;
     ENetHost *host;
     ENetPeer *peer;
@@ -78,7 +80,9 @@ struct dnstt_enet_session {
     pthread_cond_t cond;
     pthread_mutex_t enet_mu;  /* semua panggilan ENet */
     pthread_mutex_t pace_mu;
+    pthread_mutex_t flush_mu; /* serialisasi batch svc vs poll */
     embeng_pacer pacer;
+    uint32_t pace_last_sent, pace_last_lost; /* statistik ENet server */
     out_node *out_head, *out_tail;
     int out_count;
     dnstt_enet_stream streams[DNSTT_ENET_MAX_STREAMS];
@@ -107,40 +111,95 @@ static int outq_push(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
     pthread_mutex_unlock(&s->pace_mu);
     return 0;
 }
-/* Kirim antrean keluar sebatas token pacer. Handshake (tipe H)
- * tidak lewat sini — langsung, supaya connect tidak tertahan. */
-static void outq_flush(dnstt_enet_session *s) {
-    for (;;) {
-        pthread_mutex_lock(&s->pace_mu);
+void dnstt_enet_set_batch_output(dnstt_enet_session *s,
+                                 dnstt_enet_batch_output_fn fn,
+                                 size_t max_unit_bytes) {
+    if (!s) return;
+    pthread_mutex_lock(&s->pace_mu);
+    s->batch_out = fn;
+    s->batch_max_units = max_unit_bytes;
+    pthread_mutex_unlock(&s->pace_mu);
+}
+
+/* Kirim SATU batch antrean. flush_mu sudah terkunci pemanggil.
+ * consume_token hanya relevan sesudah connected; sebelum itu
+ * pacer tidak menggerbang CONNECT/ACK. Return seperti
+ * dnstt_enet_flush_queued. */
+static int outq_flush_one_locked(dnstt_enet_session *s, int consume_token) {
+    out_node *batch[OUTQ_MAX];
+    const uint8_t *pkts[OUTQ_MAX];
+    size_t lens[OUTQ_MAX];
+    size_t count = 0, units = 0;
+    dnstt_enet_batch_output_fn batch_out;
+    pthread_mutex_lock(&s->pace_mu);
+    if (!s->out_head) {
+        pthread_mutex_unlock(&s->pace_mu);
+        return 0;
+    }
+    if (consume_token && s->connected &&
+        !pacer_try_send(&s->pacer, dnstt_now_ms())) {
+        pthread_mutex_unlock(&s->pace_mu);
+        return -2;
+    }
+    batch_out = s->batch_out;
+    size_t max_units = s->batch_max_units;
+    while (s->out_head && count < OUTQ_MAX) {
         out_node *n = s->out_head;
-        if (!n) { pthread_mutex_unlock(&s->pace_mu); return; }
-        /* Selama handshake/connect belum selesai, pacer TIDAK
-         * menggerbang: paket CONNECT/ACK yang tertahan token
-         * membuat server melewati deadline handshake-nya, lalu
-         * sesi dibuat ulang dan connect tidak pernah selesai
-         * (gejala lapangan 2026-12-15). Pacer hanya untuk data. */
-        if (s->connected && !pacer_try_send(&s->pacer, dnstt_now_ms())) {
-            pthread_mutex_unlock(&s->pace_mu);
-            return;
-        }
+        size_t unit = 1 + n->len;
+        if (count > 0 && (!batch_out || units + unit > max_units)) break;
         s->out_head = n->next;
         if (!s->out_head) s->out_tail = NULL;
         s->out_count--;
-        pthread_mutex_unlock(&s->pace_mu);
-        if (s->out(n->data, n->len, s->user) != 0) {
-            /* in-flight penuh / transport gagal: kembalikan ke
-             * kepala antrean, coba lagi tick berikut. Token sudah
-             * terpotong — itu pacing yang benar. */
-            pthread_mutex_lock(&s->pace_mu);
-            n->next = s->out_head;
-            s->out_head = n;
-            if (!s->out_tail) s->out_tail = n;
-            s->out_count++;
-            pthread_mutex_unlock(&s->pace_mu);
-            return;
-        }
-        free(n->data); free(n);
+        batch[count] = n;
+        pkts[count] = n->data;
+        lens[count] = n->len;
+        count++;
+        units += unit;
+        if (!batch_out) break;
     }
+    pthread_mutex_unlock(&s->pace_mu);
+
+    int rc = batch_out ? batch_out(pkts, lens, count, s->user)
+                       : s->out(pkts[0], lens[0], s->user);
+    if (rc != 0) {
+        /* In-flight penuh / transport gagal: kembalikan seluruh
+         * batch ke kepala antrean dengan urutan sama. Token
+         * sudah terpotong — itu pacing yang benar. */
+        pthread_mutex_lock(&s->pace_mu);
+        for (size_t i = count; i-- > 0; ) {
+            batch[i]->next = s->out_head;
+            s->out_head = batch[i];
+            if (!s->out_tail) s->out_tail = batch[i];
+            s->out_count++;
+        }
+        pthread_mutex_unlock(&s->pace_mu);
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        free(batch[i]->data);
+        free(batch[i]);
+    }
+    return 1;
+}
+
+int dnstt_enet_flush_queued(dnstt_enet_session *s, int consume_token) {
+    if (!s) return 0;
+    pthread_mutex_lock(&s->flush_mu);
+    int rc = outq_flush_one_locked(s, consume_token);
+    pthread_mutex_unlock(&s->flush_mu);
+    return rc;
+}
+
+/* Kirim antrean keluar sebatas token pacer. Handshake (tipe H)
+ * tidak lewat sini — langsung, supaya connect tidak tertahan.
+ * Client menggabungkan paket yang SUDAH antre ke satu query;
+ * tidak ada jeda tunggu untuk mengisi batch. */
+static void outq_flush(dnstt_enet_session *s) {
+    pthread_mutex_lock(&s->flush_mu);
+    while (outq_flush_one_locked(s, 1) == 1) {
+        /* lanjut selama token + antrean masih ada */
+    }
+    pthread_mutex_unlock(&s->flush_mu);
 }
 int dnstt_enet_is_connected(dnstt_enet_session *s) {
     if (!s) return 0;
@@ -308,20 +367,51 @@ static void *svc_main(void *arg) {
                 last_adj = now;
                 pthread_mutex_lock(&s->enet_mu);
                 int rtt = -1;
-                if (s->peer && s->connected)
+                uint32_t sent = 0, lost = 0;
+                if (s->peer && s->connected) {
                     rtt = (int)s->peer->roundTripTime;
+                    sent = s->peer->packetsSent;
+                    lost = s->peer->packetsLost;
+                }
                 pthread_mutex_unlock(&s->enet_mu);
                 if (rtt >= 0) {
-                    dnstt_enet_pace_result(s, rtt);
-                    /* Loss TIDAK lagi diumpan dari packetLoss ENet:
-                     * statistik itu diperbarui ENet tiap 10 dtk dan
-                     * dulu diterjemahkan jadi SATU laporan hilang
-                     * per 500 ms — encer sekali dibanding hasil
-                     * sukses per-respons, jadi AIMD nyaris tidak
-                     * pernah memotong QPS. Loss sekarang diumpan
-                     * per query kedaluwarsa dari poll_main sesi
-                     * (satu laporan per query hilang, penyebutnya
-                     * hasil terlapor di pacer). */
+                    if (s->is_server) {
+                        /* Server tidak menerima hasil per query
+                         * DNS. Dulu hanya satu sampel RTT/500 ms
+                         * diumpan, padahal pacer butuh >=8 hasil
+                         * dalam 2,5 dtk — AIMD server tidak
+                         * pernah menyesuaikan. Sekarang delta
+                         * packetsSent/packetsLost ENet diumpan
+                         * sebagai hasil per paket (diskala maks
+                         * 64 laporan/500 ms, rasio loss dijaga).
+                         * ENet me-reset kedua counter tiap epoch
+                         * loss; nilai yang mundur diperlakukan
+                         * sebagai delta epoch baru. */
+                        uint32_t dsent = sent >= s->pace_last_sent
+                            ? sent - s->pace_last_sent : sent;
+                        uint32_t dlost = lost >= s->pace_last_lost
+                            ? lost - s->pace_last_lost : lost;
+                        s->pace_last_sent = sent;
+                        s->pace_last_lost = lost;
+                        uint32_t ok = dsent > dlost ? dsent - dlost : 0;
+                        uint32_t total = ok + dlost;
+                        if (total > 64) {
+                            uint32_t feed_lost = (uint32_t)(((uint64_t)dlost * 64 + total / 2) / total);
+                            if (dlost > 0 && feed_lost == 0) feed_lost = 1;
+                            if (feed_lost > 64) feed_lost = 64;
+                            dlost = feed_lost;
+                            ok = 64 - feed_lost;
+                        }
+                        for (uint32_t i = 0; i < ok; i++)
+                            dnstt_enet_pace_result(s, rtt);
+                        for (uint32_t i = 0; i < dlost; i++)
+                            dnstt_enet_pace_result(s, -1);
+                    } else {
+                        dnstt_enet_pace_result(s, rtt);
+                        /* Loss client diumpan per query
+                         * kedaluwarsa dari poll_main sesi, bukan
+                         * packetLoss ENet yang encer. */
+                    }
                     pthread_mutex_lock(&s->pace_mu);
                     double qps = s->pacer.qps;
                     pthread_mutex_unlock(&s->pace_mu);
@@ -358,6 +448,7 @@ dnstt_enet_session *dnstt_enet_new(uint32_t conv, int mtu, int is_server,
     pthread_cond_init(&s->cond, NULL);
     pthread_mutex_init(&s->enet_mu, NULL);
     pthread_mutex_init(&s->pace_mu, NULL);
+    pthread_mutex_init(&s->flush_mu, NULL);
     for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++) {
         s->streams[i].sess = s;
         s->streams[i].channel = i;
@@ -751,6 +842,7 @@ void dnstt_enet_session_free(dnstt_enet_session *s) {
     pthread_cond_destroy(&s->cond);
     pthread_mutex_destroy(&s->enet_mu);
     pthread_mutex_destroy(&s->pace_mu);
+    pthread_mutex_destroy(&s->flush_mu);
     free(s);
 }
 void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans) {

@@ -18,6 +18,11 @@
 typedef struct dnstt_enet_session dnstt_enet_session;
 typedef struct dnstt_enet_stream dnstt_enet_stream;
 typedef int (*dnstt_enet_output_fn)(const uint8_t *pkt, size_t len, void *user);
+/* Output batch client: beberapa paket wire yang sudah antre
+ * dikirim sebagai satu query DNS (coalescing upstream). */
+typedef int (*dnstt_enet_batch_output_fn)(const uint8_t *const *pkts,
+                                          const size_t *lens, size_t count,
+                                          void *user);
 /* Buat endpoint (host ENet + thread servis). mtu = budget paket
  * wire per query (seperti MTU KCP dulu); MTU ENet = mtu - overhead
  * conv/tipe/counter/tag. is_server: host menerima peer. */
@@ -57,6 +62,17 @@ void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retran
 int dnstt_enet_set_pace_mult(int mult);
 /* 1 = peer ENet sudah terhubung (handshake selesai). */
 int dnstt_enet_is_connected(dnstt_enet_session *s);
+/* Pasang output batch client. max_unit_bytes = anggaran total
+ * sum(1+len) per query. Tanpa batch, perilaku lama satu paket
+ * per output. Panggil sebelum handshake/mode berubah. */
+void dnstt_enet_set_batch_output(dnstt_enet_session *s,
+                                 dnstt_enet_batch_output_fn fn,
+                                 size_t max_unit_bytes);
+/* Kirim satu batch yang sudah antre untuk poll client.
+ * consume_token=1 memakai satu token pacer bila terhubung.
+ * Return 1 terkirim, 0 antrean kosong, -1 kirim gagal,
+ * -2 token pacer belum tersedia. */
+int dnstt_enet_flush_queued(dnstt_enet_session *s, int consume_token);
 /* Gerbang poll kosong client: 1 = boleh kirim poll sekarang. */
 int dnstt_enet_pace_poll(dnstt_enet_session *s);
 /* Lapor hasil query: rtt_ms >=0 dibalas, -1 hilang. */

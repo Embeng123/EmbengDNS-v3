@@ -299,14 +299,41 @@ static int dnstt_enet_in_flight_limit(int cap) {
     int lim = cap - reserve;
     return lim < 1 ? 1 : lim;
 }
-/* Kirim satu paket (atau poll kosong bila pkt NULL) sebagai query DNS. */
-static int session_send_packet(dnstt_session *s, const uint8_t *pkt, size_t len) {
+/* Domain efektif query: varian CAA/URI lama memakai label
+ * marker "l0" sebelum domain asli supaya server auto mengirim
+ * downstream base32 lama, bukan raw. */
+static const char *session_effective_domain(dnstt_session *s, char *buf, size_t cap) {
+    if (!dnstt_mode_is_legacy_text(s->mode)) return s->domain;
+    if (snprintf(buf, cap, "l0.%s", s->domain) >= (int)cap) return s->domain;
+    return buf;
+}
+
+static int enet_batch_output(const uint8_t *const *pkts, const size_t *lens,
+                             size_t count, void *user);
+static void session_update_batch_budget(dnstt_session *s) {
+    if (!s || !s->ks) return;
+    size_t qname_units = dnstt_qname_max_unit_bytes(
+        s->domain, dnstt_mode_is_legacy_text(s->mode) ? 3 : 0);
+    size_t mtu_units = s->mtu > 0 ? (size_t)s->mtu + 1 : 1;
+    size_t budget = qname_units < mtu_units ? qname_units : mtu_units;
+    if (budget == 0) budget = 1;
+    dnstt_enet_set_batch_output(s->ks, enet_batch_output, budget);
+}
+
+/* Kirim beberapa paket yang sudah antre (atau poll kosong bila
+ * count=0) sebagai SATU query DNS. Satu query = satu slot
+ * in-flight, berapa pun paket di dalamnya. */
+static int session_send_packets(dnstt_session *s, const uint8_t *const *pkts,
+                                const size_t *lens, size_t count) {
+    char domain_buf[280];
+    const char *domain = session_effective_domain(s, domain_buf, sizeof domain_buf);
     char qname[DNSTT_QNAME_MAX];
-    int q = dnstt_encode_qname(&s->cid, pkt, len, s->domain, sys_rng, qname, sizeof qname);
+    int q = dnstt_encode_qname_multi(&s->cid, pkts, lens, count, domain,
+                                     sys_rng, qname, sizeof qname);
     if (q < 0) return -1;
     uint8_t wire[2048];
     pthread_mutex_lock(&s->send_mu);
-    /* Gate KCP: bila jendela sudah penuh sampai batas KCP, JANGAN
+    /* Gate ENet: bila jendela sudah penuh sampai batas ENet, JANGAN
      * kirim — return -1 tanpa mengirim dan tanpa menaikkan
      * in_flight (slot di atas batas ini cadangan datagram). Poll
      * kosong ikut kena gate yang sama. */
@@ -330,6 +357,16 @@ static int session_send_packet(dnstt_session *s, const uint8_t *pkt, size_t len)
     pthread_mutex_unlock(&s->send_mu);
     return rc;
 }
+static int session_send_packet(dnstt_session *s, const uint8_t *pkt, size_t len) {
+    if (!pkt || len == 0) return session_send_packets(s, NULL, NULL, 0);
+    const uint8_t *pkts[1] = { pkt };
+    size_t lens[1] = { len };
+    return session_send_packets(s, pkts, lens, 1);
+}
+static int enet_batch_output(const uint8_t *const *pkts, const size_t *lens,
+                             size_t count, void *user) {
+    return session_send_packets((dnstt_session *)user, pkts, lens, count);
+}
 /* ===== jalur datagram murni v2: kirim =====
  * Satu fragmen = satu query DNS bermarker "d0" (dnstt_encode_qname_dgram).
  * Hitungan in-flight + jendela loss + QTYPE + EDNS SAMA dengan
@@ -339,8 +376,10 @@ static int session_send_packet(dnstt_session *s, const uint8_t *pkt, size_t len)
  * Ring DNS id dicatat di sini (one-shot, dipakai recv_main). */
 static int send_dgram_query_locked(dnstt_session *s, const uint8_t *frag, size_t frag_len) {
     /* send_mu SUDAH terkunci. */
+    char domain_buf[280];
+    const char *domain = session_effective_domain(s, domain_buf, sizeof domain_buf);
     char qname[DNSTT_QNAME_MAX];
-    int q = dnstt_encode_qname_dgram(&s->cid, frag, frag_len, s->domain, sys_rng, qname, sizeof qname);
+    int q = dnstt_encode_qname_dgram(&s->cid, frag, frag_len, domain, sys_rng, qname, sizeof qname);
     if (q < 0) return -1;
     uint8_t wire[2048];
     uint16_t id = ++s->dns_id;
@@ -978,15 +1017,25 @@ static void *poll_main(void *arg) {
              * Bendera poll_now TIDAK dibersihkan bila terlalu
              * rapat: extra poll berikutnya hanya tertunda sampai
              * 40 ms, bukan hilang. Poll timer tetap digerbang. */
-            session_send_packet(s, NULL, 0);
+            /* Bila ada paket antre, poll ini membawa paket itu
+             * (batch) — jangan buang query untuk poll kosong. */
+            if (dnstt_enet_flush_queued(s->ks, 0) == 0)
+                session_send_packet(s, NULL, 0);
             delay = POLL_INIT_MS; next_poll = now + delay;
         } else if (!s->poll_now && (int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
             /* Poll sebelum terhubung bebas pacer: jawaban
              * handshake/VERIFY_CONNECT hanya bisa turun lewat
              * poll, menggerbangnya memperpanjang connect melewati
-             * deadline server. */
-            if (!dnstt_enet_is_connected(s->ks) || dnstt_enet_pace_poll(s->ks))
+             * deadline server. Sesudah terhubung, batch antrean
+             * memakai satu token; poll kosong hanya bila antrean
+             * kosong dan token tersedia. */
+            if (!dnstt_enet_is_connected(s->ks)) {
+                if (dnstt_enet_flush_queued(s->ks, 0) == 0)
+                    session_send_packet(s, NULL, 0);
+            } else if (dnstt_enet_flush_queued(s->ks, 1) == 0 &&
+                       dnstt_enet_pace_poll(s->ks)) {
                 session_send_packet(s, NULL, 0);
+            }
             delay = delay * 2 > POLL_MAX_MS ? POLL_MAX_MS : delay * 2;
             next_poll = dnstt_now_ms() + delay;
         } else if ((int32_t)(now - next_poll) >= 0) {
@@ -1193,6 +1242,17 @@ static void dgram_handle_app(dnstt_session *s, const uint8_t *dgram, size_t len,
     size_t budget = dnstt_dgram_max_plaintext_up(s->mtu);
     if (budget > (size_t)(DNSTT_MAX_PACKET - DNSTT_DGRAM_HDR_LEN - DNSTT_DGRAM_TAG_LEN))
         budget = (size_t)(DNSTT_MAX_PACKET - DNSTT_DGRAM_HDR_LEN - DNSTT_DGRAM_TAG_LEN);
+    /* Qname wire maks 255 oktet termasuk marker ".d0" (+ ".l0"
+     * varian lama). Unit qname = 1 + fragmen terenkripsi
+     * (plaintext + header/tag 35), jadi plaintext juga dibatasi
+     * anggaran unit qname - 36. Tanpa ini fragmen penuh domain
+     * panjang menghasilkan qname 257+ oktet yang ditolak. */
+    {
+        size_t extra = 3 + (dnstt_mode_is_legacy_text(s->mode) ? 3 : 0);
+        size_t units = dnstt_qname_max_unit_bytes(s->domain, extra);
+        size_t qbudget = units > 36 ? units - 36 : 0;
+        if (budget > qbudget) budget = qbudget;
+    }
     size_t nf = budget == 0 ? (size_t)DNSTT_DGRAM_MAX_FRAGS + 1
                             : (plen == 0 ? 1 : (plen + budget - 1) / budget);
     /* Paket jumbo (2026-12-12): fragmen yang dibutuhkan melebihi
@@ -1613,7 +1673,11 @@ int dnstt_session_relay_alive(dnstt_session *s) {
     if (!s || !s->relay_started) return 0;
     return !s->relay_dead;
 }
-void dnstt_session_set_mode(dnstt_session *s, dnstt_mode mode) { if (s) s->mode = mode; }
+void dnstt_session_set_mode(dnstt_session *s, dnstt_mode mode) {
+    if (!s) return;
+    s->mode = mode;
+    session_update_batch_budget(s);
+}
 
 int dnstt_edns_should_fallback(int edns_size, int got_valid,
                                uint32_t start_ms, uint32_t now_ms, uint32_t probe_ms) {
@@ -1663,6 +1727,7 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     sys_rng((uint8_t *)&s->dns_id, 2);
     s->ks = dnstt_enet_new(rand_u32(), mtu, 0, enet_output, s);
     if (!s->ks) { free(s); return NULL; }
+    session_update_batch_budget(s);
     s->in_flight_cap = DNSTT_MAX_IN_FLIGHT;
     s->last_send_ms = dnstt_now_ms();
     /* EDNS default 4096; fallback ke 1400 menurut probe dua

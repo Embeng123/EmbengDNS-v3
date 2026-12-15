@@ -360,20 +360,23 @@ int main(void) {
      * -mode atxt (putaran "atxt" di atas). Konsekuensi deploy: APK
      * lama yang memakai mode ATXT akan putus lawan server auto baru —
      * APK baru (mode AAAA + trial) harus disebar bersamaan. */
-    const struct { dnstt_mode srv; dnstt_mode mode; const char *name; } runs[11] = {
+    const struct { dnstt_mode srv; dnstt_mode mode; const char *name; } runs[14] = {
         { DNSTT_MODE_TXT, DNSTT_MODE_TXT, "txt" }, { DNSTT_MODE_NS, DNSTT_MODE_NS, "2/NS" },
         { DNSTT_MODE_CNAME, DNSTT_MODE_CNAME, "5/CNAME" },
         { DNSTT_MODE_ATXT, DNSTT_MODE_ATXT, "atxt" },
         { DNSTT_MODE_AUTO, DNSTT_MODE_A, "1/A via auto" },
         { DNSTT_MODE_AUTO, DNSTT_MODE_AAAA, "28/AAAA via auto" },
         { DNSTT_MODE_AUTO, DNSTT_MODE_NULL, "10/NULL via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_OPENPGPKEY, "61/OPENPGPKEY via auto" },
         { DNSTT_MODE_AUTO, DNSTT_MODE_HTTPS, "65/HTTPS via auto" },
-        { DNSTT_MODE_AUTO, DNSTT_MODE_CAA, "257/CAA via auto" },
-        { DNSTT_MODE_AUTO, DNSTT_MODE_URI, "256/URI via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_CAA, "257/CAA raw via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_CAA_B32, "257/CAA lama via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_URI, "256/URI raw via auto" },
+        { DNSTT_MODE_AUTO, DNSTT_MODE_URI_B32, "256/URI lama via auto" },
         { DNSTT_MODE_AUTO, DNSTT_MODE_SPF, "99/SPF via auto" },
     };
     int fails = 0;
-    for (int i = 0; i < 11; i++) {
+    for (int i = 0; i < 14; i++) {
         fflush(stdout);
         pid_t pid = fork();
         if (pid == 0) {
@@ -389,28 +392,34 @@ int main(void) {
      * seperti putaran mode). trial_ms 2000: handshake lewat pipa lokal
      * selesai jauh di bawah 1 detik bila tipenya lolos; tipe yang
      * dibuang gagal tepat di batas waktu. */
-    /* Urutan trial baku sesudah perapian QTYPE: TXT -> SPF -> NULL ->
-     * CAA -> URI -> DNSKEY -> HTTPS (CNAME + SVCB dibuang). Mode
-     * ingatan di luar trial (mis. CNAME lama) tetap dicoba dulu. */
-    static const dnstt_mode order_std[] = { DNSTT_MODE_TXT, DNSTT_MODE_SPF, DNSTT_MODE_NULL,
+    /* Urutan trial baku: TXT -> OPENPGPKEY -> HTTPS -> NULL ->
+     * CAA -> URI -> SPF -> DNSKEY. SPF tetap di belakang untuk
+     * operator yang hanya meloloskan SPF+CAA. Mode ingatan di
+     * luar trial (mis. CNAME lama) tetap dicoba dulu. */
+    static const dnstt_mode order_std[] = { DNSTT_MODE_TXT, DNSTT_MODE_OPENPGPKEY,
+                                            DNSTT_MODE_HTTPS, DNSTT_MODE_NULL,
                                             DNSTT_MODE_CAA, DNSTT_MODE_URI,
-                                            DNSTT_MODE_DNSKEY, DNSTT_MODE_HTTPS };
-    static const dnstt_mode order_cname_first[] = { DNSTT_MODE_CNAME, DNSTT_MODE_TXT, DNSTT_MODE_SPF,
-                                                    DNSTT_MODE_NULL, DNSTT_MODE_CAA, DNSTT_MODE_URI,
-                                                    DNSTT_MODE_DNSKEY, DNSTT_MODE_HTTPS };
+                                            DNSTT_MODE_SPF, DNSTT_MODE_DNSKEY };
+    static const dnstt_mode order_cname_first[] = { DNSTT_MODE_CNAME, DNSTT_MODE_TXT,
+                                                    DNSTT_MODE_OPENPGPKEY, DNSTT_MODE_HTTPS,
+                                                    DNSTT_MODE_NULL, DNSTT_MODE_CAA,
+                                                    DNSTT_MODE_URI, DNSTT_MODE_SPF,
+                                                    DNSTT_MODE_DNSKEY };
     static const uint16_t drop_txt[] = { 16 };
-    static const uint16_t drop_txt_spf_null[] = { 16, 99, 10 };
-    static const uint16_t drop_all[] = { 16, 99, 10, 257, 256, 48, 65 };
+    static const uint16_t drop_to_caa[] = { 16, 61, 65, 10 };
+    static const uint16_t drop_to_spf[] = { 16, 61, 65, 10, 257, 256 };
+    static const uint16_t drop_all[] = { 16, 61, 65, 10, 257, 256, 99, 48 };
     const struct {
         const uint16_t *drop; int n_drop; const dnstt_mode *order; int n_order;
         dnstt_mode expect; int expect_stopped; const char *name;
-    } trials[4] = {
-        { drop_txt, 1, order_std, 7, DNSTT_MODE_SPF, 0, "trial TXT dibuang -> SPF menang" },
-        { drop_txt_spf_null, 3, order_std, 7, DNSTT_MODE_CAA, 0, "trial TXT+SPF+NULL dibuang -> CAA menang" },
-        { drop_all, 7, order_std, 7, DNSTT_MODE_AUTO, 0, "trial semua dibuang -> gagal" },
-        { drop_txt, 1, order_cname_first, 8, DNSTT_MODE_CNAME, 0, "trial mode diingat (CNAME) dicoba dulu" },
+    } trials[5] = {
+        { drop_txt, 1, order_std, 8, DNSTT_MODE_OPENPGPKEY, 0, "trial TXT dibuang -> OPENPGPKEY menang" },
+        { drop_to_caa, 4, order_std, 8, DNSTT_MODE_CAA, 0, "trial s.d. NULL dibuang -> CAA menang" },
+        { drop_to_spf, 6, order_std, 8, DNSTT_MODE_SPF, 0, "trial s.d. URI dibuang -> SPF menang" },
+        { drop_all, 8, order_std, 8, DNSTT_MODE_AUTO, 0, "trial semua dibuang -> gagal" },
+        { drop_txt, 1, order_cname_first, 9, DNSTT_MODE_CNAME, 0, "trial mode diingat (CNAME) dicoba dulu" },
     };
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         fflush(stdout);
         pid_t pid = fork();
         if (pid == 0) {
