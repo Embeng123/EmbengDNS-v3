@@ -235,21 +235,51 @@
         android:orientation="vertical"
         android:padding="12dp">
 
-        <!-- Baris alat log tetap: ikon saja, ukuran sedang. -->
+        <!-- Baris alat log di UI utama: saklar matikan/nyalakan log
+             (pindah dari Pengaturan), salin, hapus. -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="end|center_vertical"
+            android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <ImageButton
-                android:id="@+id/btnLogToggle"
-                android:layout_width="44dp"
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Log"
+                android:textColor="@color/embeng_text_primary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/swLog"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:checked="true"
+                android:contentDescription="Tulis log" />
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="lengkap"
+                android:textColor="@color/embeng_text_muted"
+                android:textSize="13sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCopyLog"
+                android:layout_width="wrap_content"
                 android:layout_height="44dp"
-                android:background="@drawable/bg_icon_button"
-                android:contentDescription="Jeda log"
-                android:padding="10dp"
-                android:src="@drawable/ic_pause" />
+                android:minWidth="0dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:text="SALIN"
+                android:textColor="@color/embeng_accent"
+                android:textSize="13sp"
+                android:textStyle="bold"
+                app:backgroundTint="@color/embeng_surface_inset"
+                app:cornerRadius="22dp" />
 
             <ImageButton
                 android:id="@+id/btnClearLog"
@@ -279,12 +309,12 @@
                 android:background="@drawable/bg_log"
                 android:fontFamily="monospace"
                 android:gravity="top"
-                android:lineSpacingExtra="2dp"
+                android:lineSpacingExtra="1dp"
                 android:minHeight="120dp"
                 android:padding="12dp"
                 android:textColor="@color/embeng_text_secondary"
                 android:textIsSelectable="true"
-                android:textSize="12sp" />
+                android:textSize="11sp" />
         </ScrollView>
     </LinearLayout>
 
@@ -486,6 +516,8 @@
                 <com.google.android.material.textfield.TextInputLayout
                     android:id="@+id/layoutResolverManual"
                     style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                    app:helperText="Lengkap: udp://8.8.8.8 • tcp://8.8.8.8 • dot://nama • doh://nama/dns-query • doq://nama • doh3://nama/dns-query (port boleh ditulis, mis. doq://nama:853)"
+                    app:helperTextEnabled="true"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
@@ -500,7 +532,7 @@
                         android:id="@+id/etResolverManual"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:hint="Isi IP DNS (contoh: 8.8.8.8)"
+                        android:hint="Manual (contoh: doh://dns.example/dns-query)"
                         android:inputType="text"
                         android:minHeight="56dp"
                         android:textColor="@color/embeng_text_primary"
@@ -546,7 +578,7 @@
                         android:id="@+id/etPsk"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:hint="Kunci (PSK) (64 hex)"
+                        android:hint="Pubkey server (64 hex)"
                         android:inputType="text"
                         android:minHeight="56dp"
                         android:textColor="@color/embeng_text_primary"
@@ -924,7 +956,7 @@
                             android:id="@+id/etJendela"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="Kecepatan kirim (Pacer)"
+                            android:hint="Window"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -1350,59 +1382,6 @@
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
                         android:text="Berapa kali cek gagal berturut-turut baru menyambung ulang. Sedikit berarti cepat tanggap, banyak berarti lebih sabar. Sembilan kali bawaan."
-                        android:textColor="@color/embeng_text_muted"
-                        android:textSize="13sp" />
-                </LinearLayout>
-
-                <!-- Log: saklar sama dengan ikon jeda di layar utama. -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:background="@drawable/bg_card"
-                    android:orientation="vertical"
-                    android:padding="12dp">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:paddingStart="4dp"
-                        android:text="Log"
-                        android:textColor="@color/embeng_text_primary"
-                        android:textSize="16sp"
-                        android:textStyle="bold" />
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:gravity="center_vertical"
-                        android:minHeight="48dp"
-                        android:orientation="horizontal"
-                        android:paddingStart="4dp">
-
-                        <TextView
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="Tulis log"
-                            android:textColor="@color/embeng_text_primary"
-                            android:textSize="16sp" />
-
-                        <com.google.android.material.materialswitch.MaterialSwitch
-                            android:id="@+id/swLog"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:checked="true"
-                            android:contentDescription="Tulis log" />
-                    </LinearLayout>
-
-                    <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:paddingStart="4dp"
-                        android:paddingEnd="4dp"
-                        android:text="Catatan ringkas di layar utama. Mati berarti catatan berhenti ditulis."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
