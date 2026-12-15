@@ -603,7 +603,12 @@
         android:focusable="true"
         android:visibility="gone" />
 
-    <!-- Panel Pengaturan geser dari kanan, pisah dari Akun (kiri). -->
+    <!-- Panel Pengaturan geser dari kanan, pisah dari Akun (kiri).
+         SEMUA pengaturan terbuka terlihat (tidak ada yang dilipat):
+         panel digulir ke bawah, urutan tetap — Pilih cepat,
+         Kecepatan jalur, Decoy Query, DNS untuk aplikasi,
+         Aplikasi yang memakai VPN, Sambung ulang & cek koneksi,
+         Log, kembalikan ke bawaan, SIMPAN. -->
     <LinearLayout
         android:id="@+id/panelSettings"
         android:layout_width="312dp"
@@ -666,8 +671,8 @@
                 android:paddingEnd="16dp"
                 android:paddingBottom="20dp">
 
-                <!-- Kelompok Jalur: empat setelan jalur dalam satu
-                     kartu membulat, urutan tetap. -->
+                <!-- Pilih cepat: satu ketuk mengisi pilihan kecepatan
+                     di bawah. Tetap tekan SIMPAN di paling bawah. -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -680,7 +685,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:paddingStart="4dp"
-                        android:text="Jalur"
+                        android:text="Pilih cepat"
                         android:textColor="@color/embeng_text_primary"
                         android:textSize="16sp"
                         android:textStyle="bold" />
@@ -691,7 +696,113 @@
                         android:layout_marginTop="4dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Kecepatan dan kestabilan sambungan."
+                        android:text="Satu ketuk mengisi pilihan kecepatan di bawah. Sesudah itu tekan SIMPAN di paling bawah."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPresetHemat"
+                            android:layout_width="0dp"
+                            android:layout_height="52dp"
+                            android:layout_marginEnd="4dp"
+                            android:layout_weight="1"
+                            android:text="Hemat"
+                            android:textColor="@color/embeng_accent"
+                            android:textSize="15sp"
+                            android:textStyle="bold"
+                            app:backgroundTint="@color/embeng_surface_inset"
+                            app:cornerRadius="26dp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPresetStandar"
+                            android:layout_width="0dp"
+                            android:layout_height="52dp"
+                            android:layout_marginStart="4dp"
+                            android:layout_weight="1"
+                            android:text="Standar"
+                            android:textColor="@color/embeng_accent"
+                            android:textSize="15sp"
+                            android:textStyle="bold"
+                            app:backgroundTint="@color/embeng_surface_inset"
+                            app:cornerRadius="26dp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPresetNgebut"
+                            android:layout_width="0dp"
+                            android:layout_height="52dp"
+                            android:layout_marginEnd="4dp"
+                            android:layout_weight="1"
+                            android:text="Ngebut"
+                            android:textColor="@color/embeng_accent"
+                            android:textSize="15sp"
+                            android:textStyle="bold"
+                            app:backgroundTint="@color/embeng_surface_inset"
+                            app:cornerRadius="26dp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPresetMaksimal"
+                            android:layout_width="0dp"
+                            android:layout_height="52dp"
+                            android:layout_marginStart="4dp"
+                            android:layout_weight="1"
+                            android:text="Maksimal"
+                            android:textColor="@color/embeng_accent"
+                            android:textSize="15sp"
+                            android:textStyle="bold"
+                            app:backgroundTint="@color/embeng_surface_inset"
+                            app:cornerRadius="26dp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Hemat paling irit baterai. Standar paling aman. Ngebut dan Maksimal lebih kencang di jalur longgar, tapi lebih boros dan di jalur ketat bisa gampang putus."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <!-- Kecepatan jalur: empat setelan dalam satu kartu,
+                     semua terbuka, urutan tetap. -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_card"
+                    android:orientation="vertical"
+                    android:padding="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="4dp"
+                        android:text="Kecepatan jalur"
+                        android:textColor="@color/embeng_text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Atur sendiri kalau tidak pakai Pilih cepat. Makin ngebut makin boros baterai dan kuota."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -711,7 +822,7 @@
                             android:id="@+id/etJalur"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="UDP Socket"
+                            android:hint="Socket UDP bersamaan"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -725,9 +836,10 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Jumlah socket UDP sekaligus. Makin banyak makin ngebut, tapi lebih boros baterai dan kuota. Di jalur ketat bisa gampang putus."
+                        android:text="Berapa pintu kirim dipakai bersamaan. Makin banyak makin ngebut, tapi lebih boros. Di jalur ketat bisa gampang putus."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
+
                     <com.google.android.material.textfield.TextInputLayout
                         style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
                         android:layout_width="match_parent"
@@ -744,7 +856,7 @@
                             android:id="@+id/etModeJalur"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="Mode jalur"
+                            android:hint="Jumlah jalur bersamaan"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -758,7 +870,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Tunnel paralel. Makin agresif makin ngebut di jalur longgar, tapi lebih boros baterai dan kuota. Di jalur ketat bisa gampang putus. Standar paling aman."
+                        android:text="Berapa jalur dipakai bersamaan, seperti jalan yang dibuka sekaligus. Makin banyak makin ngebut di jalur longgar, tapi lebih boros baterai dan kuota. Di jalur ketat bisa gampang putus. Dua jalur bawaan paling aman."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -778,7 +890,7 @@
                             android:id="@+id/etEdns"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="EDNS0 Buffer"
+                            android:hint="Ukuran paket DNS (EDNS0)"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -792,7 +904,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Ukuran buffer EDNS0. Makin besar muatan sekali jalan makin banyak, bisa lebih ngebut. Bawaan paling aman karena otomatis turun kalau ditolak operator."
+                        android:text="Besar muatan sekali jalan. Makin besar bisa makin ngebut. Bawaan paling aman karena otomatis mengecil kalau ditolak operator. Pilihan kecil untuk jalur yang rewel."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -812,7 +924,7 @@
                             android:id="@+id/etJendela"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="Pacer"
+                            android:hint="Kecepatan kirim (Pacer)"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -826,7 +938,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Pacer adaptif. Makin agresif makin ngebut di jalur longgar (XL). Di jalur ketat (by.U) bisa boros dan gampang putus. Standar paling aman."
+                        android:text="Seberapa berani mengirim data sekaligus. Makin berani makin ngebut di jalur longgar. Di jalur ketat bisa boros dan gampang putus. Standar paling aman."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -856,7 +968,7 @@
                         android:layout_marginTop="4dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Query DNS tambahan biar trafik kelihatan wajar. Mati lebih hemat."
+                        android:text="Pertanyaan DNS tambahan biar trafik kelihatan wajar. Mati lebih hemat. Bawaan mati."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -884,6 +996,16 @@
                             android:textSize="16sp" />
                     </com.google.android.material.textfield.TextInputLayout>
 
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Otomatis membaca operator dari HP. Pilih sendiri kalau hasil bacanya salah."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -905,36 +1027,93 @@
                             android:id="@+id/swPendamping"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:checked="true"
+                            android:checked="false"
                             android:contentDescription="Decoy Query" />
                     </LinearLayout>
                 </LinearLayout>
 
-                <com.google.android.material.textfield.TextInputLayout
-                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                <!-- DNS untuk aplikasi: pilihan siap pakai + isi
+                     sendiri. Kolom isi sendiri hanya tampil kalau
+                     Manual dipilih. -->
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
-                    app:boxBackgroundColor="@color/embeng_surface_inset"
-                    app:boxCornerRadiusBottomEnd="20dp"
-                    app:boxCornerRadiusBottomStart="20dp"
-                    app:boxCornerRadiusTopEnd="20dp"
-                    app:boxCornerRadiusTopStart="20dp">
+                    android:background="@drawable/bg_card"
+                    android:orientation="vertical"
+                    android:padding="12dp">
 
-                    <com.google.android.material.textfield.TextInputEditText
-                        android:id="@+id/etDnsInternet"
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="4dp"
+                        android:text="DNS untuk aplikasi"
+                        android:textColor="@color/embeng_text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:hint="Fake DNS (kosong = 1.1.1.1)"
-                        android:inputType="text"
-                        android:minHeight="56dp"
-                        android:textColor="@color/embeng_text_primary"
-                        android:textColorHint="@color/embeng_text_muted"
-                        android:textSize="16sp" />
-                </com.google.android.material.textfield.TextInputLayout>
+                        android:layout_marginTop="4dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Alamat DNS yang dipakai aplikasi selama VPN jalan (Fake DNS). Kalau aplikasi tidak bisa membuka situs padahal terhubung, coba ganti ini."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
 
-                <!-- Whitelist aplikasi: hemat bandwidth tunnel, hanya
-                     aplikasi dipilih yang masuk VPN. -->
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        app:boxBackgroundColor="@color/embeng_surface_inset"
+                        app:boxCornerRadiusBottomEnd="20dp"
+                        app:boxCornerRadiusBottomStart="20dp"
+                        app:boxCornerRadiusTopEnd="20dp"
+                        app:boxCornerRadiusTopStart="20dp"
+                        app:endIconTint="@color/embeng_accent">
+
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
+                            android:id="@+id/etDnsInternetMode"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:hint="Pilihan DNS"
+                            android:inputType="none"
+                            android:minHeight="56dp"
+                            android:textColor="@color/embeng_text_primary"
+                            android:textColorHint="@color/embeng_text_muted"
+                            android:textSize="16sp" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/layoutDnsInternetManual"
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:visibility="gone"
+                        app:boxBackgroundColor="@color/embeng_surface_inset"
+                        app:boxCornerRadiusBottomEnd="20dp"
+                        app:boxCornerRadiusBottomStart="20dp"
+                        app:boxCornerRadiusTopEnd="20dp"
+                        app:boxCornerRadiusTopStart="20dp">
+
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/etDnsInternet"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:hint="Isi IP DNS (contoh: 1.1.1.1)"
+                            android:inputType="text"
+                            android:minHeight="56dp"
+                            android:textColor="@color/embeng_text_primary"
+                            android:textColorHint="@color/embeng_text_muted"
+                            android:textSize="16sp" />
+                    </com.google.android.material.textfield.TextInputLayout>
+                </LinearLayout>
+
+                <!-- Aplikasi yang memakai VPN: semua, hanya dipilih,
+                     atau semua kecuali dipilih. Hemat bandwidth. -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -958,7 +1137,7 @@
                         android:layout_marginTop="4dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Hanya aplikasi dipilih yang lewat tunnel, aplikasi lain internet biasa. Lebih hemat bandwidth. Berlaku saat sambung berikutnya."
+                        android:text="Pilih aplikasi mana saja yang lewat VPN. Aplikasi di luar VPN internet biasa, lebih hemat. Berlaku saat sambung berikutnya."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -1009,6 +1188,247 @@
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
+
+                <!-- Sambung ulang & cek koneksi: semua terbuka. -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_card"
+                    android:orientation="vertical"
+                    android:padding="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="4dp"
+                        android:text="Sambung ulang &amp; cek koneksi"
+                        android:textColor="@color/embeng_text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Kalau internet macet, aplikasi menyambung ulang sendiri sampai kamu menekan PUTUSKAN."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:gravity="center_vertical"
+                        android:minHeight="48dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="4dp">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Sambung ulang otomatis"
+                            android:textColor="@color/embeng_text_primary"
+                            android:textSize="16sp" />
+
+                        <com.google.android.material.materialswitch.MaterialSwitch
+                            android:id="@+id/swAutoReconnect"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:checked="true"
+                            android:contentDescription="Sambung ulang otomatis" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Mati berarti internet macet tidak disambung ulang dari cek ping. Bawaan nyala, paling aman."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        app:boxBackgroundColor="@color/embeng_surface_inset"
+                        app:boxCornerRadiusBottomEnd="20dp"
+                        app:boxCornerRadiusBottomStart="20dp"
+                        app:boxCornerRadiusTopEnd="20dp"
+                        app:boxCornerRadiusTopStart="20dp"
+                        app:endIconTint="@color/embeng_accent">
+
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
+                            android:id="@+id/etReconnectSpeed"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:hint="Jeda sebelum sambung ulang"
+                            android:inputType="none"
+                            android:minHeight="56dp"
+                            android:textColor="@color/embeng_text_primary"
+                            android:textColorHint="@color/embeng_text_muted"
+                            android:textSize="16sp" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Cepat lebih sigap pulih. Santai lebih irit baterai dan kuota saat jalur sedang jelek. Standar bawaan."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        app:boxBackgroundColor="@color/embeng_surface_inset"
+                        app:boxCornerRadiusBottomEnd="20dp"
+                        app:boxCornerRadiusBottomStart="20dp"
+                        app:boxCornerRadiusTopEnd="20dp"
+                        app:boxCornerRadiusTopStart="20dp"
+                        app:endIconTint="@color/embeng_accent">
+
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
+                            android:id="@+id/etPingInterval"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:hint="Cek ping tiap"
+                            android:inputType="none"
+                            android:minHeight="56dp"
+                            android:textColor="@color/embeng_text_primary"
+                            android:textColorHint="@color/embeng_text_muted"
+                            android:textSize="16sp" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Seberapa sering koneksi dicek. Makin sering makin cepat ketahuan macet, tapi sedikit lebih boros. Sepuluh detik bawaan."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        app:boxBackgroundColor="@color/embeng_surface_inset"
+                        app:boxCornerRadiusBottomEnd="20dp"
+                        app:boxCornerRadiusBottomStart="20dp"
+                        app:boxCornerRadiusTopEnd="20dp"
+                        app:boxCornerRadiusTopStart="20dp"
+                        app:endIconTint="@color/embeng_accent">
+
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
+                            android:id="@+id/etPingFailLimit"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:hint="Batas cek gagal sebelum sambung ulang"
+                            android:inputType="none"
+                            android:minHeight="56dp"
+                            android:textColor="@color/embeng_text_primary"
+                            android:textColorHint="@color/embeng_text_muted"
+                            android:textSize="16sp" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Berapa kali cek gagal berturut-turut baru menyambung ulang. Sedikit berarti cepat tanggap, banyak berarti lebih sabar. Sembilan kali bawaan."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <!-- Log: saklar sama dengan ikon jeda di layar utama. -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@drawable/bg_card"
+                    android:orientation="vertical"
+                    android:padding="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="4dp"
+                        android:text="Log"
+                        android:textColor="@color/embeng_text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:gravity="center_vertical"
+                        android:minHeight="48dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="4dp">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Tulis log"
+                            android:textColor="@color/embeng_text_primary"
+                            android:textSize="16sp" />
+
+                        <com.google.android.material.materialswitch.MaterialSwitch
+                            android:id="@+id/swLog"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:checked="true"
+                            android:contentDescription="Tulis log" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:paddingStart="4dp"
+                        android:paddingEnd="4dp"
+                        android:text="Catatan ringkas di layar utama. Mati berarti catatan berhenti ditulis."
+                        android:textColor="@color/embeng_text_muted"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnResetSettings"
+                    android:layout_width="match_parent"
+                    android:layout_height="56dp"
+                    android:layout_marginTop="16dp"
+                    android:text="KEMBALIKAN KE BAWAAN"
+                    android:textColor="@color/embeng_accent"
+                    android:textSize="15sp"
+                    android:textStyle="bold"
+                    app:backgroundTint="@color/embeng_surface_inset"
+                    app:cornerRadius="28dp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp"
+                    android:gravity="center"
+                    android:text="Mengembalikan semua pilihan di panel ini ke bawaan. Akun dan daftar aplikasi tidak dihapus. Sesudah itu tekan SIMPAN."
+                    android:textColor="@color/embeng_text_muted"
+                    android:textSize="13sp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnSaveSettings"
