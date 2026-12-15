@@ -65,6 +65,7 @@ test: $(SRC) src/dnstt_decoy.c tests/test_main.c tests/test_decoy.c libnoise.a
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_decoy src/base32.c src/dnstt_dns.c src/dnstt_decoy.c tests/test_decoy.c -lpthread && /tmp/test_decoy
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_slowdns_c src/base32.c src/dnstt_dns.c tests/test_main.c && /tmp/test_slowdns_c
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_pacer src/pacer.c tests/test_pacer.c && /tmp/test_pacer
+	$(CC) $(CFLAGS) $(INC) -o /tmp/test_settings $(SRC) tests/test_settings.c libnoise.a -lpthread && /tmp/test_settings
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_enet $(SRC) tests/test_enet.c libnoise.a -lpthread && /tmp/test_enet
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_psk src/dnstt_psk.c tests/test_psk.c libnoise.a -lpthread && /tmp/test_psk
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_e2e $(SRC) tests/test_e2e.c libnoise.a -lpthread && /tmp/test_e2e
