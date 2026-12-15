@@ -907,6 +907,80 @@ static void test_mx_srv_traps(void) {
     }
 }
 
+/* Jebakan NAPTR (QTYPE 35) vs bentuk ringan v3 (1082B @1400):
+ * LOLOS: order=nomor potong (anti-acak/dedup), preference=2 byte
+ * data numerik, tiga character-string <=255 byte, replacement
+ * root 0x00 tanpa kompresi.
+ * GAGAL (tercatat, belum diperbaiki): flags/service/regexp berisi
+ * byte mentah stream termasuk kontrol 0x00-0x1f — bukan teks aman
+ * dan flags bukan nilai terminal sah (S/U/A/kosong). Resolver
+ * berparser terstruktur (8.8.8.8) bisa SERVFAIL/membuang jawaban
+ * multi-record seperti ini, walau query NAPTR kecil lolos relay
+ * (CekDNS by.U). Perbaikan = encode teks aman (base32) di string,
+ * kapasitas turun dari 767 byte/RR — keputusan desain, bukan
+ * tambalan diam-diam, karena mengubah wire + kapasitas. */
+static void test_naptr_traps(void) {
+    printf("Jebakan NAPTR (order/preference/string/replacement):\n");
+    static uint8_t payload[4096], w[16384], w2[16384], out[8192];
+    /* payload nol identik 2000 byte: order membedakan RR */
+    memset(payload, 0, 2000);
+    dnstt_query_info qi; traps_qi(&qi, DNSTT_MODE_NAPTR);
+    int wl = dnstt_server_build_response(&qi, DNSTT_MODE_NAPTR, payload,
+                                         2000, w, sizeof w);
+    int an = wl > 0 ? (w[6] << 8) | w[7] : 0;
+    size_t rr_off[64], rr_len[64]; int nrr = 0;
+    int order_ok = 1, distinct = 1, strings_ok = 1, repl_ok = 1;
+    int control_bytes = 0, flags_terminal = 1;
+    size_t p = 12 + qi.question_len;
+    for (int i = 0; i < an; i++) {
+        size_t rdlen = ((size_t)w[p + 10] << 8) | w[p + 11];
+        size_t rd = p + 12, end = rd + rdlen;
+        int order = (w[rd] << 8) | w[rd + 1];
+        if (order != i) order_ok = 0;
+        size_t q = rd + 4;
+        for (int si = 0; si < 3; si++) {
+            if (q >= end) { strings_ok = 0; break; }
+            size_t sl = w[q++];
+            if (sl > 255 || q + sl > end) strings_ok = 0;
+            for (size_t k = 0; k < sl && q + k < end; k++)
+                if (w[q + k] < 0x20 || w[q + k] == 0x7f) control_bytes = 1;
+            if (si == 0 && !(sl == 0 ||
+                (sl == 1 && (w[q] == 'S' || w[q] == 'U' || w[q] == 'A'))))
+                flags_terminal = 0;
+            q += sl;
+        }
+        /* replacement: tepat root 0x00, tanpa pointer kompresi */
+        if (q + 1 != end || w[q] != 0) repl_ok = 0;
+        if (nrr < 64) { rr_off[nrr] = p; rr_len[nrr] = 12 + rdlen; nrr++; }
+        p = end;
+    }
+    for (int i = 0; i < nrr; i++)
+        for (int j = i + 1; j < nrr; j++)
+            if (rr_len[i] == rr_len[j] &&
+                memcmp(w + rr_off[i], w + rr_off[j], rr_len[i]) == 0)
+                distinct = 0;
+    memcpy(w2, w, 12 + qi.question_len);
+    size_t o2 = 12 + qi.question_len;
+    for (int i = 0; i < nrr; i++) {
+        memcpy(w2 + o2, w + rr_off[nrr - 1 - i], rr_len[nrr - 1 - i]);
+        o2 += rr_len[nrr - 1 - i];
+    }
+    memcpy(w2 + o2, w + p, 11); o2 += 11;
+    int ol = dnstt_extract_downstream(w2, o2, "ns2.embeng.biz.id",
+                                      DNSTT_MODE_NAPTR, out, sizeof out);
+    CHECK(wl > 0 && order_ok && distinct && strings_ok && repl_ok &&
+          ol >= 2000 && memcmp(out, payload, 2000) == 0,
+          "NAPTR order=nomor potong, string <=255, replacement root tanpa kompresi, acak terdekode");
+    /* Karakterisasi kegagalan yang diketahui: byte kontrol mentah
+     * di flags/service/regexp + flags bukan terminal sah. Bila
+     * encoder nanti diganti teks aman, tes ini harus dibalik. */
+    CHECK(control_bytes && !flags_terminal,
+          "NAPTR flags/service/regexp byte mentah ber-kontrol (GAGAL teks aman, tercatat)");
+    /* kapasitas bentuk ringan saat ini tetap > AAAA */
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1400) == 1082,
+          "NAPTR kapasitas bentuk ringan 1082B @1400 (harga byte mentah)");
+}
+
 int main(void) {
     test_a_mode();
     test_aaaa_mode();
@@ -930,6 +1004,7 @@ int main(void) {
     test_mx_srv_wire_strict();
     test_mx_srv_decoder_malformed();
     test_mx_srv_traps();
+    test_naptr_traps();
     printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
     return failures != 0;
 }
