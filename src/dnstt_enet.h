@@ -85,6 +85,8 @@ double dnstt_enet_pace_qps(dnstt_enet_session *s);
 double dnstt_enet_pace_rtt_ewma(dnstt_enet_session *s);
 /* Lapor hasil query: rtt_ms >=0 dibalas, -1 hilang. */
 void dnstt_enet_pace_result(dnstt_enet_session *s, int rtt_ms);
+/* Resolver membalas REFUSED (rate-limiter): potong QPS + cooldown. */
+void dnstt_enet_pace_refused(dnstt_enet_session *s);
 uint32_t dnstt_now_ms(void);
 /* MTU wire dari domain (anggaran qname), sama rumus KCP dulu. */
 int dnstt_enet_mtu_for_domain(const char *domain);

@@ -10,7 +10,7 @@ void pacer_init(embeng_pacer *p, double qps_awal, double qps_min,
     p->qps_max = qps_max;
     p->qps = clampd(qps_awal, qps_min, qps_max);
     p->burst = burst;
-    p->tokens = burst;
+    p->tokens = 1.0; /* slow-start: bukan burst penuh di t=0 (micro-burst CGNAT) */
     p->last_ms = now_ms;
     p->rtt_ewma_ms = 0;
     p->rtt_min_ms = 0;
@@ -18,11 +18,14 @@ void pacer_init(embeng_pacer *p, double qps_awal, double qps_min,
     p->results = 0;
     p->lost = 0;
     p->last_adj_ms = now_ms;
+    p->consec_lost = 0;
+    p->cooldown_until_ms = 0;
     p->learned_max = 0;
     p->learned_until_ms = 0;
 }
 
 static void refill(embeng_pacer *p, uint64_t now_ms) {
+    if (now_ms < p->cooldown_until_ms) { p->last_ms = now_ms; return; }
     if (now_ms <= p->last_ms) return;
     double dt = (double)(now_ms - p->last_ms) / 1000.0;
     p->tokens = clampd(p->tokens + p->qps * dt, 0, p->burst);
@@ -52,6 +55,28 @@ uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms) {
     return (uint32_t)(need * 1000.0) + 1;
 }
 
+/* Policer CGNAT/resolver terdeteksi: mundur tegas x0,6, kosongkan
+ * token, cooldown 250 ms (refill berhenti), plafon belajar 70%
+ * laju pemicu selama 30 dtk. Sekali per cooldown supaya batch
+ * kedaluwarsa tidak memotong berulang. */
+static void pacer_policer_cut(embeng_pacer *p, uint64_t now_ms) {
+    if (now_ms < p->cooldown_until_ms) return;
+    if (p->qps > 60) {
+        p->learned_max = p->qps * 0.70;
+        p->learned_until_ms = now_ms + 30000;
+    }
+    p->qps = clampd(p->qps * 0.60, p->qps_min, p->qps_max);
+    p->tokens = 0;
+    p->cooldown_until_ms = now_ms + 250;
+    p->last_ms = now_ms;
+    p->last_adj_ms = now_ms;
+    p->consec_lost = 0;
+}
+void pacer_on_refused(embeng_pacer *p, uint64_t now_ms) {
+    p->results++;
+    p->lost++;
+    pacer_policer_cut(p, now_ms);
+}
 void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
     p->results++;
     if (rtt_ms >= 0) {
@@ -63,6 +88,12 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
     } else {
         p->lost++;
     }
+    /* Deteksi policer: 1 timeout tunggal = loss radio biasa (AIMD
+     * jendela yang menangani, tanpa potong drastis); 3 timeout
+     * beruntun tanpa satu pun balasan = rate-limiter CGNAT/
+     * resolver, potong seketika + cooldown. */
+    if (rtt_ms >= 0) p->consec_lost = 0;
+    else if (++p->consec_lost >= 3) pacer_policer_cut(p, now_ms);
 
     /* Sesuaikan paling cepat tiap 500 ms dan sesudah >= 8 hasil.
      * Penyebut loss = hasil terlapor (sukses+hilang), BUKAN token
@@ -184,6 +215,11 @@ void pacer_shared_on_result(embeng_pacer_shared *sp, int rtt_ms,
                             uint64_t now_ms) {
     pthread_mutex_lock(&sp->mu);
     if (sp->initialized) pacer_on_result(&sp->pacer, rtt_ms, now_ms);
+    pthread_mutex_unlock(&sp->mu);
+}
+void pacer_shared_on_refused(embeng_pacer_shared *sp, uint64_t now_ms) {
+    pthread_mutex_lock(&sp->mu);
+    if (sp->initialized) pacer_on_refused(&sp->pacer, now_ms);
     pthread_mutex_unlock(&sp->mu);
 }
 double pacer_shared_qps(embeng_pacer_shared *sp) {

@@ -282,6 +282,10 @@ void dnstt_enet_pace_result(dnstt_enet_session *s, int rtt_ms) {
     pacer_on_result(&s->pacer, rtt_ms, dnstt_now_ms());
     pthread_mutex_unlock(&s->pace_mu);
 }
+void dnstt_enet_pace_refused(dnstt_enet_session *s) {
+    if (!s || s->is_server) return;
+    pacer_shared_on_refused(&g_client_pacer, dnstt_now_ms());
+}
 void dnstt_enet_set_response_budget(dnstt_enet_session *s, int bytes) {
     if (!s || bytes <= 0) return;
     pthread_mutex_lock(&s->pace_mu);
@@ -421,7 +425,25 @@ static void *svc_main(void *arg) {
                 pthread_mutex_lock(&s->enet_mu);
                 s->peer = ev.peer;
                 enet_peer_ping_interval(ev.peer, 5000);
-                enet_peer_timeout(ev.peer, 64, 10000, 60000);
+                /* Estimasi RTT awal jalur DNS seluler (~800 ms di
+                 * by.U), bukan bawaan ENet 500 ms: RTO awal
+                 * 1000+4x250=2000 ms mencegah badai retransmit
+                 * duplikat sebelum sampel RTT pertama masuk. */
+                if (ev.peer->roundTripTime < 1000) {
+                    ev.peer->roundTripTime = 1000;
+                    ev.peer->roundTripTimeVariance = 250;
+                    /* ACK pertama menetapkan RTT = sampel asli
+                     * (jalur handle_acknowledge lastReceiveTime==0),
+                     * bukan merangkak /8 dari 1000 sambil variance
+                     * meledak — itu membuat RTO raksasa dan e2e
+                     * lokal retransmit ratusan kali. */
+                    ev.peer->lastReceiveTime = 0;
+                }
+                /* Dead-peer: min 8 dtk, maks 45 dtk (panduan
+                 * 5-8/30-45 dtk) — RTT by.U 0,8-1,4 dtk tidak
+                 * boleh memicu putus palsu, peer mati tetap
+                 * terdeteksi <1 menit. */
+                enet_peer_timeout(ev.peer, 32, 8000, 45000);
                 /* Throttle bawaan ENet dimatikan: pacer kita yang
                  * mengatur laju, throttle ganda bikin window ciut. */
                 enet_peer_throttle_configure(ev.peer, 60000, 32, 0);
@@ -521,7 +543,17 @@ static void *svc_main(void *arg) {
                     double rtt_s = (rtt > 250 ? rtt : 250) / 1000.0;
                     double win = qps * bytes_per_query * rtt_s;
                     if (win < 4096) win = 4096;
-                    if (win > 262144) win = 262144;
+                    /* Cap asimetris (koreksi Daniel): downstream
+                     * server 96 KB, upstream client 24 KB. Cap
+                     * 4-8 KB mencekik di RTT 0,8-1,4 dtk
+                     * (~5,7 KB/dtk); 256 KB lama menumpuk
+                     * retransmit. Bandwidth limit ini yang
+                     * mengikat windowSize ENet (window =
+                     * bandwidth/64, dihitung ulang tiap ACK/
+                     * bandwidth-limit), jadi growth dinamis
+                     * ikut terikat cap ini. */
+                    double win_max = s->is_server ? 98304 : 24576;
+                    if (win > win_max) win = win_max;
                     /* Cap window relatif MTU: window raksasa di
                      * MTU kecil (A/AAAA MTU 80) membuat handshake
                      * macet di tes e2e (ACK upstream tidak sanggup
@@ -577,10 +609,12 @@ dnstt_enet_session *dnstt_enet_new(uint32_t conv, int mtu, int is_server,
     if (is_server)
         pacer_init(&s->pacer, 240, 40, 1920, 64, dnstt_now_ms());
     else
-        /* Awal agregat 40 QPS + burst 6 untuk SEMUA tunnel
-         * (pacer bersama): mulai sopan supaya tidak memicu
-         * throttling resolver, ramp bersih AIMD yang menaikkan
-         * cepat bila jalur sanggup. */
+        /* Awal agregat 20 QPS + burst 6 untuk SEMUA tunnel
+         * (pacer bersama). Panduan slow-start 8-10 QPS diuji
+         * 12/10/3: e2e lokal tidak selesai satu mode dalam
+         * 60 dtk (ramp AIMD butuh hasil, hasil butuh token).
+         * Micro-burst di t=0 tetap dicegah token awal 1 di
+         * pacer_init; lantai 20 anti kelaparan handshake. */
         pacer_shared_init(&g_client_pacer, 20, 20,
                           client_pace_ceiling(), 6, dnstt_now_ms());
     ENetAddress addr;
