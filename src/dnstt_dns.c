@@ -823,7 +823,8 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
     /* MX/SRV bentuk ringan: kumpulkan dulu (urutan RRset boleh
      * diacak resolver; preference/priority = nomor potong). */
     struct mx_rec { int seq; uint8_t hdr[4]; uint8_t labels[512]; int old;
-                    uint8_t naptr_data[765]; size_t naptr_len; };
+                    uint8_t naptr_data[765]; size_t naptr_len;
+                    int naptr_new; };
     struct mx_rec mx_recs[64];
     int n_mx = 0;
     size_t o = 12, total = 0;
@@ -872,10 +873,13 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
             } else if (mode == DNSTT_MODE_URI || mode == DNSTT_MODE_URI_B32) {
                 if (extract_uri_rr(wire, rd, rdlen, out, out_cap, &total) < 0) return -1;
             } else if (mode == DNSTT_MODE_NAPTR) {
-                /* Bentuk ringan: order=nomor, preference=2 byte data,
-                 * flags/service/regexp = character-string mentah,
-                 * replacement=root. Bentuk lama: 3 string kosong +
-                 * nama bersuffix (ditangani jalur old di bawah). */
+                /* Bentuk bersih: order=nomor, preference=2 byte
+                 * data, FLAGS="U", SERVICES=base32,
+                 * REGEXP="!^.*$!<base32>!", replacement=root.
+                 * Dual-accept: FLAGS="P" (payload SERVICES,
+                 * REGEXP kosong) dan bentuk lama byte mentah di
+                 * tiga string; bentuk lebih lama lagi: 3 string
+                 * kosong + nama bersuffix (jalur old di bawah). */
                 if (rdlen < 7 || n_mx >= 64) return -1;
                 struct mx_rec *mr = &mx_recs[n_mx];
                 mr->seq = (wire[rd] << 8) | wire[rd + 1];
@@ -885,19 +889,48 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                 int empty_strs = 1;
                 mr->labels[0] = 0; /* penanda: data di naptr_data */
                 mr->naptr_len = 0;
+                mr->naptr_new = 0;
+                const uint8_t *strs[3]; size_t slens[3];
                 for (int si = 0; si < 3; si++) {
                     if (q >= end) return -1;
                     size_t sl = wire[q++];
                     if (q + sl > end) return -1;
                     if (sl) empty_strs = 0;
-                    if (mr->naptr_len + sl > sizeof mr->naptr_data) return -1;
-                    memcpy(mr->naptr_data + mr->naptr_len, wire + q, sl);
-                    mr->naptr_len += sl;
+                    strs[si] = wire + q; slens[si] = sl;
                     q += sl;
+                }
+                if (slens[0] == 1 && strs[0][0] == 'U' &&
+                    slens[2] >= 7 &&
+                    memcmp(strs[2], "!^.*$!", 6) == 0 &&
+                    strs[2][slens[2] - 1] == '!') {
+                    mr->naptr_new = 1;
+                    memcpy(mr->naptr_data, strs[1], slens[1]);
+                    mr->naptr_len = slens[1];
+                    memcpy(mr->naptr_data + mr->naptr_len, strs[2] + 6,
+                           slens[2] - 7);
+                    mr->naptr_len += slens[2] - 7;
+                } else if (slens[0] == 1 && strs[0][0] == 'P' &&
+                           slens[2] == 0) {
+                    mr->naptr_new = 1;
+                    memcpy(mr->naptr_data, strs[1], slens[1]);
+                    mr->naptr_len = slens[1];
+                } else {
+                    for (int si = 0; si < 3; si++) {
+                        if (mr->naptr_len + slens[si] >
+                            sizeof mr->naptr_data) return -1;
+                        memcpy(mr->naptr_data + mr->naptr_len, strs[si],
+                               slens[si]);
+                        mr->naptr_len += slens[si];
+                    }
                 }
                 size_t cons = 0;
                 uint8_t labels[512];
                 if (read_name(wire, len, q, labels, sizeof labels, &cons) < 0) return -1;
+                /* REPLACEMENT harus berakhir tepat di rd+rdlen:
+                 * ekor 00 hilang / byte sisa = FORMERR, buang.
+                 * Kursor RR berikutnya tetap rd+rdlen, bukan
+                 * posisi parser field. */
+                if (q + cons != end) return -1;
                 mr->old = empty_strs && labels[0] != 0;
                 if (mr->old) memcpy(mr->labels, labels, sizeof mr->labels);
                 n_mx++;
@@ -905,7 +938,7 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                        mode == DNSTT_MODE_PTR) {
                 size_t hdr_len = mode == DNSTT_MODE_MX ? 2 :
                                  mode == DNSTT_MODE_SRV ? 6 : 0;
-                if (rdlen < hdr_len || n_mx >= 64) return -1;
+                if (rdlen < hdr_len + 1 || n_mx >= 64) return -1;
                 struct mx_rec *mr = &mx_recs[n_mx];
                 mr->seq = (wire[rd] << 8) | wire[rd + 1];
                 memset(mr->hdr, 0, 4);
@@ -913,6 +946,11 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                 size_t cons = 0;
                 if (read_name(wire, len, rd + hdr_len, mr->labels,
                               sizeof mr->labels, &cons) < 0) return -1;
+                /* Nama harus mengisi tepat sisa RDATA (pointer
+                 * kompresi terhitung 2 byte di stream utama);
+                 * ekor hilang/sisa = FORMERR. Kursor berikutnya
+                 * dijangkar rd+rdlen di akhir loop. */
+                if (cons != rdlen - hdr_len) return -1;
                 /* Bentuk lama: nama berakhiran suffix domain.
                  * Bentuk ringan: label base32 saja + root. */
                 mr->old = 0;
@@ -1011,8 +1049,15 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                 if (seq == max_seq && mr->naptr_len == 0 &&
                     mr->hdr[1] == 0 && mr->hdr[0] == 0) take = 0;
                 memcpy(out + total, mr->hdr, take); total += take;
-                memcpy(out + total, mr->naptr_data, mr->naptr_len);
-                total += mr->naptr_len;
+                if (mr->naptr_new) {
+                    /* char base32 SERVICES+REGEXP (case bebas) */
+                    if (append_b32_text((const char *)mr->naptr_data,
+                                        mr->naptr_len, out, out_cap,
+                                        &total) < 0) return -1;
+                } else {
+                    memcpy(out + total, mr->naptr_data, mr->naptr_len);
+                    total += mr->naptr_len;
+                }
                 continue;
             }
             if (mode == DNSTT_MODE_SRV && !(empty_name && seq == max_seq &&
@@ -1056,6 +1101,7 @@ static int skip_name(const uint8_t *w, size_t len, size_t *o) {
         uint8_t l = w[*o];
         if (l == 0) { (*o)++; return 0; }
         if ((l & 0xC0) == 0xC0) { *o += 2; return *o <= len ? 0 : -1; }
+        if (l & 0xC0) return -1; /* bit label reserved 01/10 */
         *o += 1 + l;
     }
 }
@@ -1299,7 +1345,7 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
     else if (mode == DNSTT_MODE_MX) ancount = plen == 0 ? 1 : (int)((plen + 155) / 156);
     else if (mode == DNSTT_MODE_SRV) ancount = plen == 0 ? 1 : (int)((plen + 159) / 160);
     else if (mode == DNSTT_MODE_PTR) ancount = plen == 0 ? 1 : (int)((plen + 154) / 155);
-    else if (mode == DNSTT_MODE_NAPTR) ancount = plen == 0 ? 1 : (int)((plen + 766) / 767);
+    else if (mode == DNSTT_MODE_NAPTR) ancount = plen == 0 ? 1 : (int)((plen + 315) / 316);
     else if (mode == DNSTT_MODE_CAA_B32 || mode == DNSTT_MODE_URI_B32)
         ancount = plen == 0 ? 1 : (int)((plen + TEXT_CHUNK_BYTES - 1) / TEXT_CHUNK_BYTES);
     else if (is_generic) {
@@ -1408,29 +1454,39 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, (size_t)rl) < 0) return -1;
         }
     } else if (mode == DNSTT_MODE_NAPTR) {
-        /* Bentuk paling ringan NAPTR: order=nomor potong,
-         * preference=2 byte data, flags/service/regexp tiga
-         * character-string mentah (maks 255 byte masing-masing,
-         * oktet buram menurut RFC), replacement=root.
-         * 767 byte data/RR, biaya wire 785. Risiko: resolver
-         * yang membersihkan byte non-cetak di string NAPTR —
-         * trial akan gagal handshake dan lanjut ke MX/SRV.
-         * Decoder menerima bentuk lama (string kosong + nama). */
-        int recs = plen == 0 ? 1 : (int)((plen + 766) / 767);
+        /* Bentuk bersih NAPTR (2026-12-16): order=nomor potong,
+         * preference=2 byte data, FLAGS="U", SERVICES=base32
+         * (<=255 char), REGEXP="!^.*$!<base32>!" (substitusi
+         * RFC 3403 sah; base32 a-z2-7 tidak mengandung '!', '+',
+         * '/', '=' atau byte kontrol), REPLACEMENT=root.
+         * Bentuk lama byte mentah di tiga string (767 byte/RR)
+         * diduga dibuang parser terstruktur 8.8.8.8 — lapangan
+         * by.U cuma AAAA yang konek. Harga kebersihan: 316 byte
+         * data/RR (2 preference + 503 char base32), tetap di
+         * atas AAAA. Decoder dual-accept bentuk lama mentah dan
+         * bentuk FLAGS="P" (payload di SERVICES, REGEXP kosong). */
+        int recs = plen == 0 ? 1 : (int)((plen + 315) / 316);
         for (int n = 0; n < recs; n++) {
-            uint8_t rdata[800]; size_t r = 0;
-            size_t st = (size_t)n * 767;
-            size_t cl = plen > st ? (plen - st > 767 ? 767 : plen - st) : 0;
+            uint8_t rdata[560]; size_t r = 0;
+            size_t st = (size_t)n * 316;
+            size_t cl = plen > st ? (plen - st > 316 ? 316 : plen - st) : 0;
             const uint8_t *data = payload + st;
             rdata[r++] = (uint8_t)(n >> 8); rdata[r++] = (uint8_t)n;
             rdata[r++] = cl > 0 ? data[0] : 0;
             rdata[r++] = cl > 1 ? data[1] : 0;
-            size_t off = cl > 2 ? 2 : cl;
-            for (int si = 0; si < 3; si++) {
-                size_t c = cl - off > 255 ? 255 : cl - off;
-                rdata[r++] = (uint8_t)c;
-                memcpy(rdata + r, data + off, c); r += c; off += c;
-            }
+            char enc2[512];
+            int el = cl > 2 ? base32_encode(data + 2, cl - 2, enc2,
+                                            sizeof enc2) : 0;
+            if (el < 0) return -1;
+            size_t svc = (size_t)el > 255 ? 255 : (size_t)el;
+            rdata[r++] = 1; rdata[r++] = 'U';       /* FLAGS */
+            rdata[r++] = (uint8_t)svc;              /* SERVICES */
+            memcpy(rdata + r, enc2, svc); r += svc;
+            size_t rest = (size_t)el - svc;
+            rdata[r++] = (uint8_t)(rest + 7);       /* REGEXP */
+            memcpy(rdata + r, "!^.*$!", 6); r += 6;
+            memcpy(rdata + r, enc2 + svc, rest); r += rest;
+            rdata[r++] = '!';
             rdata[r++] = 0; /* replacement root */
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, r) < 0) return -1;
         }
@@ -1484,6 +1540,19 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
                 size_t c = (size_t)el - i > 63 ? 63 : (size_t)el - i;
                 rdata[r++] = (uint8_t)c;
                 memcpy(rdata + r, enc2 + i, c); r += c; i += c;
+            }
+            if (mode == DNSTT_MODE_SRV && el == 0 && cl == 0 &&
+                plen > st) {
+                /* Potongan terakhir 1-4 byte: semua data di
+                 * weight+port, nama kosong. Target root telanjang
+                 * (".") menurut RFC 2782 berarti layanan TIDAK
+                 * tersedia — resolver ketat bisa membuangnya.
+                 * Label dummy 1 char "a" (nilai base32 0, 5 bit,
+                 * terdekode 0 byte di decoder lama maupun baru)
+                 * membuat target sah tanpa mengubah data.
+                 * Respons kosong (plen=0) tetap root: tidak
+                 * membawa data, decoder mengenalinya. */
+                rdata[r++] = 1; rdata[r++] = 'a';
             }
             rdata[r++] = 0; /* root */
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, r) < 0) return -1;

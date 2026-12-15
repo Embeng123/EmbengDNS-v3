@@ -1117,7 +1117,11 @@ static void *session_trampoline(void *arg) {
     dnstt_server *sv = st->sv; srv_session *ss = st->ss;
     free(st);
     /* --- handshake PSK per paket + koneksi ENet --- */
-    srv_log("begin session %08x", ss->conv);
+    /* Mode ikut dicatat: tanpa ini log server tidak bisa
+     * membedakan sesi AAAA dari MX/SRV (diagnosa lapangan
+     * 2026-12-16: mode non-AAAA tidak meninggalkan jejak yang
+     * bisa dikelompokkan). */
+    srv_log("begin session %08x mode=%s", ss->conv, dnstt_mode_name(ss->mode));
     uint8_t dk[32];
     struct hs_key_ctx kctx = { sv, ss };
     int hs_ok = dnstt_enet_handshake_cb(ss->ks, sv->psk,
@@ -1134,7 +1138,8 @@ static void *session_trampoline(void *arg) {
     }
     memset(dk, 0, sizeof dk);
     if (!enet) {
-        srv_log("session %08x acceptStreams: handshake/enet gagal", ss->conv);
+        srv_log("session %08x mode=%s acceptStreams: handshake/enet gagal",
+                ss->conv, dnstt_mode_name(ss->mode));
     } else {
         int first = 1;   /* stream pertama sesi = kandidat relay UDP */
         for (;;) {
