@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Layar utama EmbengDNS v3 — simpel ala VPN pemula: header tetap
      di atas (ikon garis + siput + judul), satu tombol lingkaran besar
-     di tengah sebagai satu-satunya aksi utama, status + ping dekat
-     tombol, log kartu kecil di bawah. Akun masuk panel geser dari kiri (ikon garis),
+     sebagai satu-satunya aksi utama, status + ping dekat tombol,
+     kartu log mepet di bawah tombol memenuhi sisa ruang
+     sampai di atas footer embeng. Akun masuk panel geser dari kiri (ikon garis),
      Pengaturan panel geser dari kanan (ikon gir), pisah. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -118,14 +119,16 @@
 
     <!-- Tengah layar: status + ping + tombol lingkaran besar.
          Satu aksi utama saja, target sentuh besar nyaman jempol,
-         gaya aplikasi VPN pemula. -->
+         gaya aplikasi VPN pemula. Tingginya sebatas isi (tanpa
+         bobot) supaya kartu log di bawahnya naik mepet tombol
+         dan memenuhi sisa ruang sampai di atas footer embeng. -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="2"
-        android:gravity="center"
+        android:layout_height="wrap_content"
+        android:gravity="center_horizontal"
         android:orientation="vertical"
         android:paddingStart="16dp"
+        android:paddingTop="8dp"
         android:paddingEnd="16dp">
 
         <LinearLayout
@@ -183,7 +186,7 @@
         <FrameLayout
             android:layout_width="212dp"
             android:layout_height="212dp"
-            android:layout_marginTop="24dp">
+            android:layout_marginTop="16dp">
 
             <View
                 android:id="@+id/ringConnect"
@@ -212,34 +215,50 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="8dp"
             android:gravity="center"
             android:text="Ketuk tombol untuk sambung / putus"
             android:textColor="@color/embeng_text_muted"
             android:textSize="13sp" />
     </LinearLayout>
 
-    <!-- Kartu log kecil di bawah: kira-kira sepertiga layar (bobot 1
-         lawan bobot 2 area tengah), bukan memenuhi layar. Baris ikon
-         jeda/hapus nempel tetap di atas kartu; yang tergulir hanya
-         teks log di area gulir internal di bawahnya. -->
-    <LinearLayout
+    <!-- Kartu log langsung di bawah tombol konek (jarak tipis) dan
+         memenuhi sisa ruang sampai di atas footer embeng
+         (satu-satunya bobot di kolom utama; area tengah sebatas
+         isinya). RelativeLayout, BUKAN LinearLayout berbobot
+         bersarang: di HP Daniel (Galaxy A51) bobot bersarang
+         kartu+ScrollView gagal terdistribusi — ScrollView kolaps
+         ke tinggi nol (teks log tidak ter-render) dan baris
+         header terpusat vertikal di tengah kartu (screenshot
+         2026-12-15 22:17). Di sini header dipaku di atas kartu
+         dan area gulir membentang dari bawah header sampai dasar
+         kartu, tanpa bobot sama sekali di dalam kartu. Margin/
+         padding horizontal sengaja tipis (8dp) supaya baris log
+         selebar mungkin dan tidak cepat wrap. -->
+    <RelativeLayout
         android:id="@+id/layoutLog"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_marginStart="16dp"
-        android:layout_marginEnd="16dp"
+        android:layout_marginStart="8dp"
+        android:layout_marginTop="8dp"
+        android:layout_marginEnd="8dp"
         android:layout_marginBottom="8dp"
         android:layout_weight="1"
         android:background="@drawable/bg_card"
-        android:orientation="vertical"
-        android:padding="12dp">
+        android:paddingStart="8dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="12dp">
 
         <!-- Baris alat log di UI utama: saklar matikan/nyalakan log
-             (pindah dari Pengaturan), salin, hapus. -->
+             (pindah dari Pengaturan) + hapus. Salin log = tekan
+             lama teks lognya, tanpa tombol khusus. Dipaku di atas
+             kartu (alignParentTop), tidak ikut tergulir. -->
         <LinearLayout
+            android:id="@+id/layoutLogHeader"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_alignParentTop="true"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -259,27 +278,10 @@
                 android:checked="true"
                 android:contentDescription="Tulis log" />
 
-            <TextView
+            <View
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="lengkap"
-                android:textColor="@color/embeng_text_muted"
-                android:textSize="13sp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnCopyLog"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:minWidth="0dp"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
-                android:text="SALIN"
-                android:textColor="@color/embeng_accent"
-                android:textSize="13sp"
-                android:textStyle="bold"
-                app:backgroundTint="@color/embeng_surface_inset"
-                app:cornerRadius="22dp" />
+                android:layout_weight="1" />
 
             <ImageButton
                 android:id="@+id/btnClearLog"
@@ -292,15 +294,19 @@
                 android:src="@drawable/ic_delete" />
         </LinearLayout>
 
-        <!-- Area gulir internal: hanya teks log yang tergulir. -->
+        <!-- Area gulir internal: hanya teks log yang tergulir.
+             Membentang dari bawah header sampai dasar kartu
+             (below + alignParentBottom), tanpa layout_weight. -->
         <ScrollView
             android:id="@+id/scrollContent"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
+            android:layout_height="match_parent"
+            android:layout_alignParentBottom="true"
+            android:layout_below="@id/layoutLogHeader"
             android:layout_marginTop="8dp"
-            android:layout_weight="1"
             android:fillViewport="true"
-            android:scrollbars="none">
+            android:scrollbars="none"
+            android:visibility="visible">
 
             <TextView
                 android:id="@+id/tvLog"
@@ -308,15 +314,14 @@
                 android:layout_height="wrap_content"
                 android:background="@drawable/bg_log"
                 android:fontFamily="monospace"
-                android:gravity="top"
+                android:gravity="top|start"
                 android:lineSpacingExtra="1dp"
-                android:minHeight="120dp"
-                android:padding="12dp"
+                android:padding="8dp"
                 android:textColor="@color/embeng_text_secondary"
-                android:textIsSelectable="true"
-                android:textSize="11sp" />
+                android:textSize="10.5sp"
+                android:visibility="visible" />
         </ScrollView>
-    </LinearLayout>
+    </RelativeLayout>
 
     <!-- Info kecil copyright di paling bawah layar utama; ketuk untuk
          membuka Telegram @embengx. -->
@@ -578,7 +583,7 @@
                         android:id="@+id/etPsk"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:hint="Pubkey server (64 hex)"
+                        android:hint="Kunci (PSK) (64 hex)"
                         android:inputType="text"
                         android:minHeight="56dp"
                         android:textColor="@color/embeng_text_primary"
@@ -638,9 +643,9 @@
     <!-- Panel Pengaturan geser dari kanan, pisah dari Akun (kiri).
          SEMUA pengaturan terbuka terlihat (tidak ada yang dilipat):
          panel digulir ke bawah, urutan tetap — Pilih cepat,
-         Kecepatan jalur, Decoy Query, DNS untuk aplikasi,
+         Pengaturan kecepatan, Decoy Query, DNS untuk aplikasi,
          Aplikasi yang memakai VPN, Sambung ulang & cek koneksi,
-         Log, kembalikan ke bawaan, SIMPAN. -->
+         kembalikan ke bawaan, SIMPAN. -->
     <LinearLayout
         android:id="@+id/panelSettings"
         android:layout_width="312dp"
@@ -804,12 +809,12 @@
                         android:layout_marginTop="8dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Hemat paling irit baterai. Standar paling aman. Ngebut dan Maksimal lebih kencang di jalur longgar, tapi lebih boros dan di jalur ketat bisa gampang putus."
+                        android:text="Hemat paling irit baterai. Standar paling aman. Ngebut dan Maksimal lebih kencang di jaringan longgar, tapi lebih boros dan di jaringan ketat bisa gampang putus."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
 
-                <!-- Kecepatan jalur: empat setelan dalam satu kartu,
+                <!-- Pengaturan kecepatan: empat setelan dalam satu kartu,
                      semua terbuka, urutan tetap. -->
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -823,7 +828,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:paddingStart="4dp"
-                        android:text="Kecepatan jalur"
+                        android:text="Pengaturan kecepatan"
                         android:textColor="@color/embeng_text_primary"
                         android:textSize="16sp"
                         android:textStyle="bold" />
@@ -868,7 +873,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Berapa pintu kirim dipakai bersamaan. Makin banyak makin ngebut, tapi lebih boros. Di jalur ketat bisa gampang putus."
+                        android:text="Berapa socket UDP dipakai tiap tunnel bersamaan. Makin banyak makin ngebut, tapi lebih boros. Di jaringan ketat bisa gampang putus."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -888,7 +893,7 @@
                             android:id="@+id/etModeJalur"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:hint="Jumlah jalur bersamaan"
+                            android:hint="Jumlah tunnel bersamaan"
                             android:inputType="none"
                             android:minHeight="56dp"
                             android:textColor="@color/embeng_text_primary"
@@ -902,7 +907,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Berapa jalur dipakai bersamaan, seperti jalan yang dibuka sekaligus. Makin banyak makin ngebut di jalur longgar, tapi lebih boros baterai dan kuota. Di jalur ketat bisa gampang putus. Dua jalur bawaan paling aman."
+                        android:text="Berapa tunnel DNS dipakai bersamaan ke server yang sama. Makin banyak makin ngebut di jaringan longgar, tapi lebih boros baterai dan kuota. Di jaringan ketat bisa gampang putus. Dua tunnel bawaan paling aman."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -936,7 +941,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Besar muatan sekali jalan. Makin besar bisa makin ngebut. Bawaan paling aman karena otomatis mengecil kalau ditolak operator. Pilihan kecil untuk jalur yang rewel."
+                        android:text="Besar muatan sekali jalan. Makin besar bisa makin ngebut. Bawaan 4096 paling aman: kalau tidak dijawab operator, otomatis turun ke 1400. Pilihan kecil untuk jaringan yang rewel."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -970,7 +975,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Seberapa berani mengirim data sekaligus. Makin berani makin ngebut di jalur longgar. Di jalur ketat bisa boros dan gampang putus. Standar paling aman."
+                        android:text="Pengali batas laju kirim mesin. Makin besar makin ngebut di jaringan longgar. Di jaringan ketat bisa boros dan gampang putus. Standar (1x) paling aman."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -1034,7 +1039,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Otomatis membaca operator dari HP. Pilih sendiri kalau hasil bacanya salah."
+                        android:text="Domain decoy mengikuti operator ini. Hanya dipakai bila Decoy Query aktif. Otomatis membaca operator dari HP; pilih sendiri kalau hasil bacanya salah."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -1313,7 +1318,7 @@
                         android:layout_marginTop="6dp"
                         android:paddingStart="4dp"
                         android:paddingEnd="4dp"
-                        android:text="Cepat lebih sigap pulih. Santai lebih irit baterai dan kuota saat jalur sedang jelek. Standar bawaan."
+                        android:text="Cepat lebih sigap pulih. Santai lebih irit baterai dan kuota saat jaringan sedang jelek. Standar bawaan."
                         android:textColor="@color/embeng_text_muted"
                         android:textSize="13sp" />
 
@@ -1405,7 +1410,7 @@
                     android:paddingStart="4dp"
                     android:paddingEnd="4dp"
                     android:gravity="center"
-                    android:text="Mengembalikan semua pilihan di panel ini ke bawaan. Akun dan daftar aplikasi tidak dihapus. Sesudah itu tekan SIMPAN."
+                    android:text="Mengembalikan pilihan di panel ini dan saklar log ke bawaan. Akun, resolver, dan daftar aplikasi tidak diubah. Sesudah itu tekan SIMPAN."
                     android:textColor="@color/embeng_text_muted"
                     android:textSize="13sp" />
 
