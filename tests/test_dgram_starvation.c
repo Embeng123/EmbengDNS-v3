@@ -159,15 +159,15 @@ int main(void) {
     /* ---------- (limit) rumus batas ENet ---------- */
     CHECK(dnstt_enet_in_flight_limit(128) == 112, "limit(128) harus 112, dapat %d",
           dnstt_enet_in_flight_limit(128));
-    CHECK(dnstt_enet_in_flight_limit(64) == 56, "limit(64) harus 56, dapat %d",
+    CHECK(dnstt_enet_in_flight_limit(64) == 48, "limit(64) harus 48, dapat %d",
           dnstt_enet_in_flight_limit(64));
-    CHECK(dnstt_enet_in_flight_limit(16) == 14, "limit(16) harus 14, dapat %d",
+    CHECK(dnstt_enet_in_flight_limit(16) == 12, "limit(16) harus 12, dapat %d",
           dnstt_enet_in_flight_limit(16));
-    CHECK(dnstt_enet_in_flight_limit(9) == 8, "limit(9) harus 8, dapat %d",
+    CHECK(dnstt_enet_in_flight_limit(9) == 5, "limit(9) harus 5, dapat %d",
           dnstt_enet_in_flight_limit(9));
-    CHECK(dnstt_enet_in_flight_limit(8) == 7, "limit(8) harus 7, dapat %d",
+    CHECK(dnstt_enet_in_flight_limit(8) == 4, "limit(8) harus 4, dapat %d",
           dnstt_enet_in_flight_limit(8));
-    CHECK(dnstt_enet_in_flight_limit(2) == 2, "limit(2) harus 2, dapat %d",
+    CHECK(dnstt_enet_in_flight_limit(2) == 1, "limit(2) harus 1, dapat %d",
           dnstt_enet_in_flight_limit(2));
     CHECK(dnstt_enet_in_flight_limit(1) == 1, "limit(1) harus 1, dapat %d",
           dnstt_enet_in_flight_limit(1));
@@ -179,7 +179,7 @@ int main(void) {
           dnstt_dgram_burst_limit(16, 0) == 12 &&
           dnstt_dgram_burst_limit(16, 1) == 16,
           "burst_limit cadangan prioritas salah");
-    printf("limit: OK (128->112, 64->56, 16->14, 9->8, 8->7, 2->2, 1->1)\n");
+    printf("limit: OK (128->112, 64->48, 16->12, 9->5, 8->4, 2->1, 1->1)\n");
 
     dnstt_dns_transport tp = { NULL, tp_send_blackhole, tp_recv_blackhole };
     static const uint8_t kcp_pkt[] = "hello-kcp";
@@ -216,7 +216,7 @@ int main(void) {
            dnstt_session_max_in_flight(s));
     dnstt_session_free(s);
 
-    /* ---------- (i2) cap 8: KCP mentok 7, burst 1 lolos, burst 2 dibuang ---------- */
+    /* ---------- (i2) cap 8: ENet mentok 4 (cadangan 4), burst muat ---------- */
     s = dnstt_session_new(&tp, "t.example.com", 140);
     CHECK(s != NULL, "sesi 2 gagal dibuat");
     if (!s) { printf("GAGAL FATAL\n"); return 1; }
@@ -230,21 +230,27 @@ int main(void) {
         if (session_send_packet(s, kcp_pkt, sizeof kcp_pkt - 1) == 0) kcp_ok++;
         else kcp_drop++;
     }
-    CHECK(wire_sends == 7, "banjir KCP cap 8: wire harus 7, dapat %d", wire_sends);
-    CHECK(kcp_ok == 7 && kcp_drop == 43, "banjir KCP cap 8: ok/drop harus 7/43, dapat %d/%d",
+    CHECK(wire_sends == 4, "banjir ENet cap 8: wire harus 4, dapat %d", wire_sends);
+    CHECK(kcp_ok == 4 && kcp_drop == 46, "banjir ENet cap 8: ok/drop harus 4/46, dapat %d/%d",
           kcp_ok, kcp_drop);
     size_t lens1[1] = { 10 };
     brc = session_send_dgram_burst(s, frags, lens1, 1, 1);
-    CHECK(brc == 0, "burst 1 fragmen di cap 8 harus lolos (7+1<=8), rc=%d", brc);
-    CHECK(wire_sends == 8, "wire sesudah burst-1 harus 8, dapat %d", wire_sends);
+    CHECK(brc == 0, "burst 1 fragmen di cap 8 harus lolos (4+1<=8), rc=%d", brc);
+    CHECK(wire_sends == 5, "wire sesudah burst-1 harus 5, dapat %d", wire_sends);
+    /* Cadangan 4 slot: burst 2 fragmen berikutnya MASIH muat
+     * (5+2<=8) — inilah tujuan cadangan diperbesar; burst 2
+     * sesudahnya baru dibuang utuh (7+2>8). */
     size_t lens2[2] = { 10, 10 };
     brc = session_send_dgram_burst(s, frags, lens2, 2, 1);
-    CHECK(brc != 0, "burst 2 fragmen di cap 8 harus DIBUANG utuh (8+2>8), rc=%d", brc);
-    CHECK(wire_sends == 8, "wire sesudah burst-2 yang dibuang harus tetap 8, dapat %d",
+    CHECK(brc == 0, "burst 2 fragmen di cap 8 harus lolos (5+2<=8), rc=%d", brc);
+    CHECK(wire_sends == 7, "wire sesudah burst-2 harus 7, dapat %d", wire_sends);
+    brc = session_send_dgram_burst(s, frags, lens2, 2, 1);
+    CHECK(brc != 0, "burst 2 fragmen berikutnya harus DIBUANG utuh (7+2>8), rc=%d", brc);
+    CHECK(wire_sends == 7, "wire sesudah burst yang dibuang harus tetap 7, dapat %d",
           wire_sends);
     CHECK(dnstt_session_max_in_flight(s) <= 8,
           "max_in_flight tidak boleh > cap 8, dapat %d", dnstt_session_max_in_flight(s));
-    printf("banjir-8: OK (ENet mentok 7, burst 1 lolos, burst 2 dibuang utuh, maks %d)\n",
+    printf("banjir-8: OK (ENet mentok 4, burst 1+2 lolos, burst berikutnya dibuang utuh, maks %d)\n",
            dnstt_session_max_in_flight(s));
     dnstt_session_free(s);
 

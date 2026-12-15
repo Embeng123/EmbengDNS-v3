@@ -1247,14 +1247,16 @@ int main(void) {
     SECTION_START();
     printf("== (h) respons kosong tidak memicu poll instan ==\n");
     /* Peer sudah live; server menjawab tiap poll timer dengan respons
-     * kosong. Dalam 1200 ms, poll timer ~2-3x (cadence 500 ms); bila
-     * respons kosong ikut memicu poll instan, jumlahnya membeludak. */
+     * kosong. Dalam 1200 ms, poll timer ~8x (cadence 150 ms untuk
+     * semua peer live sejak jitter fix 2026-12-15); bila respons
+     * kosong ikut memicu poll instan, jumlahnya membeludak jauh
+     * di atas cadence timer. */
     int h0 = cap_count_polls(&e.cap);
     msleep(1200);
     int hdelta_p = cap_count_polls(&e.cap) - h0;
-    printf("respons kosong 1200 ms: %d poll (harap 2-3, batas 4)\n", hdelta_p);
+    printf("respons kosong 1200 ms: %d poll (harap ~8, batas 12)\n", hdelta_p);
     CHECK(hdelta_p >= 1, "tidak ada poll timer sama sekali (h)");
-    CHECK(hdelta_p <= 4, "poll membeludak sesudah respons kosong: %d dalam 1200 ms", hdelta_p);
+    CHECK(hdelta_p <= 12, "poll membeludak sesudah respons kosong: %d dalam 1200 ms", hdelta_p);
     SECTION_END("(h) respons kosong tidak memicu poll instan");
 
     /* ---------- (a2b) QUIC 1350 byte @ MTU 80 (mode A) ---------- */

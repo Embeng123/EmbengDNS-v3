@@ -1,5 +1,9 @@
 /* Simulasi pacer di jalur DNS lossy: QPS harus naik saat bersih,
- * turun saat loss/RTT bloat, dan tidak pernah lewat plafon. */
+ * turun saat loss/RTT bloat, dan tidak pernah lewat plafon.
+ * Termasuk pola produksi jitter fix 2026-12-15: hasil dilaporkan
+ * per respons sukses + per query kedaluwarsa (loss), penyebutnya
+ * hasil terlapor — loss 50% harus memotong QPS, bukan menaikkannya
+ * ke plafon seperti pola umpan lama. */
 #include <stdio.h>
 #include <assert.h>
 #include "../src/pacer.h"
@@ -39,6 +43,39 @@ int main(void) {
     printf("lossy: qps %.1f -> %.1f\n", before, p.qps);
     assert(p.qps < before * 0.6);
     assert(p.qps >= 5);
+
+    /* Pola produksi: kirim sebatas token tiap 10 ms, separuh query
+     * hilang; yang dilaporkan = respons sukses + query hilang.
+     * QPS awal 40 (awal client baru) TIDAK boleh naik ke plafon
+     * 240 — harus turun menuju lantai. Pola umpan lama (loss cuma
+     * 1x/500ms, penyebut token) menaikkan QPS 80 -> 240 pada
+     * kondisi yang sama. */
+    pacer_init(&p, 40, 20, 240, 6, 0);
+    long n = 0;
+    for (uint64_t now = 0; now <= 30000; now += 10) {
+        while (pacer_try_send(&p, now)) {
+            n++;
+            pacer_on_result(&p, (n % 2) ? 200 : -1, now);
+        }
+    }
+    printf("produksi loss 50%%: qps akhir=%.1f\n", p.qps);
+    assert(p.qps <= 25);
+
+    /* Pola produksi bersih: semua query dibalas -> QPS naik. */
+    pacer_init(&p, 40, 20, 240, 6, 0);
+    for (uint64_t now = 0; now <= 30000; now += 10) {
+        while (pacer_try_send(&p, now))
+            pacer_on_result(&p, 200, now);
+    }
+    printf("produksi bersih: qps akhir=%.1f\n", p.qps);
+    assert(p.qps > 100 && p.qps <= 240);
+
+    /* Idle: cuma 1 laporan RTT/500ms selama 60 dtk -> QPS diam. */
+    pacer_init(&p, 40, 20, 240, 6, 0);
+    for (uint64_t now = 500; now <= 60000; now += 500)
+        pacer_on_result(&p, 200, now);
+    printf("idle: qps=%.1f\n", p.qps);
+    assert(p.qps == 40);
 
     printf("SEMUA LULUS\n");
     return 0;
