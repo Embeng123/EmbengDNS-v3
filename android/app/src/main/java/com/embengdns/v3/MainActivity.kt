@@ -77,7 +77,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
     private lateinit var scrollContent: ScrollView
-    private lateinit var btnLogToggle: ImageButton
+    private lateinit var btnCopyLog: Button
     private lateinit var btnClearLog: ImageButton
     private lateinit var layoutProfiles: LinearLayout
     private lateinit var btnMenu: Button
@@ -126,7 +126,7 @@ class MainActivity : AppCompatActivity() {
     // ""/1 = bawaan, 2 dan 4 lebih ngebut.
     // Disimpan di profil + pref datar, mengikuti pola ednsValue.
     private var usocksValue = ""
-    // Kecepatan kirim (Pacer) tampil di Pengaturan sebagai pilihan
+    // Window tampil di Pengaturan sebagai pilihan
     // sederhana Standar (1x)/Cepat (2x)/Ngegas (4x) dan juga bisa
     // datang dari link akun. "" = Standar (bawaan, perilaku
     // sekarang), "cepat" dan "ngegas" pilihan di atasnya. Disimpan
@@ -219,71 +219,58 @@ class MainActivity : AppCompatActivity() {
         (etMode as? AutoCompleteTextView)?.setText(disp, false) ?: etMode.setText(disp)
     }
 
-    // Pilihan DNS resolver — 4, supaya pemula tidak bingung
-    // (keputusan Paulina 04:55 WIB, membatalkan desain 1 kolom):
-    // "Auto (DNS operator)" = pakai DNS operator dari jaringan HP saat ini
-    // (nilai tersimpan "auto"), "1.1.1.1" = DNS Cloudflare langsung,
-    // "8.8.8.8" = DNS Google langsung (tes DNS 22:49 WIB — UDP ke
-    // Google jalan di by.U), "Manual" = isi sendiri (IP/hostname) di
-    // kolom yang baru muncul di bawah. Yang disimpan tetap string polos
-    // ("auto" / "1.1.1.1" / "8.8.8.8" / teks custom) supaya link akun
-    // &resolver= lama tetap terbaca. Kosong/tidak ada = DNS operator (auto).
-    // Label "Auto (DNS operator)" dipilih supaya cocok dengan link akun
-    // (resolver=auto).
-    private val resolverNames = arrayOf("Auto (DNS operator)", "1.1.1.1", "8.8.8.8", "DoQ", "DoH3", "Manual")
+    // Pilihan DNS resolver — dropdown HANYA UDP/TCP (keputusan
+    // Paulina 2026-12-15): Auto (DNS operator, UDP), 1.1.1.1
+    // Cloudflare, 8.8.8.8 + 8.8.4.4 Google (8.8.4.4 memang DNS
+    // Google kedua), masing-masing UDP dan TCP, lalu Manual.
+    // Transport lain (DoT/DoH/DoQ/DoH3) hanya tampil di Manual:
+    // ketik dot://nama, doh://nama/dns-query, doq://nama,
+    // doh3://nama/dns-query (port/path boleh lengkap). Yang
+    // disimpan tetap string polos ("auto"/"8.8.4.4"/"tcp://8.8.4.4"/
+    // teks manual) supaya link akun &resolver= tetap terbaca;
+    // kata lama "doq"/"doh3" tampil sebagai Manual apa adanya.
+    private val resolverNames = arrayOf(
+        "Auto (DNS operator)",
+        "1.1.1.1 (UDP)", "8.8.8.8 (UDP)", "8.8.4.4 (UDP)",
+        "1.1.1.1 (TCP)", "8.8.8.8 (TCP)", "8.8.4.4 (TCP)",
+        "Manual",
+    )
+    private val resolverValues = arrayOf(
+        "auto", "1.1.1.1", "8.8.8.8", "8.8.4.4",
+        "tcp://1.1.1.1", "tcp://8.8.8.8", "tcp://8.8.4.4",
+    )
 
-    /** Tampilkan pilihan resolver sesuai nilai tersimpan ("auto"/"1.1.1.1"/"8.8.8.8"/custom/kosong).
-     *  Nilai custom -> dropdown "Manual" + kolom ketik diisi + ditampilkan. */
+    /** Tampilkan pilihan resolver sesuai nilai tersimpan.
+     *  Nilai di luar dropdown -> "Manual" + kolom ketik ditampilkan. */
     private fun setResolverField(value: String) {
         val v = value.trim()
-        when {
-            v.isEmpty() || v.equals("auto", ignoreCase = true) -> {
-                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[0], false)
-                    ?: etResolver.setText(resolverNames[0])
-                layoutResolverManual.visibility = View.GONE
-            }
-            v == "1.1.1.1" -> {
-                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[1], false)
-                    ?: etResolver.setText(resolverNames[1])
-                layoutResolverManual.visibility = View.GONE
-            }
-            v == "8.8.8.8" -> {
-                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[2], false)
-                    ?: etResolver.setText(resolverNames[2])
-                layoutResolverManual.visibility = View.GONE
-            }
-            v.equals("doq", ignoreCase = true) -> {
-                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[3], false)
-                    ?: etResolver.setText(resolverNames[3])
-                layoutResolverManual.visibility = View.GONE
-            }
-            v.equals("doh3", ignoreCase = true) -> {
-                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[4], false)
-                    ?: etResolver.setText(resolverNames[4])
-                layoutResolverManual.visibility = View.GONE
-            }
-            else -> {
-                (etResolver as? AutoCompleteTextView)?.setText(resolverNames[5], false)
-                    ?: etResolver.setText(resolverNames[5])
-                etResolverManual.setText(v)
-                layoutResolverManual.visibility = View.VISIBLE
-            }
+        val idx = when {
+            v.isEmpty() -> 0
+            else -> resolverValues.indexOfFirst { it.equals(v, ignoreCase = true) }
+        }
+        if (idx >= 0) {
+            (etResolver as? AutoCompleteTextView)?.setText(resolverNames[idx], false)
+                ?: etResolver.setText(resolverNames[idx])
+            layoutResolverManual.visibility = View.GONE
+        } else {
+            (etResolver as? AutoCompleteTextView)?.setText(resolverNames.last(), false)
+                ?: etResolver.setText(resolverNames.last())
+            etResolverManual.setText(v)
+            layoutResolverManual.visibility = View.VISIBLE
         }
     }
 
-    /** Nilai resolver yang disimpan/dikirim: "auto", "1.1.1.1", "8.8.8.8", atau teks custom.
-     *  Kosong (mis. Manual dipilih tapi kolomnya kosong) jatuh ke "auto"
-     *  supaya tidak diam-diam jadi server langsung. */
+    /** Nilai resolver yang disimpan/dikirim. Manual kosong jatuh ke
+     *  "auto" supaya tidak diam-diam jadi server langsung. */
     private fun resolverFieldValue(): String {
         val sel = etResolver.text.toString().trim()
-        return when (sel) {
-            resolverNames[0] -> "auto"
-            resolverNames[1] -> "1.1.1.1"
-            resolverNames[2] -> "8.8.8.8"
-            resolverNames[3] -> "doq"
-            resolverNames[4] -> "doh3"
-            resolverNames[5] -> etResolverManual.text.toString().trim().ifEmpty { "auto" }
-            else -> if (sel.isEmpty()) "auto" else sel
+        val idx = resolverNames.indexOf(sel)
+        return when {
+            idx in resolverValues.indices -> resolverValues[idx]
+            sel == resolverNames.last() ->
+                etResolverManual.text.toString().trim().ifEmpty { "auto" }
+            sel.isEmpty() -> "auto"
+            else -> sel
         }
     }
 
@@ -335,7 +322,7 @@ class MainActivity : AppCompatActivity() {
         return if (idx >= 0) modeJalurValues[idx] else ""
     }
 
-    // Pilihan Kecepatan kirim (Pacer) — label sederhana untuk
+    // Pilihan Window — label sederhana untuk
     // pemula, angka pengalinya ditampilkan di pilihan (batas
     // mesin -w hanya 1/2/4). Yang disimpan tetap
     // netral: Standar = "" (bawaan), Cepat = "cepat", Ngegas =
@@ -1157,20 +1144,20 @@ class MainActivity : AppCompatActivity() {
             .setOnClickListener { applyPreset("maksimal") }
         findViewById<Button>(R.id.btnResetSettings)
             .setOnClickListener { resetSettingsToDefault() }
-        // Saklar log sama dengan ikon jeda di layar utama.
+        // Saklar log di UI utama (kartu log): mati = log berhenti ditulis.
         swLog.setOnCheckedChangeListener { _, isChecked ->
             TunnelLog.enabled = isChecked
         }
-        // Kolom ketik IP DNS hanya muncul kalau "Manual" dipilih (indeks 3).
+        // Kolom ketik manual hanya muncul kalau "Manual" dipilih (terakhir).
         (etResolver as? AutoCompleteTextView)?.setOnItemClickListener { _, _, pos, _ ->
-            layoutResolverManual.visibility = if (pos == 5) View.VISIBLE else View.GONE
+            layoutResolverManual.visibility = if (pos == resolverNames.lastIndex) View.VISIBLE else View.GONE
         }
         tvPing = findViewById(R.id.tvPing)
         // Samakan warna lingkaran + cincin dengan keadaan awal.
         setStatus("Belum terhubung", COLOR_OFF)
         tvLog = findViewById(R.id.tvLog)
         scrollContent = findViewById(R.id.scrollContent)
-        btnLogToggle = findViewById(R.id.btnLogToggle)
+        btnCopyLog = findViewById(R.id.btnCopyLog)
         btnClearLog = findViewById(R.id.btnClearLog)
         btnMenu = findViewById(R.id.btnMenu)
         btnCloseProfiles = findViewById(R.id.btnCloseProfiles)
@@ -1248,17 +1235,11 @@ class MainActivity : AppCompatActivity() {
 
         tvLog.text = TunnelLog.text()
         TunnelLog.listener = { full -> runOnUiThread { if (!isFinishing) setLogText(full) } }
-        // Ikon jeda/jalankan mengikuti keadaan log saat ini juga,
-        // supaya benar bila layar dibuat ulang saat log sedang jeda.
-        fun syncLogToggleIcon() {
-            val on = TunnelLog.enabled
-            btnLogToggle.setImageResource(if (on) R.drawable.ic_pause else R.drawable.ic_play)
-            btnLogToggle.contentDescription = if (on) "Jeda log" else "Jalankan log"
-        }
-        syncLogToggleIcon()
-        btnLogToggle.setOnClickListener {
-            TunnelLog.enabled = !TunnelLog.enabled
-            syncLogToggleIcon()
+        swLog.isChecked = TunnelLog.enabled
+        btnCopyLog.setOnClickListener {
+            val cm = getSystemService(android.content.ClipboardManager::class.java)
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("log EmbengDNS", TunnelLog.text()))
+            TunnelLog.add("Log disalin.")
         }
         btnClearLog.setOnClickListener {
             TunnelLog.clear()
@@ -1399,8 +1380,6 @@ class MainActivity : AppCompatActivity() {
     private fun openSettings() {
         if (settingsOpen) return
         settingsOpen = true
-        // Samakan saklar log dengan ikon jeda layar utama.
-        if (::swLog.isInitialized) swLog.isChecked = TunnelLog.enabled
         scrimSettings.alpha = 0f
         scrimSettings.visibility = View.VISIBLE
         scrimSettings.animate().alpha(1f).setDuration(200).start()
@@ -1618,7 +1597,7 @@ class MainActivity : AppCompatActivity() {
         // pilihan lama. Nilai 1/2/4 tampil apa adanya.
         usocksValue = normalizeUsocks(found["usocks"] ?: "")
         setJalurField(usocksValue)
-        // Aturan yang sama untuk Kecepatan kirim di link — tanpa
+        // Aturan yang sama untuk Window di link — tanpa
         // parameter berarti Standar (""), BUKAN mewarisi pilihan
         // lama. "standar" juga berarti Standar.
         windowValue = normalizeWindow(found["window"] ?: "")
@@ -1729,7 +1708,7 @@ class MainActivity : AppCompatActivity() {
      *  terbaca, hex yang sama dipakai sebagai PSK.)
      *  (+ &resolver= dan &edns= bila ada; edns memang tampil di
      *  Pengaturan, jadi menyertakannya menjaga link tetap konsisten.
-     *  Pilihan Socket UDP, Jumlah jalur, dan Kecepatan kirim
+     *  Pilihan Socket UDP, Jumlah jalur, dan Window
      *  sengaja TIDAK ditulis ke link hasil bagikan: penerima mulai
      *  dari bawaan dan dapat memilih sendiri di Pengaturan.)
      *  TANPA user/pass — proxy v2 tanpa login. */

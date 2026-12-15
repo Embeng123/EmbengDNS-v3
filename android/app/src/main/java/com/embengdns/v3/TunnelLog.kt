@@ -5,7 +5,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Log sederhana bersama: service menulis, activity menampilkan. */
+/** Log lengkap bersama ala Termux: service + mesin menulis, activity menampilkan. */
 object TunnelLog {
     private const val TAG = "EmbengDNS"
     private val lines = StringBuilder()
@@ -24,7 +24,7 @@ object TunnelLog {
         val line = "[${timeFmt.format(Date())}] $msg"
         Log.i(TAG, line)
         lines.append(line).append('\n')
-        if (lines.length > 20000) lines.delete(0, lines.length - 20000)
+        if (lines.length > 100000) lines.delete(0, lines.length - 100000)
         listener?.invoke(lines.toString())
     }
 

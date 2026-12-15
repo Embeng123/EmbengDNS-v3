@@ -457,12 +457,13 @@ class EmbengVpnService : VpnService() {
      * teardownConnection) — Thread.sleep di jalur S3 aman di sini.
      */
     private fun resolveQueryTarget(resolverRaw: String, dns: String, dnsInternet: String, attempt: Int): String {
-        val r = resolverRaw.trim()
-        if (r.isEmpty()) return dns
-        // v3: jalur transport khusus — mesin diarahkan ke proxy
-        // lokal; proxy yang meneruskan + fallback UDP 8.8.8.8.
-        if (r.equals("doq", ignoreCase = true) || r.equals("doh3", ignoreCase = true)) return "127.0.0.1:18082"
-        if (r.equals("auto", ignoreCase = true)) {
+        val spec = ResolverSpec.parse(resolverRaw)
+        if (spec.kind == ResolverKind.DIRECT) return dns
+        // Transport selain UDP (tcp/dot/doh/doq/doh3 dari Manual,
+        // tcp dari dropdown): mesin diarahkan ke proxy lokal;
+        // proxy yang meneruskan + fallback UDP.
+        if (spec.needsProxy) return "127.0.0.1:18082"
+        if (spec.kind == ResolverKind.AUTO) {
             val list = detectOperatorDnsList()
             if (list.isEmpty()) {
                 return "1.1.1.1:53"
@@ -483,7 +484,9 @@ class EmbengVpnService : VpnService() {
             }
             return "$pick:53"
         }
-        return if (":" in r) r else "$r:53"
+        // UDP manual/dropdown: host:port apa adanya (IPv6 tanpa
+        // kurung, mesin C yang mem-parse alamatnya).
+        return "${spec.host}:${spec.port}"
     }
 
     // Versi instance dari helper companion (dipakai resolveQueryTarget) —
@@ -804,24 +807,28 @@ class EmbengVpnService : VpnService() {
             // dikirim ke queryTarget: server langsung, atau resolver
             // operator bila opsi resolver diisi (server tetap yang
             // menjawab lewat delegasi NS).
-            // Log ringkas (2026-12-12): tanpa penanda EDNS/USOCKS,
-            // resolver, server, atau domain — aman dibagikan.
+            // Log lengkap ala Termux (2026-12-15): setelan + baris
+            // mesin diteruskan apa adanya, penanda diterjemahkan.
+            // PSK tidak pernah ditulis ke log.
             // v3: proxy transport naik SEBELUM mesin, hanya bila
             // queryTarget menunjuk proxy lokal (pilihan DoQ).
             if (queryTarget == "127.0.0.1:18082") {
                 try { doqByGen.remove(gen)?.stop() } catch (_: Exception) {}
-                // DoH3: utama HTTP/3, gagal per kueri jatuh ke DoQ,
-                // lalu proxy sendiri fallback UDP biasa.
-                val client: DoqClient =
-                    if (resolverRaw.trim().equals("doh3", ignoreCase = true)) {
-                        FallbackDnsClient(Doh3Client(), KwikDoqClient())
-                    } else {
-                        KwikDoqClient()
-                    }
-                val proxy = DoqProxy(client)
+                // Klien sesuai skema manual/dropdown (tcp/dot/doh/
+                // doq/doh3 — lihat ResolverClients.kt). Fallback UDP
+                // proxy: ke host yang sama untuk tcp/dot/doh,
+                // 8.8.8.8 untuk doq/doh3 (delegasi terbukti jalan).
+                val spec = ResolverSpec.parse(resolverRaw)
+                val client = makeResolverClient(spec) ?: KwikDoqClient()
+                val fallbackHost = when (spec.kind) {
+                    ResolverKind.TCP, ResolverKind.DOT, ResolverKind.DOH ->
+                        spec.host.ifEmpty { "8.8.8.8" }
+                    else -> "8.8.8.8"
+                }
+                val proxy = DoqProxy(client, fallbackHost = fallbackHost)
                 if (proxy.start()) doqByGen[gen] = proxy
             }
-            TunnelLog.add("Memulai EmbengDNS…")
+            TunnelLog.add("Memulai EmbengDNS… mode=${mode.ifEmpty { "otomatis" }} resolver=${ResolverSpec.parse(resolverRaw).logLabel} domain=$domain edns=$edns socket=$usocks window=$window jalur=$tunnels decoy=${if (q == null) "mati" else "nyala"}")
             val cmd = mutableListOf(embeng.absolutePath, "-udp", queryTarget, "-psk", psk)
             if (mode.isNotEmpty()) { cmd.add("-mode"); cmd.add(mode) }
             // R3: EDNS tersembunyi — hanya diteruskan bila bukan default
@@ -927,12 +934,32 @@ class EmbengVpnService : VpnService() {
                                 lastDnsRxMs = System.currentTimeMillis()
                             }
                             if (it == ".k" || it.startsWith(".s ")) lastEnetRxMs = System.currentTimeMillis()
-                            // Baris mesin TIDAK diteruskan ke log layar
-                            // (log ringkas aman dibagikan, 2026-12-12):
-                            // isinya detail daleman. Di sini barisnya
-                            // hanya dipakai sebagai sinyal kemajuan/data
-                            // di atas; kegagalan mesin terwakili baris
-                            // generik sisi Kotlin.
+                            // Log lengkap: baris mesin diteruskan ke
+                            // layar, penanda .h/.s/.x diterjemahkan
+                            // jadi kalimat jelas ala Termux.
+                            when {
+                                it == ".h" || it == ".k" -> {}
+                                it.startsWith(".h ") -> {
+                                    val f = it.split(" ")
+                                    if (f.size >= 16) TunnelLog.add(
+                                        "mesin: hidup=${f[1]} poll=${f[2]} rx=${f[3]} drop=${f[5]} " +
+                                        "drop-turun=${f[6]} cap=${f[11]} relay443=${f[12]} " +
+                                        "loss=${f[13]}/${f[14]} eval=${f[15]}")
+                                }
+                                it.startsWith(".s ") -> {
+                                    val f = it.split(" ")
+                                    if (f.size >= 8) TunnelLog.add(
+                                        "mesin rx: total=${f[1]} kosong=${f[2]} rusak=${f[3]} " +
+                                        "enet-ok=${f[4]} enet-tolak=${f[5]} udp-ok=${f[6]} udp-gagal=${f[7]}")
+                                }
+                                it.startsWith(".x ") -> {
+                                    val f = it.split(" ")
+                                    if (f.size >= 8) TunnelLog.add(
+                                        "mesin pompa udp berhenti: mati=${f[1]} errno=${f[2]} " +
+                                        "poll=${f[3]} rx=${f[4]} drop=${f[6]} drop-turun=${f[7]}")
+                                }
+                                it.isNotBlank() -> TunnelLog.add("mesin: $it")
+                            }
                         }
                     }
                 } catch (_: Exception) {}
