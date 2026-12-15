@@ -16,8 +16,12 @@ static int drop_packet(void) {
     g_rng = g_rng * 1103515245 + 12345;
     return ((g_rng >> 16) % 10) == 0; /* 10% hilang */
 }
+static volatile uint32_t g_drop_e_until;
 static int out_client(const uint8_t *pkt, size_t len, void *user) {
     (void)user;
+    /* Skenario sesi server mati di tengah connect: paket 'E'
+     * (CONNECT) dibuang sampai server pengganti dipasang. */
+    if (len > 4 && pkt[4] == 'E' && dnstt_now_ms() < g_drop_e_until) return 0;
     if (drop_packet()) return 0;
     return g_server ? dnstt_enet_input(g_server, pkt, len) : -1;
 }
@@ -44,6 +48,17 @@ static void *server_thread(void *arg) {
         }
         dnstt_enet_close_stream(st);
     }
+}
+void *swap_server(void *arg) {
+    (void)arg;
+    struct timespec ts = { 2, 0 };
+    nanosleep(&ts, NULL);
+    uint8_t psk[32]; memset(psk, 0x42, 32);
+    g_server = dnstt_enet_new(0x55667788, 180, 1, out_server, NULL);
+    pthread_t th;
+    pthread_create(&th, NULL, server_thread, NULL);
+    pthread_detach(th);
+    return NULL;
 }
 int main(void) { setvbuf(stdout,NULL,_IONBF,0);
     uint8_t psk[32]; memset(psk, 0x42, 32);
@@ -80,6 +95,27 @@ int main(void) { setvbuf(stdout,NULL,_IONBF,0);
     uint32_t unacked, retrans;
     dnstt_enet_stats(g_client, &unacked, &retrans);
     printf("stats unacked=%u lost=%u\n", unacked, retrans);
+    /* Fase 2: server mati sesudah PSK lolos, sebelum CONNECT
+     * sampai (deadline handshake server di lapangan). Client
+     * harus mengulang hello ke sesi server pengganti dan
+     * menurunkan ulang kunci (salt_s beda), bukan terjebak
+     * mengirim paket 'E' berkunci lama selamanya. */
+    g_drop_e_until = dnstt_now_ms() + 3000;
+    g_server = dnstt_enet_new(0x55667788, 180, 1, out_server, NULL);
+    g_client = dnstt_enet_new(0x55667788, 180, 0, out_client, NULL);
+    if (!g_server || !g_client) { printf("GAGAL buat endpoint fase2\n"); return 1; }
+    pthread_create(&th, NULL, server_thread, NULL);
+    pthread_detach(th);
+    /* Di tengah connect, ganti server dengan sesi baru. */
+    pthread_t swap_th;
+    extern void *swap_server(void *);
+    pthread_create(&swap_th, NULL, swap_server, NULL);
+    pthread_detach(swap_th);
+    if (dnstt_enet_handshake(g_client, psk, dnstt_now_ms() + 20000, dk) != 0) {
+        printf("GAGAL handshake fase2 (server diganti tengah connect)\n");
+        return 1;
+    }
+    printf("handshake server-diganti-tengah-connect: OK\n");
     printf("test_enet: OK\n");
     return 0;
 }
