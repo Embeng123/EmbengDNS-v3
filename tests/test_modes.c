@@ -1198,6 +1198,97 @@ static void test_decoder_cursor_specifics(void) {
     }
 }
 
+/* Owner NAME tidak boleh diasumsikan pointer 0xC00C 2 byte:
+ * 8.8.8.8 me-serialize ulang jawaban — RR pertama bisa nama
+ * penuh, pointer bisa menunjuk offset lain. Decoder skip_name
+ * jalan label demi label sampai 0x00 (+1) atau pointer (+2)
+ * sebelum header 10 byte. Tes campuran pointer/full/pointer
+ * suffix dalam satu RRset. Plus case: exchange/target MX/SRV
+ * base32 case-insensitive (bukan base64), SERVICES NAPTR
+ * case-preserving tapi payload base32 tetap selamat difold. */
+static void test_decoder_owner_name_case(void) {
+    printf("Owner NAME re-serialize + case-folding:\n");
+    static uint8_t payload[1024], w[16384], w2[16384], out[4096];
+    uint32_t s = 777;
+    for (int i = 0; i < 1024; i++) { s = s * 1664525u + 1013904223u; payload[i] = (uint8_t)(s >> 24); }
+    dnstt_mode modes[3] = { DNSTT_MODE_MX, DNSTT_MODE_SRV, DNSTT_MODE_NAPTR };
+    const char *names[3] = { "MX", "SRV", "NAPTR" };
+    for (int m = 0; m < 3; m++) {
+        dnstt_query_info qi; traps_qi(&qi, modes[m]);
+        int wl = dnstt_server_build_response(&qi, modes[m], payload, 700,
+                                             w, sizeof w);
+        int an = wl > 0 ? (w[6] << 8) | w[7] : 0;
+        memcpy(w2, w, 12 + qi.question_len);
+        size_t o2 = 12 + qi.question_len;
+        size_t p = 12 + qi.question_len;
+        int ok = wl > 0 && an >= 3;
+        for (int i = 0; i < an && ok; i++) {
+            if (w[p] != 0xC0 || w[p + 1] != 0x0C) { ok = 0; break; }
+            size_t rdlen = ((size_t)w[p + 10] << 8) | w[p + 11];
+            if (i % 3 == 0) {              /* pointer ke qname */
+                w2[o2++] = 0xC0; w2[o2++] = 0x0C;
+            } else if (i % 3 == 1) {       /* nama penuh */
+                memcpy(w2 + o2, qi.question, qi.qname_wire_len);
+                o2 += qi.qname_wire_len;
+            } else {                       /* pointer ke suffix domain */
+                size_t off = 12 + qi.domain_wire_off;
+                w2[o2++] = (uint8_t)(0xC0 | (off >> 8));
+                w2[o2++] = (uint8_t)off;
+            }
+            memcpy(w2 + o2, w + p + 2, 10 + rdlen);
+            o2 += 10 + rdlen;
+            p += 12 + rdlen;
+        }
+        memcpy(w2 + o2, w + p, 11); o2 += 11;
+        int ol = dnstt_extract_downstream(w2, o2, "ns2.embeng.biz.id",
+                                          modes[m], out, sizeof out);
+        char msg[128];
+        snprintf(msg, sizeof msg,
+                 "%s owner campuran pointer/nama penuh/pointer suffix terdekode",
+                 names[m]);
+        CHECK(ok && ol >= 700 && memcmp(out, payload, 700) == 0, msg);
+        /* case acak pada nama/string payload: huruf dibalik
+         * sebagian — base32 case-insensitive, bukan base64 */
+        {
+            size_t p2 = 12 + qi.question_len;
+            int an2 = (w[6] << 8) | w[7];
+            for (int i = 0; i < an2; i++) {
+                size_t rdlen = ((size_t)w[p2 + 10] << 8) | w[p2 + 11];
+                size_t rd = p2 + 12;
+                if (modes[m] == DNSTT_MODE_NAPTR) {
+                    /* isi string SERVICES+REGEXP saja (byte
+                     * panjang string tidak disentuh) */
+                    size_t q = rd + 4;
+                    for (int si = 0; si < 3; si++) {
+                        size_t sl = w[q++];
+                        if (si > 0)
+                            for (size_t k = 0; k < sl; k++)
+                                if (w[q + k] >= 'a' && w[q + k] <= 'z' &&
+                                    ((q + k) & 1))
+                                    w[q + k] -= 32;
+                        q += sl;
+                    }
+                } else {
+                    size_t q = rd + (modes[m] == DNSTT_MODE_MX ? 2 : 6);
+                    while (w[q]) {
+                        for (int j = 1; j <= w[q]; j++)
+                            if (w[q + j] >= 'a' && w[q + j] <= 'z' &&
+                                ((q + j) & 1))
+                                w[q + j] -= 32;
+                        q += 1 + w[q];
+                    }
+                }
+                p2 += 12 + rdlen;
+            }
+        }
+        ol = dnstt_extract_downstream(w, (size_t)wl, "ns2.embeng.biz.id",
+                                      modes[m], out, sizeof out);
+        snprintf(msg, sizeof msg,
+                 "%s payload base32 selamat case-folding acak", names[m]);
+        CHECK(ol >= 700 && memcmp(out, payload, 700) == 0, msg);
+    }
+}
+
 int main(void) {
     test_a_mode();
     test_aaaa_mode();
@@ -1224,6 +1315,7 @@ int main(void) {
     test_naptr_traps();
     test_decoder_cursor_variable_rdata();
     test_decoder_cursor_specifics();
+    test_decoder_owner_name_case();
     printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
     return failures != 0;
 }
