@@ -23,9 +23,9 @@ NOISE_SRCS = \
 	$(NC)/src/crypto/chacha/chacha.c $(NC)/src/crypto/donna/poly1305-donna.c \
 	$(NC)/src/crypto/aes/rijndael-alg-fst.c $(NC)/src/crypto/ghash/ghash.c \
 	$(NC)/src/crypto/sha2/sha256.c $(NC)/src/crypto/sha2/sha512.c
-SRC = src/base32.c src/dnstt_dns.c src/dnstt_dgram.c src/dgram_udp_io.c src/dnstt_kcp.c src/dnstt_kcp_stream.c src/dnstt_psk.c src/dnstt_smux.c src/dnstt_session.c src/dnstt_tunnels.c src/dnstt_udp_relay.c src/pacer.c third_party/kcp/ikcp.c
+SRC = src/base32.c src/dnstt_dns.c src/dnstt_dgram.c src/dgram_udp_io.c src/dnstt_psk.c src/dnstt_enet.c src/enet_vsock.c src/dnstt_session.c src/dnstt_tunnels.c src/dnstt_udp_relay.c src/pacer.c third_party/enet/callbacks.c third_party/enet/compress.c third_party/enet/host.c third_party/enet/list.c third_party/enet/packet.c third_party/enet/peer.c third_party/enet/protocol.c
 CLIENT_SRC = $(SRC) src/dnstt_decoy.c
-INC = -Isrc -Ithird_party/kcp -I$(NC)/include
+INC = -Isrc -Ithird_party/enet/include -I$(NC)/include
 all: embengdns
 libnoise.a: $(NOISE_SRCS)
 	@rm -rf /tmp/embeng-noise-obj
@@ -61,20 +61,18 @@ release: CFLAGS = -O3 -flto -Wall -Wextra -std=c11 -fvisibility=hidden -DNDEBUG
 release: clean embengdns
 	strip -s embengdns
 	cp embengdns libembengdns.so
-test: $(SRC) src/dnstt_decoy.c tests/test_main.c tests/test_kcp.c tests/test_decoy.c libnoise.a
+test: $(SRC) src/dnstt_decoy.c tests/test_main.c tests/test_decoy.c libnoise.a
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_decoy src/base32.c src/dnstt_dns.c src/dnstt_decoy.c tests/test_decoy.c -lpthread && /tmp/test_decoy
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_slowdns_c src/base32.c src/dnstt_dns.c tests/test_main.c && /tmp/test_slowdns_c
-	$(CC) $(CFLAGS) $(INC) -o /tmp/test_kcp $(SRC) tests/test_kcp.c libnoise.a -lpthread && /tmp/test_kcp
-	$(CC) $(CFLAGS) $(INC) -o /tmp/test_kcp_wrapper $(SRC) tests/test_kcp_wrapper.c libnoise.a -lpthread && /tmp/test_kcp_wrapper
+	$(CC) $(CFLAGS) $(INC) -o /tmp/test_pacer src/pacer.c tests/test_pacer.c && /tmp/test_pacer
+	$(CC) $(CFLAGS) $(INC) -o /tmp/test_enet $(SRC) tests/test_enet.c libnoise.a -lpthread && /tmp/test_enet
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_psk src/dnstt_psk.c tests/test_psk.c libnoise.a -lpthread && /tmp/test_psk
-	$(CC) $(CFLAGS) $(INC) -o /tmp/test_smux_unit src/dnstt_smux.c tests/test_smux_interop.c -lpthread && echo "(test smux interop penuh: make test-smux-interop, butuh server Go jalan)"
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_e2e $(SRC) tests/test_e2e.c libnoise.a -lpthread && /tmp/test_e2e
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_modes src/base32.c src/dnstt_dns.c tests/test_modes.c && /tmp/test_modes
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_server_dns src/base32.c src/dnstt_dns.c tests/test_server_dns.c && /tmp/test_server_dns
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_server_e2e $(SRV_SRC) tests/test_server_e2e.c libnoise.a -lpthread && /tmp/test_server_e2e
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_server_stress $(SRV_SRC) tests/test_server_stress.c libnoise.a -lpthread && /tmp/test_server_stress
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_udp_relay $(SRV_SRC) tests/test_udp_relay.c libnoise.a -lpthread && /tmp/test_udp_relay
-	$(CC) $(CFLAGS) $(INC) -o /tmp/test_smux_concurrent $(SRV_SRC) tests/test_smux_concurrent.c libnoise.a -lpthread && /tmp/test_smux_concurrent
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_dgram src/dnstt_dgram.c src/dnstt_psk.c src/dnstt_dns.c src/base32.c tests/test_dgram.c libnoise.a -lpthread && /tmp/test_dgram
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_socks5 src/dnstt_socks5.c tests/test_socks5.c -lpthread && /tmp/test_socks5
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_dgram_server $(SRV_SRC) tests/test_dgram_server.c libnoise.a -lpthread && /tmp/test_dgram_server
@@ -87,9 +85,6 @@ test: $(SRC) src/dnstt_decoy.c tests/test_main.c tests/test_kcp.c tests/test_dec
 	$(CC) $(CFLAGS) $(INC) -DDNSTT_DGRAM_HEARTBEAT_MS=3000 -DDNSTT_DGRAM_COUNTER_MS=3000 -DDNSTT_DGRAM_FB_FAIL_MS=1000 -DDNSTT_DGRAM_FB_PENALTY_MS=3000 -DDNSTT_DGRAM_FB_PENALTY_MAX_MS=6000 -o /tmp/test_dgram_client $(SRV_SRC) tests/test_dgram_client.c libnoise.a -lpthread && /tmp/test_dgram_client
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_dgram_wake $(SRV_SRC) tests/test_dgram_wake.c libnoise.a -lpthread && /tmp/test_dgram_wake
 	$(CC) $(CFLAGS) $(INC) -o /tmp/test_dgram_starvation $(filter-out src/dnstt_session.c,$(SRC)) tests/test_dgram_starvation.c libnoise.a -lpthread && /tmp/test_dgram_starvation
-# Tes interop smux lawan server Go xtaci/smux (butuh /tmp/smuxecho jalan di :25556)
-test-smux-interop:
-	$(CC) $(CFLAGS) $(INC) -o /tmp/test_smux_interop src/dnstt_smux.c tests/test_smux_interop.c && /tmp/test_smux_interop
 # Cross-compile Android arm64 (dipakai GitHub Actions; NDK harus terpasang).
 # Hasil: android/app/src/main/jniLibs/arm64-v8a/libembengdns.so (executable PIE)
 android-arm64:
@@ -116,4 +111,3 @@ android-armv7:
 android-all: android-arm64 android-armv7
 clean:
 	rm -f embengdns libembengdns.so slowdns-c libnoise.a
-.PHONY: all test clean release test-smux-interop FORCE
