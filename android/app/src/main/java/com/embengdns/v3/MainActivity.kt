@@ -1204,13 +1204,12 @@ class MainActivity : AppCompatActivity() {
                 // Tidak ada penangan link; abaikan tanpa crash.
             }
         }
-        // Kartu log kecil di bawah (sepertiga layar): tinggi minimum
-        // teks log sama dengan tinggi area gulir internalnya, supaya
-        // latar log memenuhi kartu. Log yang lebih panjang tergulir
-        // di dalam areanya sendiri; baris ikon jeda/hapus tetap.
-        scrollContent.post {
-            tvLog.minHeight = scrollContent.height
-        }
+        // Kartu log (RelativeLayout): header dipaku di atas, area
+        // gulir membentang sampai dasar kartu; latar log memenuhi
+        // area gulir lewat fillViewport. Tanpa hack minHeight
+        // runtime — hack lama (tvLog.minHeight = tinggi ScrollView)
+        // ikut menyumbang log tidak ter-render di HP Daniel
+        // (2026-12-15) bersama bobot LinearLayout bersarang.
 
         val prefs = getSharedPreferences("embengdns", MODE_PRIVATE)
         TunnelLog.enabled = prefs.getBoolean("log_enabled", true)
