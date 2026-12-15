@@ -513,6 +513,111 @@ static void test_mx_srv_light(void) {
     }
 }
 
+/* Audit wire ketat MX/SRV/PTR/NAPTR (2026-12-16, lapangan by.U:
+ * AAAA konek, mode lain tidak, tanpa jejak sesi di server).
+ * Resolver ketat (8.8.8.8) bisa membuang jawaban yang melanggar
+ * RFC, jadi buktikan encoder bersih: nama di RDATA TANPA pointer
+ * kompresi (RFC 2782 untuk SRV Target; sama untuk MX Exchange),
+ * label LDH sah <=63, nama <=255 oktet, rdlen persis, TC=0, dan
+ * round-trip selamat urutan RR dibalik (resolver mengacak RRset).
+ * Hasil audit: encoder bersih — kegagalan lapangan ada di hulu
+ * pembentukan sesi (hello tidak sampai), bukan di jawaban. */
+static int strict_rdata_name(const uint8_t *w, size_t off, size_t end) {
+    size_t o = off; int total = 0;
+    for (;;) {
+        if (o >= end) return -1;
+        uint8_t l = w[o];
+        if (l == 0) { total += 1; o++; break; }
+        if (l & 0xC0) return -1;              /* pointer/reserved: terlarang */
+        if (o + 1 + l > end) return -1;
+        for (int i = 0; i < l; i++) {
+            uint8_t c = w[o + 1 + i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-')) return -1;
+        }
+        if (w[o + 1] == '-' || w[o + l] == '-') return -1;
+        total += 1 + l; o += 1 + l;
+    }
+    if (total > 255) return -1;
+    return (int)(o - off);
+}
+
+static void test_mx_srv_wire_strict(void) {
+    printf("Audit wire ketat MX/SRV/PTR/NAPTR:\n");
+    static uint8_t payload[4096];
+    uint32_t s = 12345;
+    for (int i = 0; i < 4096; i++) { s = s * 1664525u + 1013904223u; payload[i] = (uint8_t)(s >> 24); }
+    dnstt_mode modes[4] = { DNSTT_MODE_MX, DNSTT_MODE_SRV, DNSTT_MODE_PTR, DNSTT_MODE_NAPTR };
+    const char *names[4] = { "MX", "SRV", "PTR", "NAPTR" };
+    size_t plens[] = { 0, 1, 4, 5, 100, 156, 160, 161, 312, 640, 1000 };
+    int limits[] = { 512, 1232, 1400, 1472, 4096 };
+    for (int m = 0; m < 4; m++) {
+        int ok = 1;
+        for (size_t pi = 0; pi < sizeof plens / sizeof *plens + 5 && ok; pi++) {
+            size_t plen = pi < sizeof plens / sizeof *plens
+                ? plens[pi]
+                : (size_t)dnstt_server_mode_capacity(modes[m], limits[pi - sizeof plens / sizeof *plens]);
+            dnstt_query_info qi; memset(&qi, 0, sizeof qi);
+            size_t o = 0; int lens[3] = { 63, 63, 40 };
+            for (int i = 0; i < 3; i++) { qi.question[o++] = (uint8_t)lens[i]; memset(qi.question + o, 'a' + i, (size_t)lens[i]); o += (size_t)lens[i]; }
+            qi.domain_wire_off = o;
+            const char *dom = "ns2.embeng.biz.id"; const char *pp = dom;
+            while (*pp) { const char *dot = strchr(pp, '.');
+                size_t l = dot ? (size_t)(dot - pp) : strlen(pp);
+                qi.question[o++] = (uint8_t)l; memcpy(qi.question + o, pp, l); o += l;
+                if (!dot) break; pp = dot + 1; }
+            qi.question[o++] = 0; qi.qname_wire_len = o;
+            uint16_t qt = dnstt_mode_qtype(modes[m]);
+            qi.question[o++] = (uint8_t)(qt >> 8); qi.question[o++] = (uint8_t)qt;
+            qi.question[o++] = 0; qi.question[o++] = 1;
+            qi.question_len = o; qi.qclass = 1; qi.has_opt = 1; qi.id = 0x1234;
+            static uint8_t w[16384], w2[16384], out[8192];
+            int wl = dnstt_server_build_response(&qi, modes[m], payload, plen, w, sizeof w);
+            if (wl <= 0 || (w[2] & 0x02)) { ok = 0; break; }   /* TC harus 0 */
+            int an = (w[6] << 8) | w[7];
+            size_t p = 12 + qi.question_len;
+            size_t rr_off[64], rr_len[64]; int nrr = 0;
+            for (int i = 0; i < an && ok; i++) {
+                if (p + 12 > (size_t)wl || w[p] != 0xC0 || w[p + 1] != 0x0C) { ok = 0; break; }
+                size_t rdlen = ((size_t)w[p + 10] << 8) | w[p + 11];
+                size_t rd = p + 12, end = rd + rdlen;
+                if (end > (size_t)wl) { ok = 0; break; }
+                int c = -1;
+                if (modes[m] == DNSTT_MODE_MX)
+                    c = rdlen >= 3 ? strict_rdata_name(w, rd + 2, end) : -1, ok = c > 0 && (size_t)c == rdlen - 2;
+                else if (modes[m] == DNSTT_MODE_SRV)
+                    c = rdlen >= 7 ? strict_rdata_name(w, rd + 6, end) : -1, ok = c > 0 && (size_t)c == rdlen - 6;
+                else if (modes[m] == DNSTT_MODE_PTR)
+                    c = strict_rdata_name(w, rd, end), ok = c > 0 && (size_t)c == rdlen;
+                else {
+                    size_t q = rd + 4; ok = rdlen >= 7;
+                    for (int si = 0; si < 3 && ok; si++) {
+                        if (q >= end) { ok = 0; break; }
+                        size_t sl = w[q++]; if (q + sl > end) { ok = 0; break; } q += sl;
+                    }
+                    if (ok) { c = strict_rdata_name(w, q, end); ok = c > 0 && (size_t)c == end - q; }
+                }
+                if (nrr < 64) { rr_off[nrr] = p; rr_len[nrr] = end - p; nrr++; }
+                p = end;
+            }
+            if (!ok || p + 11 != (size_t)wl) { ok = 0; break; }
+            /* urutan RR dibalik = resolver mengacak RRset */
+            memcpy(w2, w, 12 + qi.question_len);
+            size_t o2 = 12 + qi.question_len;
+            for (int i = 0; i < nrr; i++) {
+                memcpy(w2 + o2, w + rr_off[nrr - 1 - i], rr_len[nrr - 1 - i]);
+                o2 += rr_len[nrr - 1 - i];
+            }
+            memcpy(w2 + o2, w + p, 11); o2 += 11;
+            int ol = dnstt_extract_downstream(w2, o2, dom, modes[m], out, sizeof out);
+            if (ol < (int)plen || memcmp(out, payload, plen) != 0) ok = 0;
+        }
+        char msg[96];
+        snprintf(msg, sizeof msg, "%s wire ketat bersih + round-trip RR terbalik", names[m]);
+        CHECK(ok, msg);
+    }
+}
+
 int main(void) {
     test_a_mode();
     test_aaaa_mode();
@@ -533,6 +638,7 @@ int main(void) {
     test_srv_mode();
     test_px_mode();
     test_mx_srv_light();
+    test_mx_srv_wire_strict();
     printf(failures ? "ADA KEGAGALAN (%d)\n" : "SEMUA LULUS\n", failures);
     return failures != 0;
 }
