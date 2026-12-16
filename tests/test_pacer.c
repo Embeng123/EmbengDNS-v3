@@ -20,6 +20,16 @@ int main(void) {
     assert(pacer_wait_ms(&p, 0) > 0);
     printf("burst ok: %d, wait %u ms\n", sent, pacer_wait_ms(&p, 0));
 
+    /* Refund: token untuk query yang ditolak gerbang in-flight
+     * kembali utuh (tidak hangus), dan tidak melebihi burst. */
+    pacer_refund(&p);
+    assert(pacer_try_send(&p, 0) == 1);
+    assert(pacer_try_send(&p, 0) == 0);
+    for (int i = 0; i < 10; i++) pacer_refund(&p);
+    assert(p.tokens <= p.burst);
+    printf("refund ok: tokens=%.1f\n", p.tokens);
+    p.tokens = 0; /* mulai simulasi bersih dari bucket kosong */
+
     /* Jalur bersih 10 detik: QPS naik mendekati plafon 60. */
     uint64_t t = 0;
     for (int s = 0; s < 20; s++) {

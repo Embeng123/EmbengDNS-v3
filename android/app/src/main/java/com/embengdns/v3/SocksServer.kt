@@ -222,47 +222,68 @@ class SocksServer(private val port: Int) {
 
             // TCP ke ujung terowongan, lalu greeting SOCKS5 tanpa login
             // (method 0x00). v2 tidak pakai username/password.
-            val up = Socket()
-            upstream = up
-            try {
-                up.connect(InetSocketAddress("127.0.0.1", TUNNEL_TCP_PORT), 15000)
-                up.soTimeout = 15000
-                val upIn = up.getInputStream()
-                val upOut = up.getOutputStream()
-                greetUpstreamNoAuth(upIn, upOut)
-                // CONNECT ke ujung terowongan: alamat diteruskan
-                // apa adanya (lihat addrBytes di atas).
-                upOut.write(byteArrayOf(5, 1, 0) + addrBytes +
-                    byteArrayOf(((destPort shr 8) and 0xff).toByte(), (destPort and 0xff).toByte()))
-                upOut.flush()
-                val repHead = readN(upIn, 4)
-                if (repHead[0].toInt() != 5 || repHead[1].toInt() != 0) {
-                    throw IllegalStateException("ujung terowongan gagal CONNECT (${repHead[1].toInt() and 0xff})")
-                }
-                // Lewati sisa alamat balasan (panjangnya tergantung ATYP).
-                when (repHead[3].toInt()) {
-                    1 -> readN(upIn, 4)
-                    3 -> readN(upIn, (readN(upIn, 1)[0].toInt() and 0xff))
-                    4 -> readN(upIn, 16)
-                    else -> throw IllegalStateException("ATYP balasan tidak dikenal")
-                }
-                readN(upIn, 2) // port balasan, diabaikan
-                // Fail-fast pompa (2026-12-12, obat aplikasi Muse
-                // menggantung): timeout baca 120 dtk — bila terowongan
-                // macet (KCP head-of-line, jendela penuh), read di
-                // pump melempar SocketTimeoutException, pump menutup
-                // kedua sisi, dan aplikasi me-retry ke terowongan
-                // sehat. 120 dtk sengaja longgar: stall by.U
-                // berdurasi menitan, jadi koneksi lambat-tapi-hidup
-                // tidak ikut terbunuh. Dulu 0 (tanpa timeout) —
-                // stream macet gantung diam selamanya.
-                up.soTimeout = 120_000
-            } catch (e: Exception) {
-                try { up.close() } catch (_: Exception) {}
-                upstream = null
-                // Balasan gagal ke HP (REP 5 = koneksi ditolak).
+            // Retry SEKALI bila greeting/stream gagal sebelum REP
+            // diterima: stream bisa ditolak server (slot kanal lama
+            // masih dipegang thread aplikasi, penjaga ABA) dan
+            // penolakan itu asinkron — tanpa retry koneksi aplikasi
+            // langsung mati REP 5 padahal percobaan berikutnya di
+            // kanal lain sehat (lapangan 2026-12-16: HTTPS timeout
+            // lalu HTTP langsung connection refused). REP bukan 0
+            // dari VPS adalah kegagalan dial NYATA: tidak di-retry,
+            // dan REP aslinya diteruskan ke aplikasi (dulu semua
+            // kegagalan diratakan jadi REP 5 tanpa log, jadi
+            // "connection refused" tidak membuktikan apa-apa).
+            var up: Socket? = null
+            var failRep = 5
+            var attempt = 0
+            while (up == null && attempt < 2) {
+                attempt++
+                val cand = Socket()
+                var repReceived: Int? = null
                 try {
-                    output.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0)); output.flush()
+                    cand.connect(InetSocketAddress("127.0.0.1", TUNNEL_TCP_PORT), 15000)
+                    cand.soTimeout = 15000
+                    val upIn = cand.getInputStream()
+                    val upOut = cand.getOutputStream()
+                    greetUpstreamNoAuth(upIn, upOut)
+                    // CONNECT ke ujung terowongan: alamat diteruskan
+                    // apa adanya (lihat addrBytes di atas).
+                    upOut.write(byteArrayOf(5, 1, 0) + addrBytes +
+                        byteArrayOf(((destPort shr 8) and 0xff).toByte(), (destPort and 0xff).toByte()))
+                    upOut.flush()
+                    val repHead = readN(upIn, 4)
+                    if (repHead[0].toInt() != 5 || repHead[1].toInt() != 0) {
+                        repReceived = repHead[1].toInt() and 0xff
+                        throw IllegalStateException("ujung terowongan gagal CONNECT ($repReceived)")
+                    }
+                    // Lewati sisa alamat balasan (panjangnya tergantung ATYP).
+                    when (repHead[3].toInt()) {
+                        1 -> readN(upIn, 4)
+                        3 -> readN(upIn, (readN(upIn, 1)[0].toInt() and 0xff))
+                        4 -> readN(upIn, 16)
+                        else -> throw IllegalStateException("ATYP balasan tidak dikenal")
+                    }
+                    readN(upIn, 2) // port balasan, diabaikan
+                    // Fail-fast pompa (2026-12-12): timeout baca 120 dtk
+                    // supaya stream macet tidak gantung selamanya;
+                    // cukup longgar untuk stall by.U berdurasi menitan.
+                    cand.soTimeout = 120_000
+                    up = cand
+                    upstream = cand
+                } catch (e: Exception) {
+                    try { cand.close() } catch (_: Exception) {}
+                    if (repReceived != null) {
+                        failRep = repReceived
+                        TunnelLog.add("SOCKS CONNECT ditolak ujung terowongan rep=$repReceived")
+                        break
+                    }
+                    TunnelLog.add("SOCKS stream gagal (percobaan $attempt): ${e.javaClass.simpleName} ${e.message ?: ""}")
+                    if (attempt >= 2) failRep = 5
+                }
+            }
+            if (up == null) {
+                try {
+                    output.write(byteArrayOf(5, failRep.toByte(), 0, 1, 0, 0, 0, 0, 0, 0)); output.flush()
                 } catch (_: Exception) {}
                 client.close(); return
             }
@@ -270,14 +291,14 @@ class SocksServer(private val port: Int) {
             output.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0))
             output.flush()
 
-            val upIn: InputStream = up.getInputStream()
+            val upIn: InputStream = up!!.getInputStream()
             val upOut: OutputStream = up.getOutputStream()
             // Half-close, bukan close penuh: EOF satu arah hanya
             // shutdownOutput lawan. close() dengan data belum terbaca
             // di kernel = RST ke tun2socks (ERR_CONNECTION_RESET)
             // dan memotong payload arah sebaliknya yang masih jalan.
             val t = thread(name = "local-up") {
-                pump(input, upOut) { try { up.shutdownOutput() } catch (_: Exception) {} }
+                pump(input, upOut) { try { up!!.shutdownOutput() } catch (_: Exception) {} }
             }
             pump(upIn, output) { try { client.shutdownOutput() } catch (_: Exception) {} }
             t.join(2000)

@@ -57,6 +57,14 @@ int pacer_try_send(embeng_pacer *p, uint64_t now_ms);
  * sesudahnya (prioritas data > poll, regresi 2026-12-15). */
 int pacer_try_send_reserve(embeng_pacer *p, uint64_t now_ms, double reserve);
 
+/* Kembalikan 1 token: query yang tokennya sudah dipotong ternyata
+ * TIDAK terkirim (ditolak gerbang in-flight/transport gagal).
+ * Tanpa refund, retry flush tiap ~3 ms selama in-flight jenuh
+ * membakar token secepat refill-nya: bucket tidak pernah terisi
+ * dan pipeline pulih jauh di bawah QPS nominal (lapangan
+ * 2026-12-16 CONNECT ok, ClientHello timeout). */
+void pacer_refund(embeng_pacer *p);
+
 /* ms sampai token berikutnya tersedia (0 bila boleh sekarang). */
 uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms);
 
@@ -88,6 +96,7 @@ void pacer_shared_set_max(embeng_pacer_shared *sp, double qps_max);
 int pacer_shared_try_send(embeng_pacer_shared *sp, uint64_t now_ms);
 int pacer_shared_try_send_reserve(embeng_pacer_shared *sp, uint64_t now_ms,
                                   double reserve);
+void pacer_shared_refund(embeng_pacer_shared *sp);
 void pacer_shared_on_result(embeng_pacer_shared *sp, int rtt_ms,
                             uint64_t now_ms);
 void pacer_shared_on_refused(embeng_pacer_shared *sp, uint64_t now_ms);

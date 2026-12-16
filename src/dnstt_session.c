@@ -222,7 +222,24 @@ struct dnstt_session {
  * balik ke 64 (satu baris ini). Riwayat: 16 -> 64 ("biar mentok",
  * 09 Des) -> 128 (eksperimen ini). */
 #define DNSTT_LOSS_WINDOW 100        /* kiriman per jendela hitung loss */
-#define DNSTT_IN_FLIGHT_STALE_MS 3000 /* query tak dijawab selama ini = hilang */
+#define DNSTT_IN_FLIGHT_STALE_MS 3000 /* lantai: query tak dijawab selama ini = hilang */
+/* Stale adaptif RTT: di RTT 2,35 dtk + jitter, ambang tetap 3 dtk
+ * menyatakan query sah sebagai hilang, lalu respons telatnya
+ * dilaporkan sukses juga (double-count) — loss terbaca >5%
+ * permanen, cap in-flight runtuh 128->16 (batas ENet 12, plafon
+ * ~5 QPS @RTT2,35) dan AIMD terkunci lantai. Ambang = 2,5x EWMA
+ * dijepit 3-8 dtk: query yang benar-benar hilang tetap bebas,
+ * yang cuma lambat tidak dihukum dua kali. */
+static uint32_t in_flight_stale_ms(dnstt_session *s) {
+    double ewma = dnstt_enet_pace_rtt_ewma(s->ks);
+    uint32_t stale = DNSTT_IN_FLIGHT_STALE_MS;
+    if (ewma > 0) {
+        uint32_t adapt = (uint32_t)(ewma * 2.5);
+        if (adapt > stale) stale = adapt;
+    }
+    if (stale > 8000) stale = 8000;
+    return stale;
+}
 static void session_update_response_budget(dnstt_session *s);
 static void sys_rng(uint8_t *buf, size_t n) {
     FILE *f = fopen("/dev/urandom", "rb");
@@ -1085,9 +1102,10 @@ static void *poll_main(void *arg) {
          * tapi per-kueri, bukan borongan, dan loss-nya terhitung
          * sehingga pemotong adaptif bisa bereaksi. */
         int expired = 0;
+        uint32_t stale_ms = in_flight_stale_ms(s);
         pthread_mutex_lock(&s->send_mu);
         while (s->loss_ring_len > 0 &&
-               (int32_t)(now - s->loss_ring[0].sent_ms) > DNSTT_IN_FLIGHT_STALE_MS) {
+               (int32_t)(now - s->loss_ring[0].sent_ms) > (int32_t)stale_ms) {
             loss_ring_remove(s, 0);
             s->loss_win_lost++;
             expired++;
@@ -1161,7 +1179,16 @@ static void *poll_main(void *arg) {
                                              self_clock ? 0 : 1);
             if (fr < 0) s->poll_now = 1; /* token/in-flight penuh:
              * pickup jangan hilang, coba lagi 40 ms berikut */
-            if (fr == 0 && (self_clock ||
+            /* Cek headroom in-flight SEBELUM memakan token reserve
+             * (timer poll sudah begitu; extra-poll belum): token
+             * untuk poll yang ditolak gerbang in-flight = budget
+             * data hangus. */
+            int extra_headroom;
+            pthread_mutex_lock(&s->send_mu);
+            extra_headroom = s->in_flight <
+                dnstt_enet_in_flight_limit(s->in_flight_cap);
+            pthread_mutex_unlock(&s->send_mu);
+            if (fr == 0 && extra_headroom && (self_clock ||
                             dnstt_enet_pace_poll(s->ks))) {
                 session_send_packet(s, NULL, 0);
             } else if (fr == 0) {
