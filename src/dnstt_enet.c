@@ -562,8 +562,8 @@ static void *svc_main(void *arg) {
                      * bandwidth/64, dihitung ulang tiap ACK/
                      * bandwidth-limit), jadi growth dinamis
                      * ikut terikat cap ini. */
-                    double win_max = s->is_server ? 98304 : 24576;
-                    if (win > win_max) win = win_max;
+                    double win_down = win > 49152 ? 49152 : win;
+                    double win_up = win > 24576 ? 24576 : win;
                     /* Cap window relatif MTU: 512 paket in-flight.
                      * Cap lama 64 paket = window ~5 KB di mode
                      * AAAA (host MTU 80): pada RTT DNS 1,6 dtk
@@ -574,10 +574,20 @@ static void *svc_main(void *arg) {
                      * x RTT di atas; win_max asimetris tetap
                      * mengikat (server 96 KB / client 24 KB). */
                     double win_cap = (double)s->host->mtu * 512.0;
-                    if (win > win_cap) win = win_cap < 4096 ? 4096 : win_cap;
+                    if (win_cap < 4096) win_cap = 4096;
+                    if (win_down > win_cap) win_down = win_cap;
+                    if (win_up > win_cap) win_up = win_cap;
+                    /* Asimetris sungguhan: ENet window kirim =
+                     * min(outgoing lokal, incoming lawan)/64.
+                     * Dulu incoming=outgoing=win sehingga cap
+                     * client 24KB mengikat downstream server
+                     * (cross-cap). Client incoming=down,
+                     * server outgoing=down. */
+                    double bw_in = s->is_server ? win_up : win_down;
+                    double bw_out = s->is_server ? win_down : win_up;
                     pthread_mutex_lock(&s->enet_mu);
                     enet_host_bandwidth_limit(s->host,
-                        (enet_uint32)(win * 64), (enet_uint32)(win * 64));
+                        (enet_uint32)(bw_in * 64), (enet_uint32)(bw_out * 64));
                     pthread_mutex_unlock(&s->enet_mu);
                 }
             }

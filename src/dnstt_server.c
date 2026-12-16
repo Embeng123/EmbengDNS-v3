@@ -38,7 +38,7 @@
                                            * ribu). 150 ms berada di batas bawah RTO
                                            * efektif: balasan (kosong) biasanya tiba
                                            * sebelum RTO memicu kirim-ulang. */
-#define QUEUE_SIZE 2048                   /* >= jendela kirim KCP terbesar
+#define QUEUE_SIZE 384                   /* >= jendela kirim KCP terbesar
                                            * (2048, dnstt_kcp_set_window di
                                            * server_main + nocwnd). Audit
                                            * 2026-12-12 menaikkannya 128->512
@@ -162,7 +162,7 @@ static int mode_capacity_cached(dnstt_mode mode, int limit) {
  * yang resolver iklankan belakangan (lihat komentar pembuatan sesi). */
 
 /* Batas wire respons per mode. Mode jalur by.U (A/AAAA/NAPTR/MX/
- * SRV/PTR/CNAME) dijepit 1400 TANPA pengecualian EDNS 4096:
+ * SRV/PTR/CNAME) dijepit 1232 (DNS Flag Day, aman MTU IPv6 1280) TANPA pengecualian EDNS 4096:
  * lapangan 2026-12-16 19:20 resolver meneruskan EDNS 4096 utuh,
  * respons terisi sampai wire ~4096 B, terfragmentasi UDP di
  * seluler dan hilang merata — handshake/ping kecil lolos,
@@ -174,8 +174,8 @@ static int response_limit(dnstt_mode mode, int edns) {
     if ((mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||
          mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||
          mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||
-         mode == DNSTT_MODE_CNAME) && limit > 1400)
-        limit = 1400;
+         mode == DNSTT_MODE_CNAME) && limit > 1232)
+        limit = 1232;
     return limit;
 }
 
@@ -1876,7 +1876,7 @@ static void send_record(dnstt_server *sv, record *rec) {
             nanosleep(&ts, NULL);
             continue;
         }
-        if (pkt_ms && (uint32_t)(dnstt_now_ms() - pkt_ms) > 10000) {
+        if (pkt_ms && (uint32_t)(dnstt_now_ms() - pkt_ms) > 3000) {
             free(pkt); /* basi: ENet retransmit bila masih perlu */
             continue;
         }

@@ -221,7 +221,7 @@ struct dnstt_session {
  * balik ke 64 (satu baris ini). Riwayat: 16 -> 64 ("biar mentok",
  * 09 Des) -> 128 (eksperimen ini). */
 #define DNSTT_LOSS_WINDOW 100        /* kiriman per jendela hitung loss */
-#define DNSTT_IN_FLIGHT_STALE_MS 2000 /* query tak dijawab selama ini = hilang */
+#define DNSTT_IN_FLIGHT_STALE_MS 3000 /* query tak dijawab selama ini = hilang */
 static void session_update_response_budget(dnstt_session *s);
 static void sys_rng(uint8_t *buf, size_t n) {
     FILE *f = fopen("/dev/urandom", "rb");
@@ -1833,7 +1833,13 @@ int dnstt_session_relay_alive(dnstt_session *s) {
 }
 static void session_update_response_budget(dnstt_session *s) {
     if (!s || !s->ks) return;
-    int cap = dnstt_server_mode_capacity(s->mode, s->edns_size);
+    int edns = s->edns_size;
+    if ((s->mode == DNSTT_MODE_A || s->mode == DNSTT_MODE_AAAA ||
+         s->mode == DNSTT_MODE_NAPTR || s->mode == DNSTT_MODE_MX ||
+         s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR ||
+         s->mode == DNSTT_MODE_CNAME) && edns > 1232)
+        edns = 1232; /* samakan cap server, BDP tidak overestimate 3,5x */
+    int cap = dnstt_server_mode_capacity(s->mode, edns);
     if (cap > 0) dnstt_enet_set_response_budget(s->ks, cap);
 }
 void dnstt_session_set_mode(dnstt_session *s, dnstt_mode mode) {

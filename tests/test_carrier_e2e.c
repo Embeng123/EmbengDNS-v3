@@ -209,10 +209,10 @@ static int srv_send(void *ctx, const void *addr, size_t addr_len,
     pthread_mutex_lock(&cnt_mu);
     g_seen_aaaa[idx] = 1;
     g_responses++;
-    if (n > 1400) g_big_responses++;
+    if (n > 1232) g_big_responses++;
     pthread_mutex_unlock(&cnt_mu);
     if (rnd_pct(15)) return 0;               /* loss downlink */
-    if (n > 1400 && rnd_pct(80)) return 0;   /* fragmentasi seluler */
+    if (n > 1232 && rnd_pct(80)) return 0;   /* fragmentasi seluler */
     uint8_t *copy = malloc(n); memcpy(copy, w, n);
     copy[0] = 0; copy[1] = 0;                /* DNS ID ditulis ulang */
     spawn_delayed(copy, n, 0, idx);
@@ -329,7 +329,7 @@ int main(void) {
             g_queries, g_responses, g_big_responses, g_dup_a,
             g_a_nodata, g_a_leak, g_edns_clamped);
     CHECK(g_big_responses == 0,
-          "respons AAAA tidak melebihi 1400 B (anti-fragmentasi)");
+          "respons AAAA tidak melebihi 1232 B (anti-fragmentasi)");
     CHECK(g_queries < 600, "query tidak banjir tak terkendali");
     CHECK(g_edns_clamped > 0, "clamp EDNS 1472 benar-benar jalan");
     CHECK(g_dup_a > 0, "duplikat qtype A resolver termodelkan");

@@ -210,8 +210,8 @@ size_t dnstt_dgram_max_plaintext_down_limit(dnstt_mode mode, int limit) {
     if ((mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||
          mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||
          mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||
-         mode == DNSTT_MODE_CNAME) && limit > 1400)
-        limit = 1400;
+         mode == DNSTT_MODE_CNAME) && limit > 1232)
+        limit = 1232;
     return dnstt_dgram_max_plaintext_down_for_capacity(
         mode, dnstt_server_mode_capacity(mode, limit));
 }
