@@ -272,10 +272,14 @@ class SocksServer(private val port: Int) {
 
             val upIn: InputStream = up.getInputStream()
             val upOut: OutputStream = up.getOutputStream()
+            // Half-close, bukan close penuh: EOF satu arah hanya
+            // shutdownOutput lawan. close() dengan data belum terbaca
+            // di kernel = RST ke tun2socks (ERR_CONNECTION_RESET)
+            // dan memotong payload arah sebaliknya yang masih jalan.
             val t = thread(name = "local-up") {
-                pump(input, upOut) { try { up.close() } catch (_: Exception) {} }
+                pump(input, upOut) { try { up.shutdownOutput() } catch (_: Exception) {} }
             }
-            pump(upIn, output) { try { client.close() } catch (_: Exception) {} }
+            pump(upIn, output) { try { client.shutdownOutput() } catch (_: Exception) {} }
             t.join(2000)
         } catch (e: Exception) {
             // Koneksi gagal/diputus di tengah: soket ditutup di finally.

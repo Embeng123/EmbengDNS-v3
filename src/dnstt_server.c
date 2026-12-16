@@ -713,14 +713,21 @@ static void *up_to_stream(void *arg) {
     uint8_t buf[16384];
     for (;;) {
         ssize_t n = read(r->fd, buf, sizeof buf);
-        if (n <= 0) break;
-        if (dnstt_enet_write(r->st, buf, (size_t)n) != 0) break;
+        if (n <= 0) {
+            if (n < 0) srv_log("stream %u up_to_stream read errno=%d", dnstt_enet_stream_id(r->st), errno);
+            break;
+        }
+        if (dnstt_enet_write(r->st, buf, (size_t)n) != 0) {
+            srv_log("stream %u up_to_stream enet_write gagal", dnstt_enet_stream_id(r->st));
+            break;
+        }
         /* smux_write mengembalikan 0 bila SEMUA byte sudah diantrekan
          * (bukan "sudah sampai di kabel" — thread penulis sesi yang
          * mengirim antrean ke transport). */
         if (r->stats) __atomic_add_fetch(&r->stats->down, (uint64_t)n, __ATOMIC_RELAXED);
     }
     dnstt_enet_close_stream(r->st);
+    dnstt_enet_stream_release(r->st);
     return NULL;
 }
 static void handle_stream(dnstt_server *sv, dnstt_enet_stream *st, uint32_t conv, stream_stats *stats,
@@ -767,9 +774,10 @@ static void handle_stream(dnstt_server *sv, dnstt_enet_stream *st, uint32_t conv
      * lain, dan mem-join `t` walau pthread_create bisa gagal (UB). */
     relay *r = malloc(sizeof *r);
     if (!r) { close(fd); dnstt_enet_close_stream(st); return; }
-    r->st = st; r->fd = fd; r->stats = stats;
+    r->st = dnstt_enet_stream_retain(st); r->fd = fd; r->stats = stats;
     pthread_t t;
     if (pthread_create(&t, NULL, up_to_stream, r) != 0) {
+        dnstt_enet_stream_release(r->st);
         free(r);
         close(fd);
         dnstt_enet_close_stream(st);
@@ -1267,6 +1275,7 @@ static void run_stream(struct stream_job *job) {
     } else {
         handle_stream(job->sv, job->st, job->conv, stats, NULL, 0);
     }
+    dnstt_enet_stream_release(job->st);
     /* Relay sudah di-join di dalam handle_stream, jadi counter final. */
     uint64_t up = stats ? __atomic_load_n(&stats->up, __ATOMIC_RELAXED) : 0;
     uint64_t down = stats ? __atomic_load_n(&stats->down, __ATOMIC_RELAXED) : 0;
