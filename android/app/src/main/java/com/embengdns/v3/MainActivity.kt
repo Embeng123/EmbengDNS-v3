@@ -1099,7 +1099,7 @@ class MainActivity : AppCompatActivity() {
             scrollContent.scrollY + scrollContent.height >= child.height - threshold
         // Tampilkan ekornya saja: layout teks 100 rb char tiap
         // flush tetap berat di HP kelas A51 walau sudah digabung.
-        tvLog.text = if (full.length > 20000) full.substring(full.length - 20000) else full
+        tvLog.visibility = View.VISIBLE; scrollContent.visibility = View.VISIBLE; tvLog.alpha = 1f; tvLog.text = when { full.isBlank() -> "EmbengDNS — log siap. Ketuk SAMBUNGKAN."; full.length > 20000 -> full.substring(full.length - 20000); else -> full }; tvLog.requestLayout(); scrollContent.requestLayout()
         if (nearBottom) {
             scrollContent.post {
                 scrollContent.fullScroll(View.FOCUS_DOWN)
@@ -1129,7 +1129,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) { "?" }
             "EmbengDNS v$ver — log siap. Ketuk SAMBUNGKAN."
         }
-        TunnelLog.listener = { full ->
+        tvLog.visibility = View.VISIBLE; scrollContent.visibility = View.VISIBLE; tvLog.alpha = 1f; scrollContent.post { scrollContent.fullScroll(View.FOCUS_DOWN) }; TunnelLog.listener = { full ->
             pendingLogText = full
             if (!logFlushScheduled) {
                 logFlushScheduled = true
@@ -1349,7 +1349,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnClearLog.setOnClickListener {
             TunnelLog.clear()
-            tvLog.text = ""
+            tvLog.text = "EmbengDNS — log siap. Ketuk SAMBUNGKAN."
         }
 
         layoutProfiles = findViewById(R.id.layoutProfiles)
