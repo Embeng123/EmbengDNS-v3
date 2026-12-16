@@ -82,6 +82,8 @@ static int wq_pop(struct wq *q, uint8_t *out, size_t cap, int timeout_ms) {
 /* ===== operator: tunda/jitter/loss/dup/clamp/ID/fragmentasi ===== */
 static struct wq q_c2s, q_s2c[2];
 static long g_queries, g_responses, g_big_responses;
+static long g_dup_a, g_a_nodata, g_a_leak, g_edns_clamped;
+static int g_seen_aaaa[2]; /* respons AAAA pertama: sesudah ini data di respons A = bocor */
 static pthread_mutex_t cnt_mu = PTHREAD_MUTEX_INITIALIZER;
 
 struct delayed { uint8_t *data; size_t len; int to_server; int idx; };
@@ -140,16 +142,39 @@ static int tp_send(void *ctx, const uint8_t *w, size_t n) {
         }
         pthread_mutex_unlock(&rl_mu);
     }
-    /* Jepit EDNS ke 1472 seperti resolver operator. */
+    /* Jepit EDNS ke 1472 seperti resolver operator. OPT selalu
+     * 11 byte terakhir wire; scan lama tidak pernah mencapainya
+     * (i+11<n) jadi clamp tidak pernah jalan. */
     uint8_t *copy = malloc(n); memcpy(copy, w, n);
-    for (size_t i = 12; i + 11 < n; i++) {
-        if (copy[i] == 0 && copy[i + 1] == 41) {
-            int sz = (copy[i + 3] << 8) | copy[i + 4];
-            if (sz > 1472) { copy[i + 3] = 1472 >> 8; copy[i + 4] = 1472 & 0xff; }
-            break;
+    if (n >= 11 && copy[n - 11] == 0 && copy[n - 10] == 0 &&
+        copy[n - 9] == 41) {
+        int sz = (copy[n - 8] << 8) | copy[n - 7];
+        if (sz > 1472) {
+            copy[n - 8] = 1472 >> 8; copy[n - 7] = 1472 & 0xff;
+            pthread_mutex_lock(&cnt_mu); g_edns_clamped++;
+            pthread_mutex_unlock(&cnt_mu);
         }
     }
     spawn_delayed(copy, n, 1, pt->idx);
+    /* Resolver operator menggandakan query non-A jadi qtype A
+     * qname identik (dual-stack prefetch, lapangan 2026-12-16:
+     * semua sesi lahir mode=a lalu promosi). Salinan A balapan
+     * dengan aslinya; respons A ditelan resolver di srv_send. */
+    {
+        size_t i = 12;
+        while (i < n && copy[i]) i += (size_t)copy[i] + 1;
+        if (i + 4 < n) {
+            int qt = (copy[i + 1] << 8) | copy[i + 2];
+            if (qt != 1) {
+                uint8_t *dup = malloc(n); memcpy(dup, copy, n);
+                dup[i + 1] = 0; dup[i + 2] = 1;
+                pthread_mutex_lock(&cnt_mu); g_dup_a++;
+                pthread_mutex_unlock(&cnt_mu);
+                spawn_delayed(dup, n, 1, pt->idx);
+                free(dup);
+            }
+        }
+    }
     if (rnd_pct(5)) spawn_delayed(copy, n, 1, pt->idx); /* duplikat */
     free(copy);
     return 0;
@@ -163,7 +188,26 @@ static int srv_send(void *ctx, const void *addr, size_t addr_len,
     (void)ctx;
     int idx = (addr && addr_len == sizeof(int)) ? *(const int *)addr : 0;
     if (idx < 0 || idx > 1) idx = 0;
+    /* Respons qtype A ditelan resolver (dia yang bertanya A,
+     * klien AAAA tidak pernah melihatnya). Hitung NODATA murni
+     * vs kebocoran data ke respons A sesudah promosi. */
+    {
+        size_t i = 12;
+        while (i < n && w[i]) i += (size_t)w[i] + 1;
+        if (i + 4 < n && w[i + 1] == 0 && w[i + 2] == 1) {
+            int an = (w[6] << 8) | w[7];
+            pthread_mutex_lock(&cnt_mu);
+            if (an == 0 && (w[3] & 0x0f) == 0) g_a_nodata++;
+            /* Sebelum promosi sesi lahir mode A: respons hello
+             * format A sah. Bocor hanya bila data A muncul
+             * sesudah respons AAAA pertama terlihat. */
+            else if (an > 0 && g_seen_aaaa[idx]) g_a_leak++;
+            pthread_mutex_unlock(&cnt_mu);
+            return 0;
+        }
+    }
     pthread_mutex_lock(&cnt_mu);
+    g_seen_aaaa[idx] = 1;
     g_responses++;
     if (n > 1400) g_big_responses++;
     pthread_mutex_unlock(&cnt_mu);
@@ -281,11 +325,16 @@ int main(void) {
         }
         CHECK(echo_ms < 25000, "echo jauh sebelum deadline");
     }
-    fprintf(stderr, "queries=%ld responses=%ld big=%ld\n",
-            g_queries, g_responses, g_big_responses);
+    fprintf(stderr, "queries=%ld responses=%ld big=%ld dup_a=%ld nodata=%ld leak=%ld clamped=%ld\n",
+            g_queries, g_responses, g_big_responses, g_dup_a,
+            g_a_nodata, g_a_leak, g_edns_clamped);
     CHECK(g_big_responses == 0,
           "respons AAAA tidak melebihi 1400 B (anti-fragmentasi)");
     CHECK(g_queries < 600, "query tidak banjir tak terkendali");
+    CHECK(g_edns_clamped > 0, "clamp EDNS 1472 benar-benar jalan");
+    CHECK(g_dup_a > 0, "duplikat qtype A resolver termodelkan");
+    CHECK(g_a_nodata > 0, "duplikat A dijawab NODATA");
+    CHECK(g_a_leak == 0, "data tidak bocor ke respons A");
     if (fail) { fprintf(stderr, "test_carrier_e2e GAGAL\n"); return 1; }
     fprintf(stderr, "test_carrier_e2e OK\n");
     return 0;
