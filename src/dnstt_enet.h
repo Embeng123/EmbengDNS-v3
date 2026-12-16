@@ -53,6 +53,11 @@ long dnstt_enet_read(dnstt_enet_stream *st, uint8_t *buf, size_t len);
 long dnstt_enet_read_some(dnstt_enet_stream *st, uint8_t *buf, size_t cap);
 long dnstt_enet_read_some_timeout(dnstt_enet_stream *st, uint8_t *buf, size_t cap, int timeout_ms);
 int dnstt_enet_close_stream(dnstt_enet_stream *st);
+/* Handle menangkap generasi slot; retain per thread pemakai,
+ * release saat thread selesai. Slot tidak dipakai ulang selama
+ * handle hidup (anti ABA stream lama mencuri/menutup stream baru). */
+dnstt_enet_stream *dnstt_enet_stream_retain(dnstt_enet_stream *st);
+void dnstt_enet_stream_release(dnstt_enet_stream *st);
 uint32_t dnstt_enet_stream_id(const dnstt_enet_stream *st);
 /* Tandai mati + bangunkan semua pembaca/penulis (tanpa bebaskan). */
 void dnstt_enet_kill(dnstt_enet_session *s);

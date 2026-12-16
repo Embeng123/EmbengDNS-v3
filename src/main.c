@@ -199,6 +199,7 @@ static void *stream_to_tcp(void *arg) {
     }
 done:
     shutdown(c->fd, SHUT_WR);
+    dnstt_enet_stream_release(c->st);
     ctx_release(c);
     return NULL;
 }
@@ -206,6 +207,7 @@ static void *handle_conn(void *arg) {
     struct conn_ctx *c = arg;
     c->st = open_stream_any();
     if (!c->st) { close(c->fd); free(c); return NULL; }
+    dnstt_enet_stream_retain(c->st); /* milik stream_to_tcp */
     fputs(".\n", stderr);
     pthread_t t;
     pthread_create(&t, NULL, stream_to_tcp, c);
@@ -218,6 +220,7 @@ static void *handle_conn(void *arg) {
     }
     dnstt_enet_close_stream(c->st);
     shutdown(c->fd, SHUT_RD);
+    dnstt_enet_stream_release(c->st);
     ctx_release(c);
     return NULL;
 }
@@ -240,11 +243,13 @@ static void start_relay_stream(dnstt_session *sess, dnstt_enet_session *enet) {
     if (dnstt_enet_write(st, dnstt_udp_relay_magic, DNSTT_UDP_RELAY_MAGIC_LEN) != 0) {
         fputs(".\n", stderr);
         dnstt_enet_close_stream(st);
+        dnstt_enet_stream_release(st);
         return;
     }
     if (dnstt_session_attach_relay_stream(sess, st) != 0) {
         fputs(".\n", stderr);
         dnstt_enet_close_stream(st);
+        dnstt_enet_stream_release(st);
         return;
     }
     fputs(".\n", stderr);

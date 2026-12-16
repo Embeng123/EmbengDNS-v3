@@ -82,15 +82,28 @@ int dnstt_enet_set_tunnel_count(int n) {
 }
 
 typedef struct out_node { uint8_t *data; size_t len; int prio; struct out_node *next; } out_node;
-struct dnstt_enet_stream {
+/* Slot kanal tetap; handle yang diserahkan ke aplikasi adalah
+ * wrapper heap yang menangkap generasi. Dulu aplikasi memegang
+ * pointer slot langsung: slot bebas+dipakai ulang membuat thread
+ * lama membaca/menulis/menutup stream generasi baru (ABA,
+ * lapangan 2026-12-16 CONNECT ok payload reset). Slot hanya
+ * boleh dipakai ulang bila app_refs==0 (semua handle dilepas). */
+typedef struct stream_slot {
     dnstt_enet_session *sess;
     int channel;
     uint32_t gen;
-    int used;          /* slot terpakai aliran ini */
-    int accepted;      /* sudah diserahkan ke accept (server) / dibuka (client) */
+    int used;
+    int accepted;
+    int queued;        /* sedang di accept_q (anti antre ganda) */
+    int app_refs;      /* handle hidup yang menunjuk slot ini */
     int fin_sent, fin_recv;
-    int recv_error;    /* data reliable tidak muat: aliran ditutup, bukan hilang diam-diam */
+    int recv_error;
     uint8_t *buf; size_t buf_len, buf_cap, buf_off;
+} stream_slot;
+struct dnstt_enet_stream {
+    stream_slot *slot;
+    uint32_t gen;      /* generasi saat handle dibuat */
+    atomic_int refs;
 };
 struct dnstt_enet_session {
     uint32_t conv;
@@ -122,8 +135,8 @@ struct dnstt_enet_session {
     uint32_t pace_last_sent, pace_last_lost; /* statistik ENet server */
     out_node *out_head, *out_tail;
     int out_count;
-    dnstt_enet_stream streams[DNSTT_ENET_MAX_STREAMS];
-    dnstt_enet_stream *accept_q[DNSTT_ENET_MAX_STREAMS + 1]; /* +1: ring tidak membuang slot terakhir */
+    stream_slot streams[DNSTT_ENET_MAX_STREAMS];
+    stream_slot *accept_q[DNSTT_ENET_MAX_STREAMS + 1]; /* +1: ring tidak membuang slot terakhir */
     int accept_head, accept_tail;
     uint32_t next_gen;
     uint8_t srv_hello[DNSTT_PSK_HELLO_LEN];
@@ -387,13 +400,13 @@ static int send_hello(dnstt_enet_session *s) {
 }
 
 /* ----- aliran ----- */
-static void stream_reset_locked(dnstt_enet_stream *st) {
-    st->used = 0; st->accepted = 0;
+static void stream_reset_locked(stream_slot *st) {
+    st->used = 0; st->accepted = 0; st->queued = 0;
     st->fin_sent = 0; st->fin_recv = 0; st->recv_error = 0;
     st->buf_len = 0; st->buf_off = 0;
 }
-static void maybe_free_slot_locked(dnstt_enet_stream *st) {
-    if (st->used && st->fin_sent && st->fin_recv && st->buf_off >= st->buf_len)
+static void maybe_free_slot_locked(stream_slot *st) {
+    if (st->used && st->app_refs == 0 && st->fin_sent && st->fin_recv && st->buf_off >= st->buf_len)
         stream_reset_locked(st);
 }
 static int send_ctrl(dnstt_enet_session *s, int channel, uint32_t gen,
@@ -423,36 +436,38 @@ static void handle_receive(dnstt_enet_session *s, int channel,
     uint8_t type = data[0];
     uint32_t gen = (uint32_t)data[1] | ((uint32_t)data[2] << 8) |
                    ((uint32_t)data[3] << 16) | ((uint32_t)data[4] << 24);
+    int reject_gen = 0;
     pthread_mutex_lock(&s->mu);
-    dnstt_enet_stream *st = &s->streams[channel];
+    stream_slot *st = &s->streams[channel];
     if (type == 'O') {
-        if (st->used && st->gen != gen) {
-            /* Slot dipakai ulang generasi baru sementara slot lama
-             * di sini belum bebas (buffer belum terkuras/app belum
-             * tutup): dulu O diabaikan diam-diam dan semua D
-             * generasi baru dibuang — stream mati di byte 0 tanpa
-             * FIN. Generasi baru menang; pembaca lama melihat FIN. */
-            stream_reset_locked(st);
-        }
-        if (!st->used) {
-            stream_reset_locked(st);
-            st->used = 1; st->gen = gen;
-            int nt = (s->accept_tail + 1) % (DNSTT_ENET_MAX_STREAMS + 1);
-            if (nt != s->accept_head) {
-                s->accept_q[s->accept_tail] = st;
-                s->accept_tail = nt;
-            } else {
-                /* Antrean accept penuh: jangan tandai slot terpakai
-                 * tanpa pernah diserahkan (bocor slot). Tutup
-                 * aliran ini; pengirim melihat FIN/error. */
+        if (st->used && st->gen != gen && st->app_refs > 0) {
+            /* Slot lama masih dipegang thread aplikasi: me-resetnya
+             * membuat thread lama mencuri/menutup stream baru (ABA).
+             * Tolak generasi baru dengan F; pengirim gagal bersih dan
+             * retry di kanal lain, stream lama tidak tercemar. */
+            reject_gen = 1;
+            fprintf(stderr, "embengdns-enet: O ditolak kanal %d gen %u (slot lama refs %d)\n",
+                    channel, gen, st->app_refs);
+        } else {
+            if (st->used && st->gen != gen) stream_reset_locked(st);
+            if (!st->used) {
                 stream_reset_locked(st);
+                st->used = 1; st->gen = gen;
+                int nt = (s->accept_tail + 1) % (DNSTT_ENET_MAX_STREAMS + 1);
+                if (nt != s->accept_head && !st->queued) {
+                    s->accept_q[s->accept_tail] = st;
+                    s->accept_tail = nt;
+                    st->queued = 1;
+                } else {
+                    stream_reset_locked(st);
+                    reject_gen = 1;
+                }
             }
         }
     } else if (st->used && st->gen == gen) {
         if (type == 'D' && len > HDR_LEN) {
             size_t add = len - HDR_LEN;
             if (st->recv_error) {
-                /* aliran sudah ditutup karena overflow */
             } else if (st->buf_len - st->buf_off + add <= RECV_BUF_MAX) {
                 if (st->buf_off > 0 && st->buf_off == st->buf_len) {
                     st->buf_len = 0; st->buf_off = 0;
@@ -467,10 +482,6 @@ static void handle_receive(dnstt_enet_session *s, int channel,
                     memcpy(st->buf + st->buf_len, data + HDR_LEN, add);
                     st->buf_len += add;
                 } else {
-                    /* realloc gagal: JANGAN buang byte reliable
-                     * diam-diam (ENet menganggap terkirim; aliran
-                     * korup/hang). Tutup aliran sesudah buffer
-                     * yang ada terkuras: pembaca melihat error. */
                     st->fin_recv = 1; st->recv_error = 1;
                 }
             } else {
@@ -483,6 +494,7 @@ static void handle_receive(dnstt_enet_session *s, int channel,
     }
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->mu);
+    if (reject_gen) send_ctrl(s, channel, gen, 'F', NULL, 0);
 }
 
 /* ----- thread servis ----- */
@@ -531,6 +543,10 @@ static void *svc_main(void *arg) {
             } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
                 pthread_mutex_lock(&s->mu);
                 s->connected = 0;
+                /* FIN-kan semua stream: pembaca lama menggantung
+                 * selamanya, penulis gagal tanpa F terkirim. */
+                for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++)
+                    if (s->streams[i].used) s->streams[i].fin_recv = 1;
                 pthread_cond_broadcast(&s->cond);
                 pthread_mutex_unlock(&s->mu);
             }
@@ -757,7 +773,10 @@ static void reset_streams_preconnect(dnstt_enet_session *s) {
     pthread_mutex_lock(&s->mu);
     if (!s->connected) {
         for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++)
-            stream_reset_locked(&s->streams[i]);
+            if (s->streams[i].app_refs == 0)
+                stream_reset_locked(&s->streams[i]);
+            else
+                s->streams[i].fin_recv = 1;
         s->accept_head = s->accept_tail = 0;
     }
     pthread_cond_broadcast(&s->cond);
@@ -1002,41 +1021,70 @@ int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
     return 0;
 }
 
+static dnstt_enet_stream *handle_new(stream_slot *slot) {
+    dnstt_enet_stream *h = malloc(sizeof *h);
+    if (!h) return NULL;
+    h->slot = slot; h->gen = slot->gen;
+    atomic_init(&h->refs, 1);
+    slot->app_refs++;
+    return h;
+}
+dnstt_enet_stream *dnstt_enet_stream_retain(dnstt_enet_stream *h) {
+    if (h) atomic_fetch_add(&h->refs, 1);
+    return h;
+}
+void dnstt_enet_stream_release(dnstt_enet_stream *h) {
+    if (!h) return;
+    if (atomic_fetch_sub(&h->refs, 1) != 1) return;
+    stream_slot *slot = h->slot;
+    dnstt_enet_session *s = slot->sess;
+    pthread_mutex_lock(&s->mu);
+    if (slot->app_refs > 0) slot->app_refs--;
+    maybe_free_slot_locked(slot);
+    pthread_cond_broadcast(&s->cond);
+    pthread_mutex_unlock(&s->mu);
+    free(h);
+}
 dnstt_enet_stream *dnstt_enet_open_stream(dnstt_enet_session *s) {
     if (!s) return NULL;
     pthread_mutex_lock(&s->mu);
-    dnstt_enet_stream *st = NULL;
+    stream_slot *slot = NULL;
     for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++) {
-        if (!s->streams[i].used) { st = &s->streams[i]; break; }
+        if (!s->streams[i].used && s->streams[i].app_refs == 0) { slot = &s->streams[i]; break; }
     }
-    if (!st || s->dead) { pthread_mutex_unlock(&s->mu); return NULL; }
-    stream_reset_locked(st);
-    st->used = 1; st->accepted = 1;
-    st->gen = ++s->next_gen;
-    int channel = st->channel;
-    uint32_t gen = st->gen;
+    if (!slot || s->dead) { pthread_mutex_unlock(&s->mu); return NULL; }
+    stream_reset_locked(slot);
+    slot->used = 1; slot->accepted = 1;
+    slot->gen = ++s->next_gen;
+    int channel = slot->channel;
+    uint32_t gen = slot->gen;
+    dnstt_enet_stream *h = handle_new(slot);
     pthread_mutex_unlock(&s->mu);
+    if (!h) return NULL;
     if (send_ctrl(s, channel, gen, 'O', NULL, 0) != 0) {
         pthread_mutex_lock(&s->mu);
-        stream_reset_locked(st);
+        if (slot->gen == gen) { slot->fin_sent = 1; slot->fin_recv = 1; }
         pthread_mutex_unlock(&s->mu);
+        dnstt_enet_stream_release(h);
         return NULL;
     }
-    return st;
+    return h;
 }
 dnstt_enet_stream *dnstt_enet_accept_stream(dnstt_enet_session *s) {
     if (!s) return NULL;
     pthread_mutex_lock(&s->mu);
     while (s->accept_head == s->accept_tail && !s->dead)
         pthread_cond_wait(&s->cond, &s->mu);
-    dnstt_enet_stream *st = NULL;
+    dnstt_enet_stream *h = NULL;
     if (s->accept_head != s->accept_tail) {
-        st = s->accept_q[s->accept_head];
+        stream_slot *slot = s->accept_q[s->accept_head];
         s->accept_head = (s->accept_head + 1) % (DNSTT_ENET_MAX_STREAMS + 1);
-        st->accepted = 1;
+        slot->queued = 0;
+        slot->accepted = 1;
+        h = handle_new(slot);
     }
     pthread_mutex_unlock(&s->mu);
-    return st;
+    return h;
 }
 static uint32_t in_transit(dnstt_enet_session *s) {
     pthread_mutex_lock(&s->enet_mu);
@@ -1054,69 +1102,79 @@ static uint32_t intransit_limit(dnstt_enet_session *s) {
     uint32_t w = s->peer ? s->peer->windowSize : 0;
     pthread_mutex_unlock(&s->enet_mu);
     uint32_t lim = w * 2;
-    if (lim < 16384) lim = 16384; /* lantai 16 KB: hold baca SOCKS 16-24 KB */
+    if (lim < 16384) lim = 16384;
     if (lim > 98304) lim = 98304;
     return lim;
 }
-int dnstt_enet_write(dnstt_enet_stream *st, const uint8_t *buf, size_t len) {
-    if (!st) return -1;
-    dnstt_enet_session *s = st->sess;
+static int handle_bad_locked(dnstt_enet_stream *h) {
+    stream_slot *slot = h->slot;
+    return !slot->used || slot->gen != h->gen || slot->fin_sent;
+}
+int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
+    if (!h) return -1;
+    dnstt_enet_session *s = h->slot->sess;
     size_t off = 0;
     while (off < len) {
         if (s->dead) return -1;
         while (in_transit(s) > intransit_limit(s) && !s->dead) {
+            pthread_mutex_lock(&s->mu);
+            int bad = handle_bad_locked(h) || h->slot->fin_recv;
+            pthread_mutex_unlock(&s->mu);
+            if (bad) return -1;
             struct timespec ts = { 0, 5 * 1000 * 1000 };
             nanosleep(&ts, NULL);
         }
         size_t chunk = len - off > WRITE_CHUNK ? WRITE_CHUNK : len - off;
         pthread_mutex_lock(&s->mu);
-        int channel = st->channel; uint32_t gen = st->gen;
-        int bad = !st->used || st->fin_sent;
+        int channel = h->slot->channel;
+        int bad = handle_bad_locked(h);
         pthread_mutex_unlock(&s->mu);
         if (bad) return -1;
-        if (send_ctrl(s, channel, gen, 'D', buf + off, chunk) != 0) return -1;
+        if (send_ctrl(s, channel, h->gen, 'D', buf + off, chunk) != 0) return -1;
         off += chunk;
     }
     return 0;
 }
-int dnstt_enet_write_try_all(dnstt_enet_stream *st, const uint8_t *buf, size_t len) {
-    if (!st) return -1;
-    dnstt_enet_session *s = st->sess;
+int dnstt_enet_write_try_all(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
+    if (!h) return -1;
+    dnstt_enet_session *s = h->slot->sess;
     if (s->dead || in_transit(s) > intransit_limit(s) * 2) return -1;
     size_t off = 0;
     while (off < len) {
         size_t chunk = len - off > WRITE_CHUNK ? WRITE_CHUNK : len - off;
         pthread_mutex_lock(&s->mu);
-        int channel = st->channel; uint32_t gen = st->gen;
-        int bad = !st->used || st->fin_sent;
+        int channel = h->slot->channel;
+        int bad = handle_bad_locked(h);
         pthread_mutex_unlock(&s->mu);
         if (bad) return -1;
-        if (send_ctrl(s, channel, gen, 'D', buf + off, chunk) != 0) return -1;
+        if (send_ctrl(s, channel, h->gen, 'D', buf + off, chunk) != 0) return -1;
         off += chunk;
     }
     return 0;
 }
-static long read_common(dnstt_enet_stream *st, uint8_t *buf, size_t cap,
+static long read_common(dnstt_enet_stream *h, uint8_t *buf, size_t cap,
                         int exact, int timeout_ms) {
-    if (!st) return -1;
-    if (cap == 0) return 0; /* baca 0 byte (payload relay kosong) */
-    dnstt_enet_session *s = st->sess;
+    if (!h) return -1;
+    if (cap == 0) return 0;
+    stream_slot *slot = h->slot;
+    dnstt_enet_session *s = slot->sess;
     size_t got = 0;
     uint32_t deadline = timeout_ms >= 0 ? dnstt_now_ms() + (uint32_t)timeout_ms : 0;
     pthread_mutex_lock(&s->mu);
     for (;;) {
-        size_t avail = st->buf_len - st->buf_off;
+        if (slot->gen != h->gen || !slot->used) break;
+        size_t avail = slot->buf_len - slot->buf_off;
         if (avail > 0) {
             size_t take = avail < cap - got ? avail : cap - got;
-            memcpy(buf + got, st->buf + st->buf_off, take);
-            st->buf_off += take;
+            memcpy(buf + got, slot->buf + slot->buf_off, take);
+            slot->buf_off += take;
             got += take;
-            if (st->buf_off == st->buf_len) { st->buf_len = 0; st->buf_off = 0; }
-            maybe_free_slot_locked(st);
+            if (slot->buf_off == slot->buf_len) { slot->buf_len = 0; slot->buf_off = 0; }
+            maybe_free_slot_locked(slot);
             if (!exact || got == cap) break;
             continue;
         }
-        if (st->fin_recv || s->dead || !st->used) break;
+        if (slot->fin_recv || s->dead) break;
         if (timeout_ms >= 0) {
             uint32_t now = dnstt_now_ms();
             if ((int32_t)(now - deadline) >= 0) break;
@@ -1131,37 +1189,43 @@ static long read_common(dnstt_enet_stream *st, uint8_t *buf, size_t cap,
             pthread_cond_wait(&s->cond, &s->mu);
         }
     }
-    int fin = st->fin_recv || s->dead || !st->used;
+    int fin = slot->gen != h->gen || !slot->used || slot->fin_recv || s->dead;
     pthread_mutex_unlock(&s->mu);
     if (got > 0) return (long)got;
     if (fin) return exact ? -1 : 0;
-    return -2; /* timeout */
+    return -2;
 }
-long dnstt_enet_read(dnstt_enet_stream *st, uint8_t *buf, size_t len) {
-    long r = read_common(st, buf, len, 1, -1);
+long dnstt_enet_read(dnstt_enet_stream *h, uint8_t *buf, size_t len) {
+    long r = read_common(h, buf, len, 1, -1);
     return r == -2 ? -1 : r;
 }
-long dnstt_enet_read_some(dnstt_enet_stream *st, uint8_t *buf, size_t cap) {
-    long r = read_common(st, buf, cap, 0, -1);
+long dnstt_enet_read_some(dnstt_enet_stream *h, uint8_t *buf, size_t cap) {
+    long r = read_common(h, buf, cap, 0, -1);
     return r == -2 ? -1 : r;
 }
-long dnstt_enet_read_some_timeout(dnstt_enet_stream *st, uint8_t *buf, size_t cap, int timeout_ms) {
-    return read_common(st, buf, cap, 0, timeout_ms);
+long dnstt_enet_read_some_timeout(dnstt_enet_stream *h, uint8_t *buf, size_t cap, int timeout_ms) {
+    return read_common(h, buf, cap, 0, timeout_ms);
 }
-int dnstt_enet_close_stream(dnstt_enet_stream *st) {
-    if (!st) return -1;
-    dnstt_enet_session *s = st->sess;
+int dnstt_enet_close_stream(dnstt_enet_stream *h) {
+    if (!h) return -1;
+    stream_slot *slot = h->slot;
+    dnstt_enet_session *s = slot->sess;
     pthread_mutex_lock(&s->mu);
-    if (!st->used || st->fin_sent) { pthread_mutex_unlock(&s->mu); return 0; }
-    st->fin_sent = 1;
-    int channel = st->channel; uint32_t gen = st->gen;
-    maybe_free_slot_locked(st);
+    if (!slot->used || slot->gen != h->gen || slot->fin_sent) {
+        pthread_mutex_unlock(&s->mu); return 0;
+    }
+    slot->fin_sent = 1;
+    int channel = slot->channel;
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->mu);
-    return send_ctrl(s, channel, gen, 'F', NULL, 0);
+    int rc = send_ctrl(s, channel, h->gen, 'F', NULL, 0);
+    pthread_mutex_lock(&s->mu);
+    maybe_free_slot_locked(slot);
+    pthread_mutex_unlock(&s->mu);
+    return rc;
 }
 uint32_t dnstt_enet_stream_id(const dnstt_enet_stream *st) {
-    return st ? (uint32_t)st->channel + 1 : 0;
+    return st ? (uint32_t)st->slot->channel + 1 : 0;
 }
 void dnstt_enet_kill(dnstt_enet_session *s) {
     if (!s) return;

@@ -201,7 +201,10 @@ static void *pump_one(void *arg) {
     uint8_t buf[16384];
     for (;;) {
         ssize_t n = recv(p->from, buf, sizeof buf, 0);
-        if (n <= 0) break;
+        if (n <= 0) {
+            if (n < 0) fprintf(stderr, "embengdns-socks5: pompa recv errno=%d\n", errno);
+            break;
+        }
         size_t off = 0;
         while (off < (size_t)n) {
             ssize_t w = send(p->to, buf + off, (size_t)n - off, 0);
@@ -379,7 +382,10 @@ static void *socks5_conn(void *arg) {
         uint8_t buf[16384];
         for (;;) {
             ssize_t n = recv(fd, buf, sizeof buf, 0);
-            if (n <= 0) break;
+            if (n <= 0) {
+                if (n < 0) fprintf(stderr, "embengdns-socks5: pompa utama recv errno=%d\n", errno);
+                break;
+            }
             size_t off = 0;
             while (off < (size_t)n) {
                 ssize_t w = send(up, buf + off, (size_t)n - off, 0);

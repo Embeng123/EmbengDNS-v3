@@ -47,6 +47,7 @@ static void *server_thread(void *arg) {
             if (dnstt_enet_write(st, buf, (size_t)n) != 0) break;
         }
         dnstt_enet_close_stream(st);
+        dnstt_enet_stream_release(st);
     }
 }
 void *swap_server(void *arg) {
@@ -89,9 +90,29 @@ int main(void) { setvbuf(stdout,NULL,_IONBF,0);
         }
         if (memcmp(data, back, total) != 0) { printf("GAGAL data beda\n"); return 1; }
         dnstt_enet_close_stream(st);
+        dnstt_enet_stream_release(st);
         free(data); free(back);
         printf("aliran %d echo 8KB loss10%%: OK\n", round);
     }
+    /* ABA reuse: 20 aliran berurutan memaksa kanal dipakai ulang;
+     * handle lama tidak boleh mencuri/menutup aliran baru. */
+    for (int round = 0; round < 20; round++) {
+        dnstt_enet_stream *st = dnstt_enet_open_stream(g_client);
+        if (!st) { printf("GAGAL open reuse %d\n", round); return 1; }
+        uint8_t data[512], back[512];
+        for (size_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(i + round);
+        if (dnstt_enet_write(st, data, sizeof data) != 0) { printf("GAGAL write reuse %d\n", round); return 1; }
+        size_t got = 0;
+        while (got < sizeof data) {
+            long n = dnstt_enet_read_some(st, back + got, sizeof data - got);
+            if (n <= 0) { printf("GAGAL read reuse %d got=%zu\n", round, got); return 1; }
+            got += (size_t)n;
+        }
+        if (memcmp(data, back, sizeof data) != 0) { printf("GAGAL data reuse %d\n", round); return 1; }
+        dnstt_enet_close_stream(st);
+        dnstt_enet_stream_release(st);
+    }
+    printf("reuse kanal 20x echo 512B: OK\n");
     uint32_t unacked, retrans;
     dnstt_enet_stats(g_client, &unacked, &retrans);
     printf("stats unacked=%u lost=%u\n", unacked, retrans);
