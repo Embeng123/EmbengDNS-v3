@@ -212,7 +212,9 @@ static void *handle_conn(void *arg) {
     pthread_t t;
     pthread_create(&t, NULL, stream_to_tcp, c);
     pthread_detach(t);
-    uint8_t buf[16384];
+    /* Unit 2 KB seperti server: writer tidak memegang 16 KB
+     * all-or-nothing melawan brake global sesi. */
+    uint8_t buf[2048];
     for (;;) {
         ssize_t n = read(c->fd, buf, sizeof buf);
         if (n <= 0) break;

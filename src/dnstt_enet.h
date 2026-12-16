@@ -62,7 +62,8 @@ uint32_t dnstt_enet_stream_id(const dnstt_enet_stream *st);
 /* Tandai mati + bangunkan semua pembaca/penulis (tanpa bebaskan). */
 void dnstt_enet_kill(dnstt_enet_session *s);
 void dnstt_enet_session_free(dnstt_enet_session *s);
-void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans);
+void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans,
+                      uint32_t *queued_bytes);
 /* Pacer: pengali plafon QPS (flag -w 1/2/4, global proses). */
 int dnstt_enet_set_pace_mult(int mult);
 /* Jumlah tunnel client (1-7): menskalakan plafon pacer bersama. */

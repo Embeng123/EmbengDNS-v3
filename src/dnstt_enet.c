@@ -132,6 +132,7 @@ struct dnstt_enet_session {
     int down_mtu;             /* server: MTU ENet downstream asimetris target */
     uint8_t last_salt_s[16]; int last_salt_s_valid;
     pthread_mutex_t flush_mu; /* serialisasi batch svc vs poll */
+    pthread_mutex_t write_mu; /* admisi chunk atomik antar-writer */
     embeng_pacer pacer;
     uint32_t pace_last_sent, pace_last_lost; /* statistik ENet server */
     out_node *out_head, *out_tail;
@@ -798,6 +799,7 @@ dnstt_enet_session *dnstt_enet_new(uint32_t conv, int mtu, int is_server,
     pthread_mutex_init(&s->psk_mu, NULL);
     pthread_cond_init(&s->svc_cond, NULL);
     pthread_mutex_init(&s->flush_mu, NULL);
+    pthread_mutex_init(&s->write_mu, NULL);
     for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++) {
         s->streams[i].sess = s;
         s->streams[i].channel = i;
@@ -1177,20 +1179,39 @@ dnstt_enet_stream *dnstt_enet_accept_stream(dnstt_enet_session *s) {
     pthread_mutex_unlock(&s->mu);
     return h;
 }
+static uint32_t queued_reliable_bytes_locked(dnstt_enet_session *s) {
+    /* Jumlah fragmentLength ASLI, bukan jumlah command x peer MTU:
+     * fragmen ekor kecil (mis. 5 B) dulu dihitung 283/512 B,
+     * overcount 59-66% per chunk HTTPS sehingga brake lantai
+     * 6 KB menahan sesudah ~4 chunk (lapangan PR32: CONNECT ok,
+     * downstream nyaris tidak bergerak, unacked terbaca 0 karena
+     * statistik lama tidak menghitung antrean ini sama sekali). */
+    uint32_t v = 0;
+    if (!s->peer) return 0;
+    for (ENetListNode *n = enet_list_begin(&s->peer->outgoingSendReliableCommands);
+         n != enet_list_end(&s->peer->outgoingSendReliableCommands);
+         n = enet_list_next(n))
+        v += ((ENetOutgoingCommand *)n)->fragmentLength;
+    return v;
+}
 static uint32_t in_transit(dnstt_enet_session *s) {
     pthread_mutex_lock(&s->enet_mu);
     uint32_t v = 0;
-    if (s->peer) {
-        v = s->peer->reliableDataInTransit +
-            (uint32_t)enet_list_size(&s->peer->outgoingSendReliableCommands) *
-            (s->peer->mtu ? s->peer->mtu : 128);
-    }
+    if (s->peer)
+        v = s->peer->reliableDataInTransit + queued_reliable_bytes_locked(s);
     pthread_mutex_unlock(&s->enet_mu);
     return v;
 }
 static uint32_t intransit_limit(dnstt_enet_session *s) {
     pthread_mutex_lock(&s->enet_mu);
-    uint32_t w = s->peer ? s->peer->windowSize : 0;
+    /* Window EFEKTIF ENet = packetThrottle/SCALE x windowSize
+     * (protocol.c:1474), bukan windowSize mentah: brake yang
+     * memakai angka mentah mengizinkan antrean jauh di atas
+     * window kirim nyata saat throttle turun. */
+    uint32_t w = s->peer
+        ? (uint32_t)(((uint64_t)s->peer->packetThrottle *
+                      s->peer->windowSize) / ENET_PEER_PACKET_THROTTLE_SCALE)
+        : 0;
     pthread_mutex_unlock(&s->enet_mu);
     uint32_t lim = w * 2;
     /* Lantai 6 KB (dulu 16 KB): window efektif mode by.U hanya
@@ -1218,7 +1239,12 @@ static size_t write_chunk(dnstt_enet_session *s) {
     pthread_mutex_unlock(&s->enet_mu);
     int payload = mtu - 28; /* header ENet + SendFragment */
     if (payload < 52) payload = 52;
-    size_t chunk = (size_t)payload * 2;
+    /* Kurangi HDR_LEN: send_ctrl menambah header stream 5 B, jadi
+     * chunk 2*payload menghasilkan packet 2*payload+5 = TIGA
+     * fragmen (penuh, penuh, 5 B). Fragmen 5 B membakar satu
+     * reliable sequence + ACK per chunk dan tidak bisa digabung
+     * ke packet berikut. Chunk yang benar = tepat 2 fragmen. */
+    size_t chunk = (size_t)payload * 2 - HDR_LEN;
     if (chunk < 128) chunk = 128;
     if (chunk > 1024) chunk = 1024;
     return chunk;
@@ -1248,7 +1274,23 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
         int bad = handle_bad_locked(h);
         pthread_mutex_unlock(&s->mu);
         if (bad) return -1;
-        if (send_ctrl(s, channel, h->gen, 'D', buf + off, chunk) != 0) return -1;
+        /* Admisi atomik: cek brake + antre chunk di bawah write_mu.
+         * Tanpa ini 21 writer bersamaan (lapangan PR32) semua
+         * melihat in_transit <= limit pada saat yang sama lalu
+         * semua mengantre chunk — overshoot belasan chunk di atas
+         * limit, antrean reliable membengkak, tidak ada satu
+         * flight TLS yang selesai duluan. Mutex hanya dipegang
+         * selama satu chunk diantrekan, bukan selama brake tidur. */
+        pthread_mutex_lock(&s->write_mu);
+        if (in_transit(s) > intransit_limit(s)) {
+            pthread_mutex_unlock(&s->write_mu);
+            struct timespec ts = { 0, 5 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        int rc = send_ctrl(s, channel, h->gen, 'D', buf + off, chunk);
+        pthread_mutex_unlock(&s->write_mu);
+        if (rc != 0) return -1;
         off += chunk;
     }
     return 0;
@@ -1374,19 +1416,26 @@ void dnstt_enet_session_free(dnstt_enet_session *s) {
     pthread_mutex_destroy(&s->psk_mu);
     pthread_cond_destroy(&s->svc_cond);
     pthread_mutex_destroy(&s->flush_mu);
+    pthread_mutex_destroy(&s->write_mu);
     free(s);
 }
-void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans) {
-    uint32_t u = 0, r = 0;
+void dnstt_enet_stats(dnstt_enet_session *s, uint32_t *unacked, uint32_t *retrans,
+                      uint32_t *queued_bytes) {
+    uint32_t u = 0, r = 0, q = 0;
     if (s) {
         pthread_mutex_lock(&s->enet_mu);
         if (s->peer) {
             int m = s->mtu - WIRE_OVERHEAD;
             u = m > 0 ? s->peer->reliableDataInTransit / (uint32_t)m : 0;
             r = s->peer->packetsLost;
+            /* Antrean reliable belum terkirim (window penuh):
+             * inilah yang dihitung brake tapi dulu tidak terlihat
+             * di jurnal — unacked 0 bukan berarti antrean kosong. */
+            q = queued_reliable_bytes_locked(s);
         }
         pthread_mutex_unlock(&s->enet_mu);
     }
     if (unacked) *unacked = u;
     if (retrans) *retrans = r;
+    if (queued_bytes) *queued_bytes = q;
 }
