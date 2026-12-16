@@ -114,7 +114,7 @@ int main(void) { setvbuf(stdout,NULL,_IONBF,0);
     }
     printf("reuse kanal 20x echo 512B: OK\n");
     uint32_t unacked, retrans;
-    dnstt_enet_stats(g_client, &unacked, &retrans);
+    dnstt_enet_stats(g_client, &unacked, &retrans, NULL);
     printf("stats unacked=%u lost=%u\n", unacked, retrans);
     /* Fase 2: server mati sesudah PSK lolos, sebelum CONNECT
      * sampai (deadline handshake server di lapangan). Client

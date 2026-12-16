@@ -710,7 +710,14 @@ static void purge_queues_if_last(dnstt_server *sv, const uint8_t cid[8]) {
 typedef struct relay { dnstt_enet_stream *st; int fd; stream_stats *stats; } relay;
 static void *up_to_stream(void *arg) {
     relay *r = arg;
-    uint8_t buf[16384];
+    /* Unit read 2 KB, bukan 16 KB: counter down baru ditambah
+     * sesudah SATU read selesai diantrekan penuh, jadi read 16 KB
+     * yang ter-brake di tengah terbaca "downstream tidak
+     * digenerate" di jurnal (lapangan PR32 down total 2157 B
+     * padahal chunk partial sudah masuk ENet) dan satu writer
+     * memegang flight besar all-or-nothing melawan 20 writer
+     * lain. 2 KB = ~4 chunk HTTPS, log jujur per unit kecil. */
+    uint8_t buf[2048];
     for (;;) {
         ssize_t n = read(r->fd, buf, sizeof buf);
         if (n <= 0) {
@@ -2113,7 +2120,7 @@ static void snapshot_streams(dnstt_server *sv) {
      * SESUDAH kunci dilepas, dan hanya baris yang angkanya berubah
      * sejak snapshot terakhir. Counter buang antrean ikut dilog di
      * sini, hanya bila berubah. */
-    typedef struct { uint32_t conv, sid, unacked, retrans; uint64_t up, down; } snap_stream;
+    typedef struct { uint32_t conv, sid, unacked, retrans, queued; uint64_t up, down; } snap_stream;
     typedef struct {
         uint32_t conv; uint64_t q, frag, sent, qfull;
         uint64_t down_rx, down_unknown, down_queued, down_to_client, down_dropped;
@@ -2187,8 +2194,8 @@ static void snapshot_streams(dnstt_server *sv) {
             pthread_mutex_unlock(&sv->dg_mu);
         }
         if (!ss->streams) continue;
-        uint32_t unacked = 0, retrans = 0;
-        dnstt_enet_stats(ss->ks, &unacked, &retrans);
+        uint32_t unacked = 0, retrans = 0, queued = 0;
+        dnstt_enet_stats(ss->ks, &unacked, &retrans, &queued);
         for (stream_stats *st = ss->streams; st; st = st->next) {
             uint64_t up = __atomic_load_n(&st->up, __ATOMIC_RELAXED);
             uint64_t down = __atomic_load_n(&st->down, __ATOMIC_RELAXED);
@@ -2202,6 +2209,7 @@ static void snapshot_streams(dnstt_server *sv) {
             }
             streams[nstreams].conv = st->conv; streams[nstreams].sid = st->sid;
             streams[nstreams].unacked = unacked; streams[nstreams].retrans = retrans;
+            streams[nstreams].queued = queued;
             streams[nstreams].up = up; streams[nstreams].down = down;
             nstreams++;
         }
@@ -2224,10 +2232,10 @@ static void snapshot_streams(dnstt_server *sv) {
                 (unsigned long long)dgrams[i].rate,
                 dgrams[i].depth_enet, dgrams[i].depth_dgram);
     for (size_t i = 0; i < nstreams; i++)
-        srv_log("stream %08x:%u hidup: naik %llu B, turun %llu B (enet unacked %u, retrans %u)",
+        srv_log("stream %08x:%u hidup: naik %llu B, turun %llu B (enet unacked %u, retrans %u, antre %u B)",
                 streams[i].conv, streams[i].sid,
                 (unsigned long long)streams[i].up, (unsigned long long)streams[i].down,
-                streams[i].unacked, streams[i].retrans);
+                streams[i].unacked, streams[i].retrans, streams[i].queued);
     free(dgrams); free(streams);
     uint64_t dk = __atomic_load_n(&sv->drop_enet_queue, __ATOMIC_RELAXED);
     uint64_t dr = __atomic_load_n(&sv->drop_record_queue, __ATOMIC_RELAXED);
