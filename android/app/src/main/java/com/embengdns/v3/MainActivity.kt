@@ -75,7 +75,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swLog: MaterialSwitch
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
-    private lateinit var tvLogVersion: TextView
     private lateinit var scrollContent: android.widget.ScrollView
     // Flush log digabung (maks ~4x/detik): listener lama memasang
     // teks penuh (s.d. 100 rb char) ke UI thread TIAP baris mesin —
@@ -1236,36 +1235,7 @@ class MainActivity : AppCompatActivity() {
         // Samakan warna lingkaran + cincin dengan keadaan awal.
         setStatus("Belum terhubung", COLOR_OFF)
         tvLog = findViewById(R.id.tvLog)
-        tvLogVersion = findViewById(R.id.tvLogVersion)
         scrollContent = findViewById(R.id.scrollContent)
-        // Bukti di header: versi APK + tinggi terukur kartu/teks,
-        // ditulis sekali sesudah layout final (bukan post yang bisa
-        // terukur sebelum relayout).
-        val layoutLog = findViewById<View>(R.id.layoutLog)
-        val layoutLogHeader = findViewById<View>(R.id.layoutLogHeader)
-        layoutLog.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-            override fun onLayoutChange(
-                v: View, left: Int, top: Int, right: Int, bottom: Int,
-                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
-            ) {
-                if (layoutLog.height <= 0 || tvLog.height <= 0) return
-                layoutLog.removeOnLayoutChangeListener(this)
-                val density = resources.displayMetrics.density
-                val ver = try {
-                    packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
-                } catch (e: Exception) { "?" }
-                // Diagnostik posisi: header@ = jarak header dari atas
-                // kartu (harus ~12dp), scroll@ = jarak ScrollView,
-                // teks = panjang teks tvLog saat layout final.
-                tvLogVersion.text =
-                    "v$ver · kartu ${(layoutLog.height / density).toInt()}dp" +
-                    " · header@${(layoutLogHeader.top / density).toInt()}dp" +
-                    " · scroll@${(scrollContent.top / density).toInt()}" +
-                    "/${(scrollContent.height / density).toInt()}dp" +
-                    " · log ${(tvLog.height / density).toInt()}dp" +
-                    " · teks ${tvLog.text.length}"
-            }
-        })
         btnClearLog = findViewById(R.id.btnClearLog)
         btnMenu = findViewById(R.id.btnMenu)
         btnCloseProfiles = findViewById(R.id.btnCloseProfiles)
