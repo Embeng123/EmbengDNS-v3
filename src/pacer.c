@@ -126,10 +126,16 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
     double bloat = (p->rtt_min_ms > 0)
         ? p->rtt_ewma_ms / p->rtt_min_ms : 1.0;
 
-    /* Bloat hanya bila RTT mutlak juga besar: RTT DNS normal
-     * 100-500 ms, rasio saja gampang memotong QPS sampai lantai
-     * padahal antrean sendiri yang menaikkan RTT. */
-    if (loss > 0.10 || (bloat > 3.0 && p->rtt_ewma_ms > 1000)) {
+    /* Bloat TIDAK boleh memotong di jalur seluler normal:
+     * ukur lapangan by.U 2026-12-16 RTT min 65 ms tapi rata-rata
+     * 819 ms (jitter radio), rasio bloat ~12 permanen — ambang
+     * lama (bloat>2 & ewma>700) memotong QPS x0,85 tiap 500 ms
+     * sampai terkunci lantai 20 selamanya, semua qtype lemot
+     * dan browser tidak kebuka. Sinyal kongesti yang jujur di
+     * jalur ini adalah LOSS (dan policer cut), bukan rasio RTT.
+     * Bloat hanya ikut memotong bila RTT mutlak sudah ekstrem
+     * (>2,5 dtk, antrean benar-benar meledak). */
+    if (loss > 0.10 || (bloat > 4.0 && p->rtt_ewma_ms > 2500)) {
         /* Jalur ditahan operator: mundur tegas 40%. Sesi TIDAK
          * diputus; laju diturunkan sampai resolver mau menjawab
          * lagi, lalu naik kembali dari titik aman itu. */
@@ -140,9 +146,9 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
             p->learned_until_ms = now_ms + 30000;
         }
         p->qps = clampd(p->qps * 0.60, p->qps_min, p->qps_max);
-    } else if (loss > 0.03 || (bloat > 2.0 && p->rtt_ewma_ms > 700)) {
+    } else if (loss > 0.03) {
         p->qps = clampd(p->qps * 0.85, p->qps_min, p->qps_max);
-    } else if (loss < 0.01 && bloat < 1.5) {
+    } else if (loss < 0.01) {
         /* Sangat bersih: naik 25% + 2 QPS per penyesuaian.
          * Ramp lama (+5%+1) butuh puluhan detik dari 40 QPS ke
          * ribuan QPS yang dibutuhkan mode TXT/HTTPS di operator
@@ -151,8 +157,11 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
          * bersih, jadi loss berikutnya langsung memicu mundur
          * di atas; plafon preset tetap mengikat. */
         /* Resolver terbukti cepat (RTT <50 ms): ramp agresif
-         * aman. RTT operator seluler: ramp pelan, overshoot
-         * memicu penalty box (regresi 2026-12-15). */
+         * +25%. RTT seluler +10%/500ms (ramp +20% dan QPS awal
+         * 40 diuji 2026-12-16: handshake tunnel 2 mati kena
+         * penalty box di test_carrier_e2e — jangan naikkan).
+         * Yang diperbaiki bukan ramp-nya, tapi potongan bloat
+         * di atas yang dulu membatalkan ramp ini tiap 500 ms. */
         double ramp = p->rtt_ewma_ms < 50 ? 1.25 : 1.10;
         p->qps = clampd(p->qps * ramp + 1.0, p->qps_min, p->qps_max);
     } else {

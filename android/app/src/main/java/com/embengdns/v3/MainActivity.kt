@@ -1419,18 +1419,9 @@ class MainActivity : AppCompatActivity() {
                 )
                 saveAccounts()
             }
-            // Log WAJIB muncul saat menyambung (fix Daniel yang
-            // sempat dibuang salvage): nyalakan lagi bila sempat
-            // dimatikan + simpan, tulis baris pertama SEKARANG
-            // supaya kegagalan apa pun terlihat, bukan kartu kosong.
-            TunnelLog.enabled = true
-            if (::swLog.isInitialized && !swLog.isChecked) swLog.isChecked = true
-            // Simpan eksplisit: saveFields di atas menulis log_enabled
-            // nilai LAMA, dan listener saklar hanya jalan bila keadaan
-            // saklar berubah — tanpa ini pref bisa tetap false lalu
-            // onResume berikutnya mematikan log lagi.
-            getSharedPreferences("embengdns", MODE_PRIVATE).edit()
-                .putBoolean("log_enabled", true).apply()
+            // Saklar log dihormati (Daniel 2026-12-16): log yang
+            // dimatikan TIDAK dinyalakan lagi oleh tombol konek.
+            // Baris ini hanya tampil bila log memang nyala.
             TunnelLog.add("Menyambung…")
             setStatus("Menghubungkan…", COLOR_WAIT)
             val prepare = VpnService.prepare(this)

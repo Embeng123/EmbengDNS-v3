@@ -1142,7 +1142,10 @@ static void *poll_main(void *arg) {
                  * ini poll kosong selalu kalah reserve token dari
                  * retransmit data dan echo stream macet total
                  * (test_dgram_server). 5/dtk cukup menjemput,
-                 * jauh di bawah banjir extra-poll lama 25/dtk/tunnel. */
+                 * jauh di bawah banjir extra-poll lama 25/dtk/tunnel.
+                 * (20/dtk diuji 2026-12-16: test_carrier_e2e
+                 * handshake tunnel 2 mati kena penalty box —
+                 * jangan naikkan tanpa bukti e2e hijau.) */
                 static _Atomic uint32_t last_pickup_ms;
                 uint32_t prev = atomic_load(&last_pickup_ms);
                 if (now - prev >= 200 &&
