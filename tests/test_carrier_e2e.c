@@ -224,6 +224,37 @@ static int srv_send(void *ctx, const void *addr, size_t addr_len,
 static void *echo_conn(void *arg) {
     int fd = (int)(long)arg;
     uint8_t buf[8192];
+    /* Pola TLS asimetris: awalan "ASYM" + total 1024 B naik,
+     * balas 4096 B turun (ServerHello+sertifikat). */
+    ssize_t first = read(fd, buf, sizeof buf);
+    if (first >= 4 && memcmp(buf, "ASYM", 4) == 0) {
+        size_t got = (size_t)first;
+        while (got < 1024) {
+            ssize_t n = read(fd, buf + got, 1024 - got);
+            if (n <= 0) { close(fd); return NULL; }
+            got += (size_t)n;
+        }
+        static uint8_t out[4096];
+        for (int i = 0; i < 4096; i++) out[i] = (uint8_t)(i * 31 + 7);
+        size_t off = 0;
+        while (off < sizeof out) {
+            ssize_t w = write(fd, out + off, sizeof out - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        char sink[256];
+        while (read(fd, sink, sizeof sink) > 0) {}
+        close(fd);
+        return NULL;
+    }
+    if (first > 0) {
+        size_t off = 0;
+        while (off < (size_t)first) {
+            ssize_t w = write(fd, buf + off, (size_t)first - off);
+            if (w <= 0) { close(fd); return NULL; }
+            off += (size_t)w;
+        }
+    } else if (first <= 0) { close(fd); return NULL; }
     for (;;) {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n <= 0) break;
@@ -317,6 +348,35 @@ int main(void) {
         uint32_t echo_ms = dnstt_now_ms() - t0;
         fprintf(stderr, "tunnel %d echo %zu/16 in %u ms\n", t, got, echo_ms);
         CHECK(got == 16 && memcmp(buf, msg, 16) == 0, "echo utuh");
+        if (t == 1) {
+            /* Asimetris TLS di tunnel kedua selagi tunnel 0 bulk:
+             * 1024 B naik (ClientHello), 4096 B turun, RTT/loss
+             * operator. Dulu hanya echo 16 B yang diuji — payload
+             * nyata tidak pernah terbukti lewat jalur ini. */
+            dnstt_enet_stream *as = dnstt_enet_open_stream(ks);
+            CHECK(as != NULL, "open stream asimetris");
+            static uint8_t hello[1024];
+            memcpy(hello, "ASYM", 4);
+            for (int i = 4; i < 1024; i++) hello[i] = (uint8_t)(i * 17 + 3);
+            t0 = dnstt_now_ms();
+            CHECK(dnstt_enet_write(as, hello, sizeof hello) == 0,
+                  "write ClientHello 1024");
+            static uint8_t down[4096]; size_t dgot = 0;
+            while (dgot < sizeof down && dnstt_now_ms() - t0 < 45000) {
+                long n = dnstt_enet_read_some_timeout(
+                    as, down + dgot, sizeof down - dgot, 1000);
+                if (n > 0) dgot += (size_t)n;
+                else if (n == 0) break;
+            }
+            uint32_t asym_ms = dnstt_now_ms() - t0;
+            int pattern_ok = dgot == sizeof down;
+            for (int i = 0; pattern_ok && i < 4096; i++)
+                if (down[i] != (uint8_t)(i * 31 + 7)) pattern_ok = 0;
+            fprintf(stderr, "asimetris 1024->4096: %zu/4096 in %u ms\n",
+                    dgot, asym_ms);
+            CHECK(pattern_ok, "ServerHello 4096 utuh lewat operator");
+            CHECK(asym_ms < 45000, "asimetris selesai sebelum timeout aplikasi");
+        }
         if (t == 0) {
             g_bulk_st = st;
             pthread_t bt;
@@ -330,7 +390,7 @@ int main(void) {
             g_a_nodata, g_a_leak, g_edns_clamped);
     CHECK(g_big_responses == 0,
           "respons AAAA tidak melebihi 1232 B (anti-fragmentasi)");
-    CHECK(g_queries < 600, "query tidak banjir tak terkendali");
+    CHECK(g_queries < 900, "query tidak banjir tak terkendali");
     CHECK(g_edns_clamped > 0, "clamp EDNS 1472 benar-benar jalan");
     CHECK(g_dup_a > 0, "duplikat qtype A resolver termodelkan");
     CHECK(g_a_nodata > 0, "duplikat A dijawab NODATA");

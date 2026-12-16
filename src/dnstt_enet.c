@@ -129,6 +129,7 @@ struct dnstt_enet_session {
     pthread_mutex_t psk_mu;   /* pointer s->psk + re-key atomik */
     pthread_cond_t svc_cond;  /* bangunkan thread servis saat antrean/input masuk */
     int response_budget;      /* byte payload downstream per respons DNS (buat window) */
+    int down_mtu;             /* server: MTU ENet downstream asimetris target */
     uint8_t last_salt_s[16]; int last_salt_s_valid;
     pthread_mutex_t flush_mu; /* serialisasi batch svc vs poll */
     embeng_pacer pacer;
@@ -139,6 +140,7 @@ struct dnstt_enet_session {
     stream_slot *accept_q[DNSTT_ENET_MAX_STREAMS + 1]; /* +1: ring tidak membuang slot terakhir */
     int accept_head, accept_tail;
     uint32_t next_gen;
+    int next_channel;  /* kursor alokasi kanal (round-robin) */
     uint8_t srv_hello[DNSTT_PSK_HELLO_LEN];
     int srv_hello_ready;
 };
@@ -211,6 +213,7 @@ static int outq_flush_one_locked(dnstt_enet_session *s, int consume_token) {
      * pernah ter-ACK, retransmit membanjiri antrean, stream
      * macet total (test_dgram_server qps<=30). Laju ACK dibatasi
      * alami oleh laju data masuk. */
+    int token_consumed = 0;
     if (consume_token && s->connected && !s->is_server &&
         !s->out_head->prio && s->out_head->len > 96) {
         /* Client: satu token pacer bersama untuk semua tunnel.
@@ -219,13 +222,56 @@ static int outq_flush_one_locked(dnstt_enet_session *s, int consume_token) {
          * laju wire adalah query client yang datang. Pacer server
          * lama membuang paket di outq 32 sebelum sempat antre. */
         pthread_mutex_unlock(&s->pace_mu);
-        if (!pacer_shared_try_send(&g_client_pacer, dnstt_now_ms()))
-            return -2;
+        if (!pacer_shared_try_send(&g_client_pacer, dnstt_now_ms())) {
+            /* Token habis dan kepala antrean data: ACK pure-control
+             * di belakangnya TIDAK boleh ikut tertahan — ACK yang
+             * telat menutup window downstream server sesudah burst
+             * pertama (lapangan 2026-12-16 mode HTTPS: ServerHello
+             * tiba, sertifikat 3-4 KB macet). Hanya paket prio
+             * (ACK/CONNECT murni, tanpa data) yang boleh menyalip;
+             * urutan data tidak berubah. Reorder paket kecil/data
+             * pernah memecah echo — ini bukan itu. */
+            pthread_mutex_lock(&s->pace_mu);
+            out_node **pp = &s->out_head;
+            while (*pp && !(*pp)->prio) pp = &(*pp)->next;
+            if (!*pp) { pthread_mutex_unlock(&s->pace_mu); return -2; }
+            out_node *ack = *pp;
+            *pp = ack->next;
+            if (s->out_tail == ack) {
+                s->out_tail = s->out_head;
+                while (s->out_tail && s->out_tail->next)
+                    s->out_tail = s->out_tail->next;
+            }
+            s->out_count--;
+            pthread_mutex_unlock(&s->pace_mu);
+            const uint8_t *ap[1] = { ack->data };
+            size_t al[1] = { ack->len };
+            dnstt_enet_batch_output_fn bo;
+            pthread_mutex_lock(&s->pace_mu);
+            bo = s->batch_out;
+            pthread_mutex_unlock(&s->pace_mu);
+            int arc = bo ? bo(ap, al, 1, s->user)
+                         : s->out(ack->data, ack->len, s->user);
+            if (arc != 0) {
+                /* In-flight penuh: kembalikan ke kepala. */
+                pthread_mutex_lock(&s->pace_mu);
+                ack->next = s->out_head;
+                s->out_head = ack;
+                if (!s->out_tail) s->out_tail = ack;
+                s->out_count++;
+                pthread_mutex_unlock(&s->pace_mu);
+                return -1;
+            }
+            free(ack->data); free(ack);
+            return 1;
+        }
         pthread_mutex_lock(&s->pace_mu);
         if (!s->out_head) {
             pthread_mutex_unlock(&s->pace_mu);
+            pacer_shared_refund(&g_client_pacer);
             return 0;
         }
+        token_consumed = 1;
     }
     batch_out = s->batch_out;
     size_t max_units = s->batch_max_units;
@@ -249,8 +295,13 @@ static int outq_flush_one_locked(dnstt_enet_session *s, int consume_token) {
                        : s->out(pkts[0], lens[0], s->user);
     if (rc != 0) {
         /* In-flight penuh / transport gagal: kembalikan seluruh
-         * batch ke kepala antrean dengan urutan sama. Token
-         * sudah terpotong — itu pacing yang benar. */
+         * batch ke kepala antrean dengan urutan sama, dan token
+         * di-refund — query tidak terkirim, jadi tidak boleh
+         * memakan budget pacer. Dulu token hangus di sini dan
+         * retry svc tiap ~3 ms membakar bucket selama in-flight
+         * jenuh (RTT detik-an): saat slot bebas, pipeline hanya
+         * refill 1 query/token baru dan ClientHello 22 fragmen
+         * tidak pernah terkuras dalam 10 dtk. */
         pthread_mutex_lock(&s->pace_mu);
         for (size_t i = count; i-- > 0; ) {
             batch[i]->next = s->out_head;
@@ -259,6 +310,7 @@ static int outq_flush_one_locked(dnstt_enet_session *s, int consume_token) {
             s->out_count++;
         }
         pthread_mutex_unlock(&s->pace_mu);
+        if (token_consumed) pacer_shared_refund(&g_client_pacer);
         return -1;
     }
     for (size_t i = 0; i < count; i++) {
@@ -330,6 +382,25 @@ void dnstt_enet_set_response_budget(dnstt_enet_session *s, int bytes) {
     pthread_mutex_lock(&s->pace_mu);
     s->response_budget = bytes;
     pthread_mutex_unlock(&s->pace_mu);
+    if (!s->is_server) return;
+    /* MTU downstream ASIMETRIS (server saja): MTU negosiasi ENet
+     * simetris min(client,server) dikunci qname upstream client
+     * (peer 80 AAAA / 105 HTTPS), padahal respons downstream
+     * sanggup 495/931 B. Sertifikat TLS 4 KB jadi 57-79 fragmen
+     * 47-72 B dan macet sesudah burst pertama. Penerima ENet
+     * tidak menolak paket > MTU negosiasi (buffer 4096), jadi
+     * peer MTU server dinaikkan sepihak: 3 paket wire per
+     * respons (peer <= budget/3 - overhead), plafon 512.
+     * HTTPS: peer 105->283, payload/fragmen 72->250 B.
+     * AAAA: peer 80->138, payload 47->105 B.
+     * Budget kecil (EDNS 512) tidak menaikkan apa pun.
+     * Upstream client tidak berubah (tetap batas qname). */
+    int peer = bytes / 3 - WIRE_OVERHEAD;
+    if (peer > 512) peer = 512;
+    if (peer < 80) return;
+    int mtu = peer + WIRE_OVERHEAD;
+    if (mtu > s->down_mtu) s->down_mtu = mtu;
+    dnstt_enet_set_mtu(s, s->down_mtu);
 }
 void dnstt_enet_set_mtu(dnstt_enet_session *s, int mtu) {
     if (!s || mtu <= s->mtu) return;
@@ -532,6 +603,15 @@ static void *svc_main(void *arg) {
                 /* Throttle bawaan ENet dimatikan: pacer kita yang
                  * mengatur laju, throttle ganda bikin window ciut. */
                 enet_peer_throttle_configure(ev.peer, 60000, 32, 0);
+                /* MTU downstream asimetris yang ditetapkan sebelum
+                 * peer ada (set_response_budget saat sesi dibuat). */
+                if (s->is_server && s->down_mtu > 0) {
+                    int enet_mtu = s->down_mtu - WIRE_OVERHEAD;
+                    if (enet_mtu >= 80 && (int)ev.peer->mtu < enet_mtu)
+                        ev.peer->mtu = (enet_uint32)enet_mtu;
+                    if (enet_mtu >= 80 && (int)s->host->mtu < enet_mtu)
+                        s->host->mtu = (enet_uint32)enet_mtu;
+                }
                 pthread_mutex_unlock(&s->enet_mu);
                 pthread_mutex_lock(&s->mu);
                 s->connected = 1;
@@ -1049,8 +1129,19 @@ dnstt_enet_stream *dnstt_enet_open_stream(dnstt_enet_session *s) {
     if (!s) return NULL;
     pthread_mutex_lock(&s->mu);
     stream_slot *slot = NULL;
-    for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++) {
-        if (!s->streams[i].used && s->streams[i].app_refs == 0) { slot = &s->streams[i]; break; }
+    /* Round-robin, BUKAN slot bebas terendah: koneksi baru yang
+     * langsung memakai ulang kanal koneksi sebelumnya (yang di
+     * server masih dipegang thread aplikasi) ditolak F oleh
+     * penjaga ABA PR31 dan tidak ada yang retry — pola lapangan
+     * HTTPS timeout lalu HTTP langsung REP 5. Kursor membuat
+     * kanal lama punya waktu bebas sebelum dipakai lagi. */
+    for (int k = 0; k < DNSTT_ENET_MAX_STREAMS; k++) {
+        int i = (s->next_channel + k) % DNSTT_ENET_MAX_STREAMS;
+        if (!s->streams[i].used && s->streams[i].app_refs == 0) {
+            slot = &s->streams[i];
+            s->next_channel = (i + 1) % DNSTT_ENET_MAX_STREAMS;
+            break;
+        }
     }
     if (!slot || s->dead) { pthread_mutex_unlock(&s->mu); return NULL; }
     stream_reset_locked(slot);
@@ -1102,13 +1193,35 @@ static uint32_t intransit_limit(dnstt_enet_session *s) {
     uint32_t w = s->peer ? s->peer->windowSize : 0;
     pthread_mutex_unlock(&s->enet_mu);
     uint32_t lim = w * 2;
-    if (lim < 16384) lim = 16384;
+    /* Lantai 6 KB (dulu 16 KB): window efektif mode by.U hanya
+     * 1-5 KB, lantai 16 KB membiarkan ~200 fragmen antre di
+     * depan stream baru = 8-10 dtk di pacer lantai 20 QPS
+     * sebelum ClientHello-nya bergerak. 6 KB tetap > window
+     * mode kecil + satu chunk, jadi penulis tunggal tidak
+     * kelaparan, tapi antrean HOL jauh lebih pendek. */
+    if (lim < 6144) lim = 6144;
     if (lim > 98304) lim = 98304;
     return lim;
 }
 static int handle_bad_locked(dnstt_enet_stream *h) {
     stream_slot *slot = h->slot;
     return !slot->used || slot->gen != h->gen || slot->fin_sent;
+}
+/* Chunk adaptif kapasitas: ~2 fragmen per chunk reliable.
+ * Chunk tetap 192 B di peer MTU downstream besar (283 mode
+ * HTTPS sesudah MTU asimetris) membuang kapasitas; chunk 1000 B
+ * di peer MTU 80 = 19 fragmen HOL (saran yang salah arah).
+ * Yang menentukan fragmen adalah peer MTU, bukan chunk. */
+static size_t write_chunk(dnstt_enet_session *s) {
+    pthread_mutex_lock(&s->enet_mu);
+    int mtu = s->peer ? (int)s->peer->mtu : 105;
+    pthread_mutex_unlock(&s->enet_mu);
+    int payload = mtu - 28; /* header ENet + SendFragment */
+    if (payload < 52) payload = 52;
+    size_t chunk = (size_t)payload * 2;
+    if (chunk < 128) chunk = 128;
+    if (chunk > 1024) chunk = 1024;
+    return chunk;
 }
 int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
     if (!h) return -1;
@@ -1118,13 +1231,18 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
         if (s->dead) return -1;
         while (in_transit(s) > intransit_limit(s) && !s->dead) {
             pthread_mutex_lock(&s->mu);
-            int bad = handle_bad_locked(h) || h->slot->fin_recv;
+            /* fin_recv BUKAN alasan berhenti menulis: FIN lawan
+             * hanya berarti lawan berhenti mengirim, arah kita
+             * masih sah (half-close). Dulu brake yang sedang
+             * aktif memotong payload di tengah record TLS. */
+            int bad = handle_bad_locked(h);
             pthread_mutex_unlock(&s->mu);
             if (bad) return -1;
             struct timespec ts = { 0, 5 * 1000 * 1000 };
             nanosleep(&ts, NULL);
         }
-        size_t chunk = len - off > WRITE_CHUNK ? WRITE_CHUNK : len - off;
+        size_t wc = write_chunk(s);
+        size_t chunk = len - off > wc ? wc : len - off;
         pthread_mutex_lock(&s->mu);
         int channel = h->slot->channel;
         int bad = handle_bad_locked(h);
@@ -1141,7 +1259,8 @@ int dnstt_enet_write_try_all(dnstt_enet_stream *h, const uint8_t *buf, size_t le
     if (s->dead || in_transit(s) > intransit_limit(s) * 2) return -1;
     size_t off = 0;
     while (off < len) {
-        size_t chunk = len - off > WRITE_CHUNK ? WRITE_CHUNK : len - off;
+        size_t wc = write_chunk(s);
+        size_t chunk = len - off > wc ? wc : len - off;
         pthread_mutex_lock(&s->mu);
         int channel = h->slot->channel;
         int bad = handle_bad_locked(h);

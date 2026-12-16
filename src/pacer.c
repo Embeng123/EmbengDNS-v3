@@ -48,6 +48,11 @@ int pacer_try_send_reserve(embeng_pacer *p, uint64_t now_ms, double reserve) {
     return 1;
 }
 
+void pacer_refund(embeng_pacer *p) {
+    p->tokens = clampd(p->tokens + 1.0, 0, p->burst);
+    if (p->sent > 0) p->sent--;
+}
+
 uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms) {
     refill(p, now_ms);
     if (p->tokens >= 1.0) return 0;
@@ -230,6 +235,11 @@ int pacer_shared_try_send_reserve(embeng_pacer_shared *sp, uint64_t now_ms,
              pacer_try_send_reserve(&sp->pacer, now_ms, reserve);
     pthread_mutex_unlock(&sp->mu);
     return ok;
+}
+void pacer_shared_refund(embeng_pacer_shared *sp) {
+    pthread_mutex_lock(&sp->mu);
+    if (sp->initialized) pacer_refund(&sp->pacer);
+    pthread_mutex_unlock(&sp->mu);
 }
 void pacer_shared_on_result(embeng_pacer_shared *sp, int rtt_ms,
                             uint64_t now_ms) {
