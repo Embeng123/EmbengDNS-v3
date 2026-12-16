@@ -28,4 +28,5 @@ int dnstt_tunnels_is_dead(const dnstt_tunnels *t, int idx);
 int dnstt_tunnels_alive_count(const dnstt_tunnels *t);
 /* Pilih terowongan hidup berikutnya (round-robin). Mengembalikan idx
  * atau -1 bila semua mati. Aman dipanggil dari banyak thread. */
-int dnstt_tunnels_pick(dnstt_tunnels *t);
+/* Kesehatan per terowongan (2026-12-17): tidak sehat = sesi masih  * ada tapi stream beruntun gagal / tidak ada data turun padahal ada  * kiriman. pick() melewatinya selama ada terowongan sehat lain;  * bila semua tidak sehat, pick() tetap memilih (jangan putus total).  * set() memasang sesi baru dan membersihkan mati + tidak sehat. */ void dnstt_tunnels_set_unhealthy(dnstt_tunnels *t, int idx, int on); int dnstt_tunnels_is_unhealthy(const dnstt_tunnels *t, int idx); int dnstt_tunnels_pick(dnstt_tunnels *t);
+
