@@ -16,9 +16,15 @@
  * dalam satu respons, penerima harus bisa memisahkannya. */
 #define WIRE_OVERHEAD 27
 #define HDR_LEN 5 /* tipe1 + gen4 di payload kanal */
-#define WRITE_CHUNK 8192
-#define INTRANSIT_WAIT (1024 * 1024)
-#define INTRANSIT_TRY_MAX (2 * 1024 * 1024)
+#define WRITE_CHUNK 2048 /* dulu 8192: overshoot per penulis di atas
+                          * ambang backpressure lebih kecil */
+/* Backpressure nyata (audit 2026-12-16): ambang lama 1 MB tidak
+ * pernah tercapai karena reliableDataInTransit dibatasi window
+ * <=48 KB — fragmen belum terkirim menumpuk tanpa cap di
+ * outgoingSendReliableCommands, stream buka Telegram antre di
+ * belakang bulk browser puluhan detik. Ambang kini relatif
+ * window: clamp(2x windowSize, 16 KB, 96 KB), in_transit
+ * menghitung antrean reliable yang belum terkirim juga. */
 #define RECV_BUF_MAX (4 * 1024 * 1024)
 #define OUTQ_MAX 256 /* dulu 32: pada ribuan query/detik antrean 32
                       * membuang paket ENet sendiri sebelum pacer
@@ -72,7 +78,7 @@ int dnstt_enet_set_tunnel_count(int n) {
     return 0;
 }
 
-typedef struct out_node { uint8_t *data; size_t len; struct out_node *next; } out_node;
+typedef struct out_node { uint8_t *data; size_t len; int prio; struct out_node *next; } out_node;
 struct dnstt_enet_stream {
     dnstt_enet_session *sess;
     int channel;
@@ -122,20 +128,37 @@ struct dnstt_enet_session {
 };
 
 /* ----- antrean keluar (pacer gate) ----- */
-static int outq_push(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
+static int outq_push_prio(dnstt_enet_session *s, const uint8_t *pkt, size_t len, int prio) {
     out_node *n = malloc(sizeof *n);
     if (!n) return -1;
     n->data = malloc(len ? len : 1);
     if (!n->data) { free(n); return -1; }
-    memcpy(n->data, pkt, len); n->len = len; n->next = NULL;
+    memcpy(n->data, pkt, len); n->len = len; n->prio = prio; n->next = NULL;
     pthread_mutex_lock(&s->pace_mu);
     if (s->out_count >= OUTQ_MAX) {
-        pthread_mutex_unlock(&s->pace_mu);
-        free(n->data); free(n);
-        return -1; /* penuh: paket hilang, ENet retransmit */
+        /* Penuh + paket prioritas (ACK pure-control): evict paket
+         * data tertua — data retransmit, ACK hilang = window
+         * macet. */
+        out_node **pp = &s->out_head;
+        while (*pp && (*pp)->prio) pp = &(*pp)->next;
+        if (!prio || !*pp) {
+            pthread_mutex_unlock(&s->pace_mu);
+            free(n->data); free(n);
+            return -1; /* penuh: paket hilang, ENet retransmit */
+        }
+        out_node *dead = *pp; *pp = dead->next;
+        if (s->out_tail == dead) {
+            s->out_tail = s->out_head;
+            while (s->out_tail && s->out_tail->next) s->out_tail = s->out_tail->next;
+        }
+        free(dead->data); free(dead); s->out_count--;
     }
+    /* FIFO murni (reorder ACK di depan data memecah echo TCP
+     * test_dgram_server 2026-12-16): prio hanya untuk eviction
+     * saat penuh + bypass token bila sudah di kepala. */
     if (s->out_tail) s->out_tail->next = n; else s->out_head = n;
-    s->out_tail = n; s->out_count++;
+    s->out_tail = n;
+    s->out_count++;
     pthread_mutex_unlock(&s->pace_mu);
     pthread_mutex_lock(&s->mu);
     pthread_cond_signal(&s->svc_cond);
@@ -173,7 +196,7 @@ static int outq_flush_one_locked(dnstt_enet_session *s, int consume_token) {
      * macet total (test_dgram_server qps<=30). Laju ACK dibatasi
      * alami oleh laju data masuk. */
     if (consume_token && s->connected && !s->is_server &&
-        s->out_head->len > 96) {
+        !s->out_head->prio && s->out_head->len > 96) {
         /* Client: satu token pacer bersama untuk semua tunnel.
          * Server: TIDAK mengerem (prinsip Slipstream) — output
          * server hanya masuk antrean downstream; yang membatasi
@@ -303,6 +326,30 @@ void dnstt_enet_set_mtu(dnstt_enet_session *s, int mtu) {
     pthread_mutex_unlock(&s->enet_mu);
 }
 
+/* Klasifikasi pure-control: semua command ACK/CONNECT/VERIFY/
+ * DISCONNECT/PING/BANDWIDTH/THROTTLE, tanpa SEND_* berdata.
+ * ACK sering piggyback di paket data — paket itu BUKAN prio.
+ * Parse gagal = bukan prio (aman). Ukuran command dari
+ * third_party/enet/protocol.c commandSizes. */
+static int enet_pure_control(const uint8_t *pkt, size_t len) {
+    static const uint8_t cmd_size[13] = {
+        0, 8, 48, 44, 8, 4, 6, 8, 24, 8, 12, 16, 24
+    };
+    if (len < 2) return 0;
+    uint16_t peer_id = (uint16_t)((pkt[0] << 8) | pkt[1]);
+    size_t off = (peer_id & 0x8000) ? 4 : 2; /* sentTime bila flag */
+    int any = 0;
+    while (off + 4 <= len) {
+        int cmd = pkt[off] & 0x0F;
+        if (cmd == 0 || cmd >= 13) return 0;
+        if (cmd == 6 || cmd == 7 || cmd == 8 || cmd == 9 || cmd == 12)
+            return 0; /* SEND_* berdata */
+        off += cmd_size[cmd];
+        any = 1;
+    }
+    return any && off == len;
+}
+
 /* Paket ENet plaintext dari host -> bungkus conv+tipe+PSK -> antre. */
 static int vsock_send(void *user, const uint8_t *pkt, size_t len) {
     dnstt_enet_session *s = user;
@@ -317,7 +364,8 @@ static int vsock_send(void *user, const uint8_t *pkt, size_t len) {
     long n = dnstt_psk_pkt_encrypt(s->psk, pkt, len, wire + 7, cap - 7);
     pthread_mutex_unlock(&s->psk_mu);
     if (n > 0) { wire[5] = (uint8_t)n; wire[6] = (uint8_t)(n >> 8); }
-    int rc = n > 0 ? outq_push(s, wire, (size_t)(7 + n)) : -1;
+    int rc = n > 0 ? outq_push_prio(s, wire, (size_t)(7 + n),
+                                    enet_pure_control(pkt, len)) : -1;
     free(wire);
     return rc;
 }
@@ -562,7 +610,15 @@ static void *svc_main(void *arg) {
                      * bandwidth/64, dihitung ulang tiap ACK/
                      * bandwidth-limit), jadi growth dinamis
                      * ikut terikat cap ini. */
-                    double win_down = win > 49152 ? 49152 : win;
+                    /* Server: qps di atas dari pacer server 240
+                     * (bukan laju query client nyata) membuat win
+                     * selalu mentok cap — window 48 KB = 5-10 dtk
+                     * antrean di drain DNS nyata, paket basi >3 dtk
+                     * dibuang lalu retransmit (unacked 531/retrans
+                     * 444). Cap server lebih ketat sampai drain
+                     * nyata diukur: 24 KB. */
+                    double win_down = win > (s->is_server ? 24576 : 49152)
+                        ? (s->is_server ? 24576 : 49152) : win;
                     double win_up = win > 24576 ? 24576 : win;
                     /* Cap window relatif MTU: 512 paket in-flight.
                      * Cap lama 64 paket = window ~5 KB di mode
@@ -573,7 +629,11 @@ static void *svc_main(void *arg) {
                      * 2026-12-16). BDP nyata: QPS x budget respons
                      * x RTT di atas; win_max asimetris tetap
                      * mengikat (server 96 KB / client 24 KB). */
-                    double win_cap = (double)s->host->mtu * 512.0;
+                    /* Server 128 paket (di bawah outq 256/CID 384:
+                     * dump window tidak lagi tail-drop di antrean
+                     * sendiri); client tetap 512 (qps-nya nyata). */
+                    double win_cap = (double)s->host->mtu *
+                        (s->is_server ? 128.0 : 512.0);
                     if (win_cap < 4096) win_cap = 4096;
                     if (win_down > win_cap) win_down = win_cap;
                     if (win_up > win_cap) win_up = win_cap;
@@ -963,9 +1023,23 @@ dnstt_enet_stream *dnstt_enet_accept_stream(dnstt_enet_session *s) {
 }
 static uint32_t in_transit(dnstt_enet_session *s) {
     pthread_mutex_lock(&s->enet_mu);
-    uint32_t v = s->peer ? s->peer->reliableDataInTransit : 0;
+    uint32_t v = 0;
+    if (s->peer) {
+        v = s->peer->reliableDataInTransit +
+            (uint32_t)enet_list_size(&s->peer->outgoingSendReliableCommands) *
+            (s->host ? s->host->mtu : 128);
+    }
     pthread_mutex_unlock(&s->enet_mu);
     return v;
+}
+static uint32_t intransit_limit(dnstt_enet_session *s) {
+    pthread_mutex_lock(&s->enet_mu);
+    uint32_t w = s->peer ? s->peer->windowSize : 0;
+    pthread_mutex_unlock(&s->enet_mu);
+    uint32_t lim = w * 2;
+    if (lim < 16384) lim = 16384; /* lantai 16 KB: hold baca SOCKS 16-24 KB */
+    if (lim > 98304) lim = 98304;
+    return lim;
 }
 int dnstt_enet_write(dnstt_enet_stream *st, const uint8_t *buf, size_t len) {
     if (!st) return -1;
@@ -973,7 +1047,7 @@ int dnstt_enet_write(dnstt_enet_stream *st, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         if (s->dead) return -1;
-        while (in_transit(s) > INTRANSIT_WAIT && !s->dead) {
+        while (in_transit(s) > intransit_limit(s) && !s->dead) {
             struct timespec ts = { 0, 5 * 1000 * 1000 };
             nanosleep(&ts, NULL);
         }
@@ -991,7 +1065,7 @@ int dnstt_enet_write(dnstt_enet_stream *st, const uint8_t *buf, size_t len) {
 int dnstt_enet_write_try_all(dnstt_enet_stream *st, const uint8_t *buf, size_t len) {
     if (!st) return -1;
     dnstt_enet_session *s = st->sess;
-    if (s->dead || in_transit(s) > INTRANSIT_TRY_MAX) return -1;
+    if (s->dead || in_transit(s) > intransit_limit(s) * 2) return -1;
     size_t off = 0;
     while (off < len) {
         size_t chunk = len - off > WRITE_CHUNK ? WRITE_CHUNK : len - off;

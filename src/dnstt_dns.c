@@ -1665,6 +1665,22 @@ int dnstt_server_mode_capacity(dnstt_mode mode, int limit) {
     return lo;
 }
 
+int dnstt_server_mode_capacity_qi(dnstt_mode mode, int limit,
+                                  const dnstt_query_info *qi) {
+    if (!qi) return dnstt_server_mode_capacity(mode, limit);
+    static uint8_t payload[32768];
+    uint8_t *wire = malloc(65536);
+    if (!wire) return -1;
+    int lo = 0, hi = 32768;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) / 2;
+        int w = dnstt_server_build_response(qi, mode, payload, (size_t)mid, wire, 65536);
+        if (w >= 0 && w <= limit) lo = mid; else hi = mid;
+    }
+    free(wire);
+    return lo;
+}
+
 int dnstt_server_mode_mtu(dnstt_mode mode, int max_udp, int requester_payload) {
     switch (mode) {
     /* TXT/ATXT: MTU = kapasitas - 4 (bukan - 2). Anggaran response TXT

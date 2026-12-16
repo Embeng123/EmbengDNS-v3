@@ -517,10 +517,15 @@ static int session_send_dgram(dnstt_session *s, const uint8_t *fragment, size_t 
  * Fungsi murni supaya bisa dites langsung. */
 int dnstt_dgram_burst_limit(int cap, int prio) {
     if (prio) return cap;
-    int reserve = cap / 4;
-    if (reserve < 4) reserve = 4;
-    if (reserve > 16) reserve = 16;
-    int lim = cap - reserve;
+    /* Fairness TCP (lapangan 2026-12-16: browser QUIC jalan,
+     * Telegram stuck, 15805 query datagram/2 mnt): dulu bulk
+     * datagram boleh cap-reserve — sama dengan batas ENet —
+     * jadi datagram bisa mengambil semua slot yang boleh dipakai
+     * TCP, dan datagram bypass pacer total. Kini bulk maks
+     * separuh cap; separuh lain dijamin ENet/TCP. Cap lantai 16:
+     * bulk 8, burst QUIC 13 fragmen masuk jalur jumbo->relay
+     * yang sudah ada, bukan menginjak TCP. */
+    int lim = cap / 2;
     return lim < 1 ? 1 : lim;
 }
 static int session_send_dgram_burst(dnstt_session *s, const uint8_t *frags,
@@ -1533,7 +1538,17 @@ static void *dgram_pump_main(void *arg) {
          * jadi satu poll (tidak banjir). Bila cap in-flight penuh,
          * poll dibuang dan timer yang mengambil alih (last_poll_ms
          * tidak dimajukan bila kirim gagal). */
-        if (s->dgram_poll_now) {
+        /* Instant poll dibatasi jeda 40 ms (cermin EXTRA_POLL_MIN_MS
+         * ENet; dulu tanpa jeda: tiap respons datagram memicu query
+         * baru, ~49,6% query lapangan adalah poll) + token pacer
+         * reserve (dnstt_enet_pace_poll menyisakan 2 token data
+         * TCP). Timer poll 150 ms tetap bebas sebagai lantai
+         * drain/keepalive. Bendera tidak dibersihkan bila terlalu
+         * rapat/token habis: jemput berikutnya tertunda, bukan
+         * hilang. */
+        if (s->dgram_poll_now &&
+            (int32_t)(now - last_poll_ms) >= 40 &&
+            dnstt_enet_pace_poll(s->ks)) {
             s->dgram_poll_now = 0;
             int live = 0;
             pthread_mutex_lock(&s->dgram_mu);

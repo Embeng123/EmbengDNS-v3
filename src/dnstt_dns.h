@@ -349,6 +349,14 @@ int dnstt_server_build_error(const dnstt_query_info *qi, uint8_t *out, size_t ou
  * geometri RR masing-masing mode untuk 1-6. */
 int dnstt_server_mode_capacity(dnstt_mode mode, int limit);
 
+/* Kapasitas qname-aware: sama seperti di atas tapi question aktual
+ * query ini (poll kosong qname 48 oktet vs batch penuh 255): budget
+ * naik ~20% di poll/ACK mode by.U @1232 (NAPTR 562->675, 4->5 paket
+ * ENet/respons) tanpa menaikkan wire maks. MTU sesi/fragmen tetap
+ * worst-case (paket dibuat sebelum tahu query penjemputnya). */
+int dnstt_server_mode_capacity_qi(dnstt_mode mode, int limit,
+                                  const dnstt_query_info *qi);
+
 /* MTU KCP sesi server per mode: TXT = capacity(1232)-2 ala Go;
  * mode 1-6 mengikuti angka log server HC (932/936/409/912/928/928);
  * mode 4 compact (387) dipilih bila requester_payload < 1232. */
