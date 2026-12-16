@@ -445,6 +445,14 @@ static void test_sizes(void) {
           "limit <512 harus dijepit ke lantai");
     CHECK(dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_AUTO, 4096) == 0,
           "down-limit AUTO harus 0");
+    /* Clamp A/AAAA send_record: EDNS 1472 diukur sebagai 1400,
+     * fragmen tidak boleh cost 222 > budget 207 (2026-12-16). */
+    CHECK(dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_A, 1472) ==
+          dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_A, 1400),
+          "down A@1472 harus sama dengan @1400 (clamp)");
+    CHECK(dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_AAAA, 1472) ==
+          dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_AAAA, 1400),
+          "down AAAA@1472 harus sama dengan @1400 (clamp)");
     /* Satu fragmen penuh tidak pernah melebihi budget respons pada
      * EDNS yang sama (framed: +2 prefix, +35 header/tag). */
     CHECK(aaaa_1232 + 37 <= (size_t)dnstt_server_mode_capacity(DNSTT_MODE_AAAA, 1232),

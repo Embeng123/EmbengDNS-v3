@@ -470,8 +470,8 @@ class EmbengVpnService : VpnService() {
      *   otomatis bisa pindah ke DNS operator lain bila entri
      *   pertama tidak menjawab (M1+M2);
      * - IP/hostname -> pakai itu (tambah :53 bila tanpa port).
-     * Bila "auto" gagal dibaca, jatuh ke 1.1.1.1:53 (server langsung
-     * diblokir XL/by.U, jadi bukan fallback yang berguna).
+     * Bila "auto" gagal dibaca, jatuh ke 8.8.8.8/8.8.4.4
+     * (lolos whitelist by.U; 1.1.1.1 diblokir di sana).
      * HANYA dipanggil dari thread tunnel (loop runTunnel, sesudah
      * teardownConnection) — Thread.sleep di jalur S3 aman di sini.
      *
@@ -489,9 +489,20 @@ class EmbengVpnService : VpnService() {
         // proxy yang meneruskan + fallback UDP.
         if (spec.needsProxy) return "127.0.0.1:18082" to spec.logLabel
         if (spec.kind == ResolverKind.AUTO) {
-            val list = detectOperatorDnsList()
-            if (list.isEmpty()) {
-                return "1.1.1.1:53" to "auto udp://1.1.1.1:53 (cadangan)"
+            // Kandidat auto: DNS operator dari jaringan aktif DULU,
+            // lalu Google 8.8.8.8/8.8.4.4 yang terbukti lolos
+            // whitelist by.U (lapangan 2026-12-16: auto memilih
+            // 192.168.4.28 dari LinkProperties — bukan resolver
+            // operator by.U 192.168.39.28 — dan rotasi lama hanya
+            // berputar di daftar operator, jadi tidak pernah
+            // sampai 8.8.8.8 yang menyambung dalam 2 detik).
+            // 1.1.1.1 TIDAK dipakai: diblokir whitelist by.U.
+            val detected = detectOperatorDnsList()
+            val list = (detected + listOf("8.8.8.8", "8.8.4.4")).distinct()
+            if (detected.isEmpty()) {
+                val pick = if (preferred != null && preferred in list) preferred
+                           else list[attempt % list.size]
+                return "$pick:53" to "auto udp://$pick:53 (cadangan)"
             }
             // Konsistensi: resolver yang terakhir terbukti bisa
             // menyambung dipakai lagi, bukan dirotasi buta tiap
@@ -508,10 +519,8 @@ class EmbengVpnService : VpnService() {
             val fake = dnsInternet.ifEmpty { "1.1.1.1" }
             if (pick == fake) {
                 try { Thread.sleep(1000) } catch (_: InterruptedException) {}
-                val relist = detectOperatorDnsList()
-                if (relist.isEmpty()) {
-                    return "1.1.1.1:53" to "auto udp://1.1.1.1:53 (cadangan)"
-                }
+                val relist = (detectOperatorDnsList() +
+                    listOf("8.8.8.8", "8.8.4.4")).distinct()
                 pick = if (preferred != null && preferred in relist) preferred
                        else relist[attempt % relist.size]
             }
@@ -1050,13 +1059,18 @@ class EmbengVpnService : VpnService() {
             connectPhase = "Cek 1/3"
             // Fail-fast Cek 1/3: mode MANUAL saja — Otomatis
             // ("" / "txt" lama) trial sah bisa memakan waktu lama
-            // sebelum balasan pertama datang. Bila 25 dtk tanpa
+            // sebelum balasan pertama datang. Bila 8 dtk tanpa
             // SATU PUN respons DNS baru, jalur/resolver percobaan
-            // ini mati: matikan mesin dan retry, alih-alih
-            // membakar anggaran 130 dtk. Respons apa pun (poll
-            // kosong sekalipun) membatalkan fail-fast — handshake
-            // yang sedang berjalan di jalur lossy tidak dibunuh.
-            val noRespMs = if (mode.isNotEmpty() && !mode.equals("txt", ignoreCase = true)) 25_000L else 0L
+            // ini mati: matikan mesin dan retry (rotasi resolver
+            // auto berikutnya), alih-alih membakar anggaran
+            // 130 dtk. 25 dtk lama kelamaan: lapangan 2026-12-16
+            // pengguna membatalkan manual sesudah 6-12 dtk di
+            // resolver auto yang mati, padahal 8.8.8.8 menyambung
+            // 2 dtk. RTT by.U terukur maks ~1,4 dtk, jadi 8 dtk
+            // tanpa satu pun respons = resolver/jalur mati.
+            // Respons apa pun (poll kosong sekalipun) membatalkan
+            // fail-fast — handshake lossy tidak dibunuh.
+            val noRespMs = if (mode.isNotEmpty() && !mode.equals("txt", ignoreCase = true)) 8_000L else 0L
             when (waitPort(EMBENG_LOCAL_PORT, 130000, proc, noRespMs, dnsBaselineMs, enetBaselineMs)) {
                 PortResult.OPEN -> {}
                 PortResult.STOPPED -> {
@@ -1069,7 +1083,7 @@ class EmbengVpnService : VpnService() {
                 }
                 PortResult.NO_RESP -> {
                     TunnelLog.add("Cek 1/3 gagal — sambung ulang…")
-                    killOwnEngine(gen, "tidak ada respons DNS dalam 25 dtk")
+                    killOwnEngine(gen, "tidak ada respons DNS dalam 8 dtk")
                     return false
                 }
                 PortResult.TIMEOUT -> {

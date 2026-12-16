@@ -194,10 +194,10 @@ class MainActivity : AppCompatActivity() {
     // dipajang: ada operator yang hanya meloloskan SPF+CAA.
     // NULL turun dari dropdown tapi kode lama "null" tetap
     // terbaca dan tersimpan ulang apa adanya.
-    // "" = Otomatis: trial TXT -> OPENPGPKEY -> HTTPS -> NULL ->
-    // CAA -> URI -> NAPTR -> MX -> SRV -> PTR -> SPF -> DNSKEY, 7 detik/tipe, yang berhasil
-    // diingat. A/AAAA manual saja (trial terlalu lama di jalur
-    // yang hanya meloloskan A/AAAA).
+    // "" = Otomatis: trial TXT -> OPENPGPKEY -> HTTPS -> NAPTR ->
+    // MX -> SRV -> PTR -> AAAA -> NULL -> CAA -> URI -> SPF ->
+    // DNSKEY, 7 detik/tipe, yang berhasil diingat. A tidak
+    // pernah ikut trial/ingatan (kapasitas terkecil).
     // Pemetaan profil/link lama tidak berubah arti: "1" tampil
     // "A", "2"/"ns" tampil "NS", "3".."6" tampil MD/MF/CNAME/SOA,
     // "atxt" tampil peringatan legacy, mode generik lain tampil

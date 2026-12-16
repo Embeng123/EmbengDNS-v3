@@ -392,6 +392,15 @@ static void test_spf_mode(void) {
     CHECK(dnstt_mode_parse("spf", &m) == 0 && m == DNSTT_MODE_SPF, "parse 'spf'");
     CHECK(dnstt_mode_parse("99", &m) == 0 && m == DNSTT_MODE_SPF, "parse '99'");
     CHECK(dnstt_mode_qtype(DNSTT_MODE_SPF) == 99, "qtype SPF = 99");
+    /* AAAA tidak boleh bergeser jadi A di pemetaan mana pun
+     * (lapangan 2026-12-16: log HP mode=aaaa, jurnal server
+     * mode=a — pemetaan kode harus terbukti bersih). */
+    CHECK(dnstt_mode_parse("aaaa", &m) == 0 && m == DNSTT_MODE_AAAA, "parse 'aaaa'");
+    CHECK(dnstt_mode_qtype(DNSTT_MODE_AAAA) == 28, "qtype AAAA = 28");
+    CHECK(dnstt_mode_from_qtype(28, &m) == 0 && m == DNSTT_MODE_AAAA, "qtype 28 -> AAAA");
+    CHECK(strcmp(dnstt_mode_name(DNSTT_MODE_AAAA), "aaaa") == 0, "nama AAAA");
+    CHECK(dnstt_mode_parse("a", &m) == 0 && m == DNSTT_MODE_A &&
+          dnstt_mode_qtype(m) == 1, "parse/qtype A = 1");
 }
 
 static void test_minfo_mode(void) {

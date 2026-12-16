@@ -928,9 +928,11 @@ static void dgram_handle_input(dnstt_server *sv, record *rec) {
             ss->dgram_mode = qmode;
             ss->dgram_limit = qlimit;
             ss->dgram_plain_limit = win_min;
+            /* down_limit menerapkan clamp A/AAAA 1400 yang sama
+             * dengan send_record (fragmen 1472 cost 222 tidak
+             * muat budget 207, log lapangan 2026-12-16). */
             ss->dgram_down_plain =
-                dnstt_dgram_max_plaintext_down_for_capacity(
-                    qmode, mode_capacity_cached(qmode, win_min));
+                dnstt_dgram_max_plaintext_down_limit(qmode, win_min);
         }
         pthread_mutex_unlock(&ss->dgram_mu);
     }
