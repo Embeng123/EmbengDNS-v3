@@ -345,13 +345,13 @@ static void usage(const char *prog) {
     fprintf(stderr, "embengdns :: %s\n", embengdns_signature);
 }
 /* ---------- auto-trial tipe record (ala Tomato Tunnel) ---------- */
-/* Urutan trial baku: TXT -> OPENPGPKEY -> NULL -> HTTPS -> SVCB ->
- * CERT -> NAPTR -> MX -> SRV -> PTR -> AAAA -> CAA -> URI -> SPF ->
- * DNSKEY. NULL/CERT/SVCB ditambahkan atas perintah Daniel
+/* Urutan trial baku (Tier 1, 2026-12-17): HTTPS -> SVCB ->
+ * CERT -> DNSKEY -> NULL -> OPENPGPKEY -> TXT -> NAPTR -> MX ->
+ * SRV -> PTR -> AAAA -> CAA -> URI -> SPF. NULL/CERT/SVCB ditambahkan atas perintah Daniel
  * 2026-12-16; kapasitas worst-qname @1232 NULL 938, CERT 933,
  * HTTPS/SVCB 931. Lapangan Ilped: NULL/HTTPS/SVCB lolos, CERT
  * timeout (karena itu CERT sesudah SVCB); by.U membuang semuanya
- * (harga terburuk +21 detik sebelum NAPTR, dipangkas ingatan mode).
+ * (harga terburuk +49 detik sebelum NAPTR, dipangkas ingatan mode).
  * NAPTR/MX/SRV/PTR/AAAA dinaikkan ke depan NULL/CAA/URI:
  * lapangan by.U 2026-12-15/16 hanya meloloskan A/AAAA/CNAME/MX/
  * SRV/NAPTR/PTR, jadi urutan lama membakar 3x7 detik di tipe
@@ -366,12 +366,12 @@ static void usage(const char *prog) {
 #define TRIAL_MS 7000    /* batas waktu tiap tipe */
 #define MANUAL_MS 60000  /* batas waktu mode manual (diperpanjang 30 -> 60 detik: jalur loss butuh waktu lebih untuk menyelesaikan round-trip handshake ENet) */
 static const dnstt_mode TRIAL_ORDER[] = {
-    DNSTT_MODE_TXT, DNSTT_MODE_OPENPGPKEY, DNSTT_MODE_NULL,
     DNSTT_MODE_HTTPS, DNSTT_MODE_SVCB, DNSTT_MODE_CERT,
-    DNSTT_MODE_NAPTR, DNSTT_MODE_MX, DNSTT_MODE_SRV, DNSTT_MODE_PTR,
+    DNSTT_MODE_DNSKEY, DNSTT_MODE_NULL, DNSTT_MODE_OPENPGPKEY,
+    DNSTT_MODE_TXT, DNSTT_MODE_NAPTR, DNSTT_MODE_MX, DNSTT_MODE_SRV, DNSTT_MODE_PTR,
     DNSTT_MODE_AAAA,
     DNSTT_MODE_CAA, DNSTT_MODE_URI,
-    DNSTT_MODE_SPF, DNSTT_MODE_DNSKEY,
+    DNSTT_MODE_SPF,
 };
 /* Jalur file ingatan mode: -r, lalu $HOME/.embengdns_last_mode.
  * NULL bila tidak ada (mode tidak diingat). */
