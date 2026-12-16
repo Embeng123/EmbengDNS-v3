@@ -292,6 +292,16 @@ void dnstt_enet_set_response_budget(dnstt_enet_session *s, int bytes) {
     s->response_budget = bytes;
     pthread_mutex_unlock(&s->pace_mu);
 }
+void dnstt_enet_set_mtu(dnstt_enet_session *s, int mtu) {
+    if (!s || mtu <= s->mtu) return;
+    s->mtu = mtu;
+    int enet_mtu = mtu - WIRE_OVERHEAD;
+    if (enet_mtu < 80) enet_mtu = 80;
+    pthread_mutex_lock(&s->enet_mu);
+    if (s->host && (int)s->host->mtu < enet_mtu)
+        s->host->mtu = (enet_uint32)enet_mtu;
+    pthread_mutex_unlock(&s->enet_mu);
+}
 
 /* Paket ENet plaintext dari host -> bungkus conv+tipe+PSK -> antre. */
 static int vsock_send(void *user, const uint8_t *pkt, size_t len) {
