@@ -1159,6 +1159,8 @@ static void *poll_main(void *arg) {
                  (pace_ewma > 0 && pace_ewma < 50));
             int fr = dnstt_enet_flush_queued(s->ks,
                                              self_clock ? 0 : 1);
+            if (fr < 0) s->poll_now = 1; /* token/in-flight penuh:
+             * pickup jangan hilang, coba lagi 40 ms berikut */
             if (fr == 0 && (self_clock ||
                             dnstt_enet_pace_poll(s->ks))) {
                 session_send_packet(s, NULL, 0);

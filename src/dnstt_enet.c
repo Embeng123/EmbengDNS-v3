@@ -16,8 +16,11 @@
  * dalam satu respons, penerima harus bisa memisahkannya. */
 #define WIRE_OVERHEAD 27
 #define HDR_LEN 5 /* tipe1 + gen4 di payload kanal */
-#define WRITE_CHUNK 1024 /* dulu 8192: overshoot per penulis di atas
-                          * ambang backpressure lebih kecil */
+#define WRITE_CHUNK 192 /* Unit HOL: chunk reliable all-or-nothing.
+                          * 1024 B = 15-20 fragmen (peer MTU 80-99 mode
+                          * by.U), satu fragmen hilang memblokir 1 KB +
+                          * chunk berikut di channel (unacked99/retrans172
+                          * lapangan PR28). 192 B = 2-3 fragmen. */
 /* Backpressure nyata (audit 2026-12-16): ambang lama 1 MB tidak
  * pernah tercapai karena reliableDataInTransit dibatasi window
  * <=48 KB — fragmen belum terkirim menumpuk tanpa cap di
@@ -323,6 +326,10 @@ void dnstt_enet_set_mtu(dnstt_enet_session *s, int mtu) {
     pthread_mutex_lock(&s->enet_mu);
     if (s->host && (int)s->host->mtu < enet_mtu)
         s->host->mtu = (enet_uint32)enet_mtu;
+    /* Promosi lahir-A: peer sudah negosiasi MTU kecil; naikkan
+     * peer juga atau fragmentasi tetap 52 B/fragmen seumur sesi. */
+    if (s->peer && (int)s->peer->mtu < enet_mtu)
+        s->peer->mtu = (enet_uint32)enet_mtu;
     pthread_mutex_unlock(&s->enet_mu);
 }
 
@@ -637,11 +644,13 @@ static void *svc_main(void *arg) {
                      * 2026-12-16). BDP nyata: QPS x budget respons
                      * x RTT di atas; win_max asimetris tetap
                      * mengikat (server 96 KB / client 24 KB). */
-                    /* Server 128 paket (di bawah outq 256/CID 384:
+                    /* Server 64 paket (drain nyata ~5 fragmen/respons;
+                     * 128 = antrean >3 dtk kena stale-drop siklus
+                     * retransmit; di bawah outq 256/CID 384:
                      * dump window tidak lagi tail-drop di antrean
                      * sendiri); client tetap 512 (qps-nya nyata). */
                     double win_cap = (double)s->host->mtu *
-                        (s->is_server ? 128.0 : 512.0);
+                        (s->is_server ? 64.0 : 512.0);
                     if (win_cap < 4096) win_cap = 4096;
                     if (win_down > win_cap) win_down = win_cap;
                     if (win_up > win_cap) win_up = win_cap;

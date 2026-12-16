@@ -2013,10 +2013,12 @@ static void send_record(dnstt_server *sv, record *rec) {
             nanosleep(&ts, NULL);
             continue;
         }
-        if (pkt_ms && (uint32_t)(dnstt_now_ms() - pkt_ms) > 3000) {
-            free(pkt); /* basi: ENet retransmit bila masih perlu */
-            continue;
-        }
+        /* JANGAN stale-drop paket ENet: fragmen tertua justru
+         * yang memblokir HOL channel; membuangnya memaksa
+         * retransmit masuk ekor antrean yang sama -> siklus
+         * unacked/retrans (lapangan PR28). FIFO tertua dulu
+         * adalah urutan yang benar; duplikat ter-ACK ditolak
+         * ENet penerima. */
         size_t cost = framed ? pkt_len + 2 : pkt_len;
         if ((int)(used + cost) > budget) {
             if ((int)cost > budget && pkt_ms &&
