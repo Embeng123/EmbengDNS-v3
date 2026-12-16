@@ -1679,7 +1679,12 @@ class EmbengVpnService : VpnService() {
             TunnelLog.add("Mesin berhenti — sambung ulang…")
             return false
         }
-        val probe = probeTunnelOnce(5000, 5000)
+        // Probe gagal dicoba sekali lagi lewat stream baru: stream
+        // baru masuk tunnel sehat (yang nyangkut ditandai tidak sehat
+        // di mesin), jadi satu tunnel nyangkut tidak boleh membuat
+        // cek ini menyatakan internet mati.
+        var probe = probeTunnelOnce(5000, 5000)
+        if (probe != ProbeResult.OK) probe = probeTunnelOnce(5000, 5000)
         if (probe == ProbeResult.OK) {
             aliveProbeFailures = 0
             return true
