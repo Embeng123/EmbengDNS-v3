@@ -395,6 +395,24 @@ static void test_spf_mode(void) {
     /* AAAA tidak boleh bergeser jadi A di pemetaan mana pun
      * (lapangan 2026-12-16: log HP mode=aaaa, jurnal server
      * mode=a — pemetaan kode harus terbukti bersih). */
+    /* Peringkat qtype raw @1232 (perintah Daniel 2026-12-16):
+     * NULL 938 > CERT 933 > HTTPS=SVCB 931, semua jauh di atas
+     * NAPTR 562. Angka tabel luar 1115/1110 adalah sebelum
+     * overhead question/RR; ini kapasitas bersih worst-qname. */
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_NULL, 1232) == 938 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_CERT, 1232) == 933 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_HTTPS, 1232) == 931 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_SVCB, 1232) == 931,
+          "kapasitas NULL/CERT/HTTPS/SVCB @1232 = 938/933/931/931");
+    CHECK(dnstt_mode_parse("null", &m) == 0 && m == DNSTT_MODE_NULL &&
+          dnstt_mode_parse("cert", &m) == 0 && m == DNSTT_MODE_CERT &&
+          dnstt_mode_parse("svcb", &m) == 0 && m == DNSTT_MODE_SVCB,
+          "parse null/cert/svcb");
+    CHECK(dnstt_mode_qtype(DNSTT_MODE_NULL) == 10 &&
+          dnstt_mode_qtype(DNSTT_MODE_CERT) == 37 &&
+          dnstt_mode_qtype(DNSTT_MODE_SVCB) == 64 &&
+          dnstt_mode_qtype(DNSTT_MODE_HTTPS) == 65,
+          "qtype NULL/CERT/SVCB/HTTPS = 10/37/64/65");
     CHECK(dnstt_mode_parse("aaaa", &m) == 0 && m == DNSTT_MODE_AAAA, "parse 'aaaa'");
     CHECK(dnstt_mode_qtype(DNSTT_MODE_AAAA) == 28, "qtype AAAA = 28");
     CHECK(dnstt_mode_from_qtype(28, &m) == 0 && m == DNSTT_MODE_AAAA, "qtype 28 -> AAAA");
