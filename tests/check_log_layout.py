@@ -6,9 +6,17 @@ RelativeLayout PR #6) dan tetap tidak muncul pada PR #10
 (LinearLayout, area tengah wrap_content + kartu bobot 1,
 termasuk baris diagnostik yang ditulis langsung ke tvLog).
 Screenshot PR #14: kartu 279dp log 0dp; PR #15: kartu 901dp
-memenuhi layar, tombol konek hilang. Tambal sulam dihentikan:
-struktur dikembalikan persis build 7dc3432 yang terbukti
-me-render log + tombol konek terlihat di A51 Daniel.
+memenuhi layar, tombol konek hilang. Struktur dikembalikan
+build 7dc3432 (PR #16), tapi log tetap kosong. Build
+diagnostik PR #17 (v0.1.90) membuktikan penyebabnya: label
+"kartu 265dp header@12dp scroll@261/0dp log 119dp teks 45",
+latar merah muda header memenuhi seluruh kartu. Header
+wrap_content membengkak 241dp karena View spacer pengganti
+tombol SALIN memakai layout_height wrap_content — plain View
+mengukur dirinya setinggi ruang AT_MOST yang tersedia —
+mendorong ScrollView ke tinggi 0 di dasar kartu. Fix: tinggi
+header dikunci 48dp, spacer dibuang (label versi 0dp+bobot 1
+satu baris), warna diagnostik dikembalikan normal.
 
 Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
 - Root FrameLayout; kolom utama LinearLayout vertikal
@@ -18,8 +26,11 @@ Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
   tvCopyright (footer di bawah kartu, tidak menimpa).
 - layoutCenter 0dp + bobot 2; layoutLog 0dp + bobot 1
   (kartu ~sepertiga layar, tombol konek tetap terlihat).
-- Header (layoutLogHeader) anak pertama kartu, berisi swLog +
-  tvLogVersion + btnClearLog, tanpa SALIN/"lengkap"/"pacer".
+- Header (layoutLogHeader) anak pertama kartu, tinggi dikunci
+  48dp tanpa bobot/latar diagnostik, berisi swLog +
+  tvLogVersion (0dp+bobot 1, satu baris) + btnClearLog, tanpa
+  SALIN/"lengkap"/"pacer" dan tanpa View spacer wrap_content
+  (penyebab header membengkak, PR #17).
 - scrollContent ScrollView anak kedua kartu, 0dp + bobot 1,
   fillViewport; tvLog di dalamnya wrap_content, minHeight
   120dp, selectable, teks diagnostik XML.
@@ -105,11 +116,30 @@ def main():
             errors.append("header log harus anak pertama kartu")
         if attr(header, "layout_weight") is not None:
             errors.append("header log tidak boleh punya layout_weight")
+        # PR #17: header wrap_content membengkak 241dp memenuhi
+        # kartu; tinggi harus dikunci eksplisit.
+        if attr(header, "layout_height") != "48dp":
+            errors.append("header log harus layout_height 48dp (dikunci)")
+        if attr(header, "background") is not None:
+            errors.append("header log tidak boleh punya latar diagnostik")
+        for child in header:
+            # Plain View spacer layout_height wrap_content =
+            # penyebab pasti header membengkak (View mengukur
+            # dirinya setinggi ruang AT_MOST). Dilarang di header.
+            if child.tag == "View":
+                errors.append("header log tidak boleh berisi View spacer")
         for vid in ("swLog", "btnClearLog"):
             if find_by_id(header, vid) is None:
                 errors.append(f"{vid} harus di dalam header log")
         if find_by_id(header, "btnCopyLog") is not None:
             errors.append("btnCopyLog/SALIN tidak boleh ada (salin = tekan lama)")
+        label = find_by_id(header, "tvLogVersion")
+        if label is not None:
+            if attr(label, "layout_width") != "0dp" \
+                    or attr(label, "layout_weight") != "1":
+                errors.append("tvLogVersion harus 0dp + bobot 1 (pengganti spacer)")
+            if attr(label, "maxLines") != "1":
+                errors.append("tvLogVersion harus maxLines 1 (label panjang tidak membungkus)")
 
     scroll = find_by_id(root, "scrollContent")
     if scroll is None:
@@ -123,6 +153,8 @@ def main():
             errors.append("scrollContent harus 0dp + bobot 1")
         if attr(scroll, "fillViewport") != "true":
             errors.append("scrollContent harus fillViewport=true")
+        if attr(scroll, "background") is not None:
+            errors.append("scrollContent tidak boleh punya latar diagnostik")
     if header is not None and find_by_id(header, "tvLogVersion") is None:
         errors.append("tvLogVersion harus di header (bukti versi/geometri)")
 
@@ -142,11 +174,13 @@ def main():
             errors.append("tvLog harus textIsSelectable=true")
         if "log siap" not in (attr(tv_log, "text") or ""):
             errors.append("tvLog harus punya teks awal diagnostik di XML")
-        # Diagnostik sementara: teks primer besar + latar biru muda
-        # supaya screenshot melokalisasi tvLog; kembalikan ke
-        # secondary/bg_log sesudah penyebab ketemu.
-        if attr(tv_log, "textColor") != "@color/embeng_text_primary":
-            errors.append("tvLog diagnostik harus textColor embeng_text_primary")
+        # Warna diagnostik PR #17 sudah dicabut: kembali normal.
+        if attr(tv_log, "textColor") != "@color/embeng_text_secondary":
+            errors.append("tvLog harus textColor embeng_text_secondary")
+        if attr(tv_log, "background") != "@drawable/bg_log":
+            errors.append("tvLog harus background @drawable/bg_log")
+        if attr(tv_log, "textSize") != "11sp":
+            errors.append("tvLog harus textSize 11sp")
 
     def colors(path):
         out = {}

@@ -242,13 +242,18 @@
         <!-- Baris alat log di UI utama: saklar matikan/nyalakan log
              (pindah dari Pengaturan) + hapus. Salin log = tekan
              lama teks lognya, tanpa tombol khusus. Anak pertama
-             kartu, selalu di atas, tidak ikut tergulir. -->
+             kartu, selalu di atas, tidak ikut tergulir. Tinggi
+             DIKUNCI 48dp: screenshot diagnostik PR #17 membuktikan
+             header wrap_content membengkak memenuhi kartu (241dp)
+             karena View spacer layout_height wrap_content mengukur
+             dirinya setinggi ruang AT_MOST yang tersedia, mendorong
+             ScrollView ke tinggi 0. Spacer dibuang; label versi
+             yang mengambil sisa lebar (0dp + bobot 1, satu baris). -->
         <LinearLayout
             android:id="@+id/layoutLogHeader"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
             android:layout_gravity="top"
-            android:background="#FFCDD2"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -270,17 +275,15 @@
 
             <TextView
                 android:id="@+id/tvLogVersion"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
                 android:text="v?"
                 android:textColor="@color/embeng_text_muted"
                 android:textSize="11sp" />
-
-            <View
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1" />
 
             <ImageButton
                 android:id="@+id/btnClearLog"
@@ -302,7 +305,6 @@
             android:layout_height="0dp"
             android:layout_marginTop="8dp"
             android:layout_weight="1"
-            android:background="#C8E6C9"
             android:fillViewport="true"
             android:scrollbars="none">
 
@@ -310,16 +312,16 @@
                 android:id="@+id/tvLog"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="#BBDEFB"
+                android:background="@drawable/bg_log"
                 android:fontFamily="monospace"
                 android:gravity="top"
                 android:lineSpacingExtra="1dp"
                 android:minHeight="120dp"
                 android:padding="12dp"
                 android:text="EmbengDNS — log siap. Ketuk SAMBUNGKAN."
-                android:textColor="@color/embeng_text_primary"
+                android:textColor="@color/embeng_text_secondary"
                 android:textIsSelectable="true"
-                android:textSize="14sp" />
+                android:textSize="11sp" />
         </ScrollView>
     </LinearLayout>
 
