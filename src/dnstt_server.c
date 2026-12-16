@@ -329,6 +329,7 @@ typedef struct record {
     uint8_t addr[64]; size_t addr_len;
     uint8_t cid[8]; int cid_valid;
     int is_dgram;                    /* query datagram v2 (label "d0") */
+    int nodata;                      /* jawab NODATA kosong (duplikat A) */
     uint32_t queued_ms;              /* kapan masuk antrean record */
     struct record *next;
 } record;
@@ -1461,17 +1462,31 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                      * dengan qname/payload identik. Bila duplikat A
                      * menang balapan, sesi lahir mode A; query AAAA
                      * berikutnya (CID+conv sama) menaikkan mode sesi.
-                     * Record A untuk sesi non-A dijawab NXDOMAIN supaya
-                     * tidak mengonsumsi antrean downstream (respons A
+                     * Record A untuk sesi non-A dijawab NODATA kosong
+                     * (BUKAN NXDOMAIN: QNAME retry hello identik, dan
+                     * NXDOMAIN di-negative-cache resolver untuk seluruh
+                     * nama itu — RFC 2308 — sehingga query AAAA retry
+                     * yang sama bisa ikut ditolak dari cache) dan
+                     * paketnya TIDAK dimasukkan ke ENet: duplikat tidak
+                     * boleh memajukan sequence, memicu ACK, atau
+                     * mengganggu window sesi yang sudah jalan, di fase
+                     * hello maupun data/poll. Respons A memang
                      * diabaikan klien AAAA; paket H/VERIFY yang terkemas
-                     * ke sana hilang dan handshake macet 65 dtk).
+                     * ke sana hilang dan handshake macet 65 dtk.
                      * Klien A asli tidak terpengaruh: sesinya mode A,
                      * record-nya mode A. */
                     dnstt_mode qmode = DNSTT_MODE_TXT;
+                    int dup_a = 0;
                     if (server_effective_mode(sv, &qi, &qmode)) {
                         if (ss->mode == DNSTT_MODE_A && qmode != DNSTT_MODE_A &&
                             mode_capacity_cached(qmode, 1400) >
                                 mode_capacity_cached(DNSTT_MODE_A, 1400)) {
+                            /* Promosi: paket pemicu ini tetap diproses
+                             * di bawah (enet_input) dan record-nya
+                             * dijawab format mode baru oleh send_record
+                             * (tunggu maks 50 ms untuk paket downstream),
+                             * jadi respons hello AAAA langsung terkirim
+                             * di query ini, bukan menunggu retry. */
                             ss->mode = qmode;
                             ss->hello_qtype = qi.qtype;
                             int lim = qi.requester_payload < 4096
@@ -1482,11 +1497,14 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                                     ss->conv, dnstt_mode_name(qmode));
                         } else if (qmode == DNSTT_MODE_A &&
                                    ss->mode != DNSTT_MODE_A) {
-                            rec->qi.rcode = 3;
+                            dup_a = 1;
+                            rec->nodata = 1;
                         }
                     }
-                    ss->last_seen_ms = dnstt_now_ms();
-                    dnstt_enet_input(ss->ks, pkt, plen);
+                    if (!dup_a) {
+                        ss->last_seen_ms = dnstt_now_ms();
+                        dnstt_enet_input(ss->ks, pkt, plen);
+                    }
                 }
                 pthread_mutex_unlock(&sv->tab_mu);
                 if (cid_victim) {
@@ -1570,6 +1588,18 @@ static int rq_nonempty(dnstt_server *sv) {
 
 static void send_record(dnstt_server *sv, record *rec) {
     uint8_t wire[8192];
+    if (rec->nodata) {
+        /* NODATA murni untuk duplikat qtype A: QR=1 AA=1 RCODE=0
+         * ANCOUNT=0 NSCOUNT=0 ARCOUNT=0, tanpa SOA authority dan
+         * tanpa OPT, supaya resolver tidak men-negative-cache nama
+         * ini (RFC 2308 hanya meng-cache NXDOMAIN / NODATA+SOA).
+         * Tidak mengonsumsi antrean downstream. */
+        dnstt_query_info qi = rec->qi;
+        qi.rcode = 0; qi.badvers = 0; qi.has_opt = 0;
+        int w = dnstt_server_build_error(&qi, wire, sizeof wire);
+        if (w > 0) sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len, wire, (size_t)w);
+        return;
+    }
     if (rec->qi.rcode != 0 || !rec->cid_valid) {
         int w = dnstt_server_build_error(&rec->qi, wire, sizeof wire);
         if (w > 0) sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len, wire, (size_t)w);

@@ -158,6 +158,17 @@ static void test_errors(void) {
     qi.rcode = 3; qi.is_ours = 1;
     int rlen = dnstt_server_build_error(&qi, resp, sizeof resp);
     CHECK(rlen > 0 && (resp[3] & 0x0F) == 3, "build NXDOMAIN");
+    /* NODATA duplikat qtype A (send_record): QR=1 AA=1 RCODE=0
+     * ANCOUNT=0 NSCOUNT=0 ARCOUNT=0 tanpa SOA/OPT — tidak boleh
+     * di-negative-cache resolver (RFC 2308). */
+    qi.rcode = 0; qi.badvers = 0; qi.has_opt = 0; qi.is_ours = 1;
+    rlen = dnstt_server_build_error(&qi, resp, sizeof resp);
+    CHECK(rlen == 12 + (int)qi.question_len, "NODATA tanpa RR/OPT");
+    CHECK(resp[2] == 0x84 && resp[3] == 0x00, "NODATA QR+AA RCODE=0");
+    CHECK(resp[4] == 0 && resp[5] == 1, "NODATA QDCOUNT=1");
+    CHECK(resp[6] == 0 && resp[7] == 0, "NODATA ANCOUNT=0");
+    CHECK(resp[8] == 0 && resp[9] == 0, "NODATA NSCOUNT=0 (tanpa SOA)");
+    CHECK(resp[10] == 0 && resp[11] == 0, "NODATA ARCOUNT=0");
     printf("semantik error: OK\n");
 }
 
