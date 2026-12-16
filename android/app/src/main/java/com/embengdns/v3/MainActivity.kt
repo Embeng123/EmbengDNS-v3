@@ -192,22 +192,27 @@ class MainActivity : AppCompatActivity() {
     // manual juga. CAA/URI = bentuk raw ringan; "lama" = base32
     // sah-RFC untuk resolver yang membuang bentuk raw. SPF tetap
     // dipajang: ada operator yang hanya meloloskan SPF+CAA.
-    // NULL turun dari dropdown tapi kode lama "null" tetap
-    // terbaca dan tersimpan ulang apa adanya.
-    // "" = Otomatis: trial TXT -> OPENPGPKEY -> HTTPS -> NAPTR ->
-    // MX -> SRV -> PTR -> AAAA -> NULL -> CAA -> URI -> SPF ->
-    // DNSKEY, 7 detik/tipe, yang berhasil diingat. A tidak
+    // NULL/CERT/SVCB masuk dropdown atas perintah Daniel
+    // 2026-12-16 (NULL sebelumnya sengaja dikeluarkan; perintah
+    // baru membatalkannya). Kapasitas bersih worst-qname @1232:
+    // NULL 938, CERT 933, HTTPS/SVCB 931 byte.
+    // "" = Otomatis: trial TXT -> OPENPGPKEY -> NULL -> HTTPS ->
+    // SVCB -> CERT -> NAPTR -> MX -> SRV -> PTR -> AAAA -> CAA ->
+    // URI -> SPF -> DNSKEY, 7 detik/tipe, yang berhasil diingat.
+    // Ilped: NULL/HTTPS/SVCB lolos, CERT timeout; by.U semuanya
+    // dibuang (harga terburuk +21 detik sebelum NAPTR, dipangkas
+    // ingatan mode). A tidak
     // pernah ikut trial/ingatan (kapasitas terkecil).
     // Pemetaan profil/link lama tidak berubah arti: "1" tampil
     // "A", "2"/"ns" tampil "NS", "3".."6" tampil MD/MF/CNAME/SOA,
     // "atxt" tampil peringatan legacy, mode generik lain tampil
     // nama aslinya huruf besar.
     private val modeNames = arrayOf(
-        "Otomatis", "AAAA", "NAPTR", "MX", "SRV", "PTR", "HTTPS", "OPENPGPKEY", "TXT",
+        "Otomatis", "AAAA", "NAPTR", "MX", "SRV", "PTR", "NULL", "CERT", "HTTPS", "SVCB", "OPENPGPKEY", "TXT",
         "CAA", "CAA lama", "URI", "URI lama", "SPF", "A"
     )
     private val modeCodes = arrayOf(
-        "", "aaaa", "naptr", "mx", "srv", "ptr", "https", "openpgpkey", "txt",
+        "", "aaaa", "naptr", "mx", "srv", "ptr", "null", "cert", "https", "svcb", "openpgpkey", "txt",
         "caa", "caa-b32", "uri", "uri-b32", "spf", "a"
     )
 
