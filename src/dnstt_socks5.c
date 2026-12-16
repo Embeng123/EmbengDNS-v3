@@ -128,6 +128,7 @@ static void *resolve_worker(void *arg) {
     resolve_job *j = arg;
     struct addrinfo hints = {0}, *res = NULL;
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_ADDRCONFIG; /* VPS tanpa IPv6 global: jangan tawarkan AAAA */
     int gai = getaddrinfo(j->host, j->port, &hints, &res);
     pthread_mutex_lock(&j->mu);
     j->res = res; j->gai = gai; j->done = 1;
@@ -288,14 +289,21 @@ static void *socks5_conn(void *arg) {
             int naddr = 0;
             for (struct addrinfo *ai = res; ai; ai = ai->ai_next) naddr++;
             int saved = ECONNREFUSED;
-            for (struct addrinfo *ai = res; ai; ai = ai->ai_next, naddr--) {
-                uint64_t now = now_ms();
-                if (now >= deadline) { saved = ETIMEDOUT; break; }
-                int budget = (int)((deadline - now) / (uint64_t)(naddr > 0 ? naddr : 1));
-                if (budget < 250) budget = 250;
-                up = dial_timeout(ai->ai_addr, ai->ai_addrlen, budget);
-                if (up >= 0) break;
-                saved = errno;
+            /* IPv4 dulu, IPv6 belakangan: VPS lapangan tanpa IPv6
+             * publik, SYN v6 yang blackhole membakar anggaran
+             * sebelum alamat v4 yang jalan dicoba. */
+            for (int pass = 0; pass < 2 && up < 0; pass++) {
+                int left = naddr;
+                for (struct addrinfo *ai = res; ai; ai = ai->ai_next, left--) {
+                    if ((pass == 0) != (ai->ai_family == AF_INET)) continue;
+                    uint64_t now = now_ms();
+                    if (now >= deadline) { saved = ETIMEDOUT; break; }
+                    int budget = (int)((deadline - now) / (uint64_t)(left > 0 ? left : 1));
+                    if (budget < 1000) budget = 1000;
+                    up = dial_timeout(ai->ai_addr, ai->ai_addrlen, budget);
+                    if (up >= 0) break;
+                    saved = errno;
+                }
             }
             freeaddrinfo(res);
             if (up < 0) { send_reply(fd, rep_for_errno(saved)); goto out; }
@@ -316,9 +324,17 @@ static void *socks5_conn(void *arg) {
             goto out;
         }
         if (have_ss) {
-            /* ATYP IPv4/IPv6 mentah: dial langsung (satu alamat). */
-            up = dial_timeout((struct sockaddr *)&ss, slen, DNSTT_SOCKS5_CONNECT_TIMEOUT_MS);
-            if (up < 0) { send_reply(fd, rep_for_errno(errno)); goto out; }
+            /* ATYP IPv4/IPv6 mentah: dial langsung (satu alamat).
+             * IPv6 dibatasi 2,5 dtk: di VPS tanpa IPv6, literal v6
+             * (Telegram DC/cache AAAA) yang blackhole menahan
+             * fallback IPv4 aplikasi sampai 10 dtk per percobaan. */
+            int dto = h[3] == S5_ATYP_V6 ? 2500 : DNSTT_SOCKS5_CONNECT_TIMEOUT_MS;
+            up = dial_timeout((struct sockaddr *)&ss, slen, dto);
+            if (up < 0) {
+                fprintf(stderr, "embengdns-socks5: CONNECT atyp=%d gagal rep=%d errno=%d\n",
+                        h[3], rep_for_errno(errno), errno);
+                send_reply(fd, rep_for_errno(errno)); goto out;
+            }
         }
         /* Log per CONNECT dihapus (audit 2026-12-12): volume +
          * host:port tujuan di log adalah data privasi pengguna.

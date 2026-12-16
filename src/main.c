@@ -168,7 +168,13 @@ static dnstt_enet_stream *open_stream_any(void) {
         if (!enet) continue;
         dnstt_enet_stream *st = dnstt_enet_open_stream(enet);
         if (st) return st;
-        dnstt_tunnels_mark_dead(g_tunnels, idx);
+        /* NULL juga berarti 64 channel penuh sesaat. Itu BUKAN
+         * tunnel mati: menandainya mati permanen membunuh semua
+         * TCP berikutnya sementara datagram tetap jalan
+         * (lapangan 2026-12-16). Hanya tandai mati bila sesi
+         * memang tidak terhubung. */
+        if (!dnstt_enet_is_connected(enet))
+            dnstt_tunnels_mark_dead(g_tunnels, idx);
         fputs(".\n", stderr);
     }
     return NULL;
