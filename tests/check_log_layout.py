@@ -142,8 +142,11 @@ def main():
             errors.append("tvLog harus textIsSelectable=true")
         if "log siap" not in (attr(tv_log, "text") or ""):
             errors.append("tvLog harus punya teks awal diagnostik di XML")
-        if attr(tv_log, "textColor") != "@color/embeng_text_secondary":
-            errors.append("tvLog harus textColor embeng_text_secondary")
+        # Diagnostik sementara: teks primer besar + latar biru muda
+        # supaya screenshot melokalisasi tvLog; kembalikan ke
+        # secondary/bg_log sesudah penyebab ketemu.
+        if attr(tv_log, "textColor") != "@color/embeng_text_primary":
+            errors.append("tvLog diagnostik harus textColor embeng_text_primary")
 
     def colors(path):
         out = {}
