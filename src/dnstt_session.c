@@ -25,6 +25,7 @@ struct dnstt_session {
     volatile int poll_now;       /* ada paket downstream -> poll segera */
     pthread_mutex_t send_mu;     /* serialisasi send_wire + hitung aktivitas */
     uint32_t last_send_ms;
+    uint32_t last_enet_send_ms; /* poll timer ENet: datagram tidak boleh menundanya */
     uint16_t dns_id;
     dnstt_mode mode;
     /* Extra polls ala Tomato Tunnel (perbaikan kecepatan 2026-12-08).
@@ -417,6 +418,7 @@ static int session_send_packets(dnstt_session *s, const uint8_t *const *pkts,
         rc = s->tp.send_wire(s->tp.ctx, wire, (size_t)w);
         if (rc == 0) {
             s->last_send_ms = dnstt_now_ms();
+            s->last_enet_send_ms = s->last_send_ms;
             s->in_flight++;
             if (s->in_flight > s->max_in_flight) s->max_in_flight = s->in_flight;
             s->sent_win++;
@@ -1177,7 +1179,7 @@ static void *poll_main(void *arg) {
                     session_send_packet(s, NULL, 0);
             }
             delay = POLL_INIT_MS; next_poll = now + delay;
-        } else if (!s->poll_now && (int32_t)(now - next_poll) >= 0 && now - s->last_send_ms >= delay) {
+        } else if (!s->poll_now && (int32_t)(now - next_poll) >= 0 && now - s->last_enet_send_ms >= delay) {
             /* Poll sebelum terhubung bebas pacer: jawaban
              * handshake/VERIFY_CONNECT hanya bisa turun lewat
              * poll, menggerbangnya memperpanjang connect melewati
@@ -1916,6 +1918,7 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     session_update_batch_budget(s);
     s->in_flight_cap = DNSTT_IN_FLIGHT_INIT;
     s->last_send_ms = dnstt_now_ms();
+    s->last_enet_send_ms = s->last_send_ms;
     /* EDNS default 4096; fallback ke 1400 menurut probe dua
      * tingkat di poll_main. */
     s->edns_size = DNSTT_EDNS_DEFAULT;

@@ -16,7 +16,7 @@
  * dalam satu respons, penerima harus bisa memisahkannya. */
 #define WIRE_OVERHEAD 27
 #define HDR_LEN 5 /* tipe1 + gen4 di payload kanal */
-#define WRITE_CHUNK 2048 /* dulu 8192: overshoot per penulis di atas
+#define WRITE_CHUNK 1024 /* dulu 8192: overshoot per penulis di atas
                           * ambang backpressure lebih kecil */
 /* Backpressure nyata (audit 2026-12-16): ambang lama 1 MB tidak
  * pernah tercapai karena reliableDataInTransit dibatasi window
@@ -419,6 +419,14 @@ static void handle_receive(dnstt_enet_session *s, int channel,
     pthread_mutex_lock(&s->mu);
     dnstt_enet_stream *st = &s->streams[channel];
     if (type == 'O') {
+        if (st->used && st->gen != gen) {
+            /* Slot dipakai ulang generasi baru sementara slot lama
+             * di sini belum bebas (buffer belum terkuras/app belum
+             * tutup): dulu O diabaikan diam-diam dan semua D
+             * generasi baru dibuang — stream mati di byte 0 tanpa
+             * FIN. Generasi baru menang; pembaca lama melihat FIN. */
+            stream_reset_locked(st);
+        }
         if (!st->used) {
             stream_reset_locked(st);
             st->used = 1; st->gen = gen;
@@ -430,7 +438,7 @@ static void handle_receive(dnstt_enet_session *s, int channel,
                 /* Antrean accept penuh: jangan tandai slot terpakai
                  * tanpa pernah diserahkan (bocor slot). Tutup
                  * aliran ini; pengirim melihat FIN/error. */
-                st->fin_recv = 1; st->recv_error = 1;
+                stream_reset_locked(st);
             }
         }
     } else if (st->used && st->gen == gen) {
@@ -1027,7 +1035,7 @@ static uint32_t in_transit(dnstt_enet_session *s) {
     if (s->peer) {
         v = s->peer->reliableDataInTransit +
             (uint32_t)enet_list_size(&s->peer->outgoingSendReliableCommands) *
-            (s->host ? s->host->mtu : 128);
+            (s->peer->mtu ? s->peer->mtu : 128);
     }
     pthread_mutex_unlock(&s->enet_mu);
     return v;
