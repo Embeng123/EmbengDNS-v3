@@ -160,6 +160,25 @@ static int mode_capacity_cached(dnstt_mode mode, int limit) {
  * saat promosi mode (a->aaaa dst). Non-TXT/ATXT dikunci room EDNS
  * lantai 512 supaya segmen selalu muat anggaran respons berapa pun
  * yang resolver iklankan belakangan (lihat komentar pembuatan sesi). */
+
+/* Batas wire respons per mode. Mode jalur by.U (A/AAAA/NAPTR/MX/
+ * SRV/PTR/CNAME) dijepit 1400 TANPA pengecualian EDNS 4096:
+ * lapangan 2026-12-16 19:20 resolver meneruskan EDNS 4096 utuh,
+ * respons terisi sampai wire ~4096 B, terfragmentasi UDP di
+ * seluler dan hilang merata — handshake/ping kecil lolos,
+ * downstream tidak ter-ACK (unacked 1916, retrans 1309,
+ * ping 2352 ms). Mode raw besar (TXT/HTTPS/dll) tidak dijepit:
+ * jalur XL/Ilped terbukti sanggup respons besar. */
+static int response_limit(dnstt_mode mode, int edns) {
+    int limit = edns < 4096 ? edns : 4096;
+    if ((mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||
+         mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||
+         mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||
+         mode == DNSTT_MODE_CNAME) && limit > 1400)
+        limit = 1400;
+    return limit;
+}
+
 static int session_mode_mtu(int max_udp, dnstt_mode mode,
                             int requester_payload) {
     int mtu = dnstt_server_mode_mtu(mode, max_udp, requester_payload);
@@ -350,6 +369,22 @@ typedef struct record {
     uint32_t queued_ms;              /* kapan masuk antrean record */
     struct record *next;
 } record;
+
+
+/* NODATA murni duplikat A: QR=1 AA=1 RCODE=0 AN/NS/AR=0, tanpa
+ * SOA/OPT (anti negative-cache RFC 2308). Dijawab LANGSUNG di
+ * jalur input, tidak masuk antrean send thread: duplikat A
+ * menggandakan jumlah record, mengantrekannya di belakang bulk
+ * downstream hanya menunda respons asli (test carrier
+ * 2026-12-16 echo tunnel kedua kelaparan). */
+static void send_nodata(dnstt_server *sv, record *rec) {
+    uint8_t wire[8192];
+    dnstt_query_info qi = rec->qi;
+    qi.rcode = 0; qi.badvers = 0; qi.has_opt = 0;
+    int w = dnstt_server_build_error(&qi, wire, sizeof wire);
+    if (w > 0) sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len,
+                                wire, (size_t)w);
+}
 
 /* ---------- util antrean downstream ---------- */
 static cid_queue *queue_for(dnstt_server *sv, const uint8_t cid[8], int create) {
@@ -1405,10 +1440,10 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         ss->kc = kc;
                         ss->ks = kc ? dnstt_enet_new(conv, mtu, 1, enet_output, kc) : NULL;
                         if (ss->ks) {
-                            int lim = qi.requester_payload < 4096
-                                    ? qi.requester_payload : 4096;
-                            dnstt_enet_set_response_budget(
-                                ss->ks, mode_capacity_cached(smode, lim));
+                            dnstt_enet_set_response_budget(ss->ks,
+                                mode_capacity_cached(smode,
+                                    response_limit(smode,
+                                                   qi.requester_payload)));
                         }
                         if (ss->ks) {
                             ss->in_table = 1; ss->last_seen_ms = dnstt_now_ms();
@@ -1494,10 +1529,10 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                              * di query ini, bukan menunggu retry. */
                             ss->mode = qmode;
                             ss->hello_qtype = qi.qtype;
-                            int lim = qi.requester_payload < 4096
-                                    ? qi.requester_payload : 4096;
-                            dnstt_enet_set_response_budget(
-                                ss->ks, mode_capacity_cached(qmode, lim));
+                            dnstt_enet_set_response_budget(ss->ks,
+                                mode_capacity_cached(qmode,
+                                    response_limit(qmode,
+                                                   qi.requester_payload)));
                             /* MTU ikut naik: sesi lahir mode A MTU-nya
                              * dikunci room A (~56), tanpa ini segmen
                              * downstream tetap sekecil mode A selamanya
@@ -1529,6 +1564,7 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
             rec->qi.rcode = 3;
         }
     }
+    if (rec->nodata) { send_nodata(sv, rec); free(rec); return; }
     /* antrekan record (buang bila penuh, persis Go) */
     rec->queued_ms = dnstt_now_ms();
     pthread_mutex_lock(&sv->rq_mu);
@@ -1606,10 +1642,7 @@ static void send_record(dnstt_server *sv, record *rec) {
          * tanpa OPT, supaya resolver tidak men-negative-cache nama
          * ini (RFC 2308 hanya meng-cache NXDOMAIN / NODATA+SOA).
          * Tidak mengonsumsi antrean downstream. */
-        dnstt_query_info qi = rec->qi;
-        qi.rcode = 0; qi.badvers = 0; qi.has_opt = 0;
-        int w = dnstt_server_build_error(&qi, wire, sizeof wire);
-        if (w > 0) sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len, wire, (size_t)w);
+        send_nodata(sv, rec);
         return;
     }
     if (rec->qi.rcode != 0 || !rec->cid_valid) {
@@ -1619,11 +1652,13 @@ static void send_record(dnstt_server *sv, record *rec) {
     }
     dnstt_mode mode = DNSTT_MODE_TXT;
     (void)server_effective_mode(sv, &rec->qi, &mode);
-    /* Pengaman kedua duplikat A jalur datagram: record A yang
+    /* Pengaman kedua duplikat A (datagram DAN ENet): record A yang
      * antre sebelum promosi sesi tercatat tidak boleh mengemas
-     * fragmen downstream ke respons A (budget 207, klien AAAA
-     * mengabaikannya, fragmen hilang). NODATA kosong saja. */
-    if (rec->is_dgram && mode == DNSTT_MODE_A) {
+     * downstream ke respons A (budget 207, klien AAAA
+     * mengabaikannya, data hilang). NODATA kosong saja.
+     * Lapangan/test carrier 2026-12-16: jalur ENet belum dijaga,
+     * record A pra-promosi membocorkan paket downstream. */
+    if (mode == DNSTT_MODE_A) {
         int sess_non_a = 0;
         pthread_mutex_lock(&sv->tab_mu);
         for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
@@ -1631,11 +1666,7 @@ static void send_record(dnstt_server *sv, record *rec) {
                 s2->mode != DNSTT_MODE_A) sess_non_a = 1;
         pthread_mutex_unlock(&sv->tab_mu);
         if (sess_non_a) {
-            dnstt_query_info qi = rec->qi;
-            qi.rcode = 0; qi.badvers = 0; qi.has_opt = 0;
-            int w = dnstt_server_build_error(&qi, wire, sizeof wire);
-            if (w > 0) sv->tp.send_wire(sv->tp.ctx, rec->addr,
-                                        rec->addr_len, wire, (size_t)w);
+            send_nodata(sv, rec);
             return;
         }
     }
@@ -1645,18 +1676,7 @@ static void send_record(dnstt_server *sv, record *rec) {
      * bisa memuat ~3 segmen KCP saat resolver mengiklankan 4096, bukan
      * cuma 1 segmen. Bila resolver/client hanya mengiklankan 1400
      * (fallback), anggaran otomatis turun ke 1400. */
-    int limit = rec->qi.requester_payload < 4096 ? rec->qi.requester_payload : 4096;
-    /* Mode A/AAAA: bila resolver sudah menjepit EDNS di bawah
-     * 4096 (lapangan 2026-12-15: by.U menjepit ke 1472 dan
-     * server mengisi penuh sampai wire ~1472 B; respons sebesar
-     * itu terfragmentasi di jalur seluler dan hilang merata),
-     * jepit sekalian ke 1400. Kapasitas AAAA hanya turun
-     * 615 -> 585 B. Resolver yang sanggup 4096 penuh tidak
-     * dijepit (kapasitas besar tetap), mode raw besar (TXT dll)
-     * tidak dijepit. */
-    if ((mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA) &&
-        limit > 1400 && limit < 4096)
-        limit = 1400;
+    int limit = response_limit(mode, rec->qi.requester_payload);
     int budget = mode_capacity_cached(mode, limit);
     /* Record basi: query sudah lama kedaluwarsa di resolver/client;
      * mengemas H/VERIFY ke respons ini membuangnya (ID tak cocok /
@@ -1672,10 +1692,14 @@ static void send_record(dnstt_server *sv, record *rec) {
      * menjaga backlog tetap penuh = kunci mati sampai deadline
      * 65 dtk (regresi 2026-12-15). Sesudah hs_done budget penuh. */
     if (!rec->is_dgram &&
-        (mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA)) {
-        /* Hanya A/AAAA: paket server mode ini <=~106 B cost, muat
-         * di 240. Mode raw besar (TXT dll) paketnya bisa >240 dan
-         * cap ini akan membuatnya tidak pernah terkirim. */
+        (mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||
+         mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||
+         mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||
+         mode == DNSTT_MODE_CNAME)) {
+        /* Mode jalur by.U: paket server muat di 240. Mode raw
+         * besar (TXT dll) paketnya bisa >240 dan cap ini akan
+         * membuatnya tidak pernah terkirim. NAPTR dulu tidak
+         * dicap: respons hello penuh hilang, tidak konek. */
         int hs_done = 1, any = 0;
         pthread_mutex_lock(&sv->tab_mu);
         for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)

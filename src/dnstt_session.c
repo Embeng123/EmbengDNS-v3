@@ -910,6 +910,19 @@ static void *recv_main(void *arg) {
          * jalur datagram, dan sebaliknya payload datagram tidak
          * pernah diberi makan ke KCP. */
         uint16_t rx_id = (uint16_t)(((uint16_t)wire[0] << 8) | wire[1]);
+        /* Respons qtype lain (NODATA duplikat A dari resolver
+         * operator) BUKAN jawaban query kita: abaikan total
+         * sebelum akuntansi. Dulu NODATA mencuri cocok DNS ID,
+         * respons AAAA asli lalu tak cocok, streak naik, sesi
+         * masuk mode FIFO yang mem-pop entri tak terkait. */
+        {
+            size_t qi = 12;
+            while (qi < (size_t)n && wire[qi]) qi += (size_t)wire[qi] + 1;
+            if (qi + 4 < (size_t)n) {
+                int qt = (wire[qi + 1] << 8) | wire[qi + 2];
+                if (qt != dnstt_mode_qtype(s->mode)) continue;
+            }
+        }
         int is_dgram = 0;
         /* Satu jawaban masuk = satu query terjawab (apa pun isinya):
          * keluarkan entri stempel kirim TERTUA (FIFO — jawaban
@@ -945,8 +958,13 @@ static void *recv_main(void *arg) {
          * dihitung. */
         if (n >= 4 && (wire[2] & 0x80) && (wire[3] & 0x0F) == 5)
             dnstt_enet_pace_refused(s->ks);
-        else if (pace_rtt > 0 && pace_rtt < 1500)
-            dnstt_enet_pace_result(s->ks, (int)pace_rtt);
+        else if (pace_rtt > 0)
+            /* Sukses lambat tetap sukses: dulu RTT >=1500 ms
+             * tidak dilaporkan, query kedaluwarsa 2 dtk dihitung
+             * loss, pacer melihat ~100% loss di RTT 2,35 dtk dan
+             * terkunci lantai. Sampel dijepit 2500 buat EWMA. */
+            dnstt_enet_pace_result(s->ks,
+                (int)(pace_rtt > 2500 ? 2500 : pace_rtt));
         int plen = dnstt_extract_downstream(wire, (size_t)n, s->domain, s->mode, payload, sizeof payload);
         if (is_dgram) {
             /* VERIFIKASI: question response datagram mengandung label
