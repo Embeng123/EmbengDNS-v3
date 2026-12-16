@@ -203,6 +203,13 @@ typedef struct srv_session {
     int jobs;                        /* stream_trampoline aktif (di bawah tab_mu) */
     stream_stats *streams;           /* stream hidup + counter byte (di bawah tab_mu) */
     dnstt_mode mode;                 /* mode sesi (hasil resolusi auto) */
+    /* Identitas query hello pembentuk sesi (diagnosa mode=a
+     * 2026-12-16: sesi hanya lahir dari hello PSK valid, jadi
+     * alamat sumber + qtype + EDNS query itu membedakan klien
+     * Daniel dari pengguna PSK bersama lain / APK lama). Alamat
+     * = egress resolver yang mengantar query ke server. */
+    uint8_t src_addr[64]; size_t src_len;
+    uint16_t hello_qtype; int hello_edns;
     uint32_t last_seen_ms;
     int dying, in_table, ks_freed;
     /* --- jalur datagram murni v2 (lazy) ---
@@ -1114,6 +1121,26 @@ static void hs_key_cb(const uint8_t dk[32], void *ctx) {
     pthread_mutex_unlock(&c->ss->dgram_cipher_mu);
     pthread_mutex_unlock(&c->sv->tab_mu);
 }
+/* "1.2.3.4:port" / "[v6]:port" / "?" dari alamat sumber hello. */
+static void format_src(const srv_session *ss, char *out, size_t cap) {
+    const struct sockaddr *sa = (const struct sockaddr *)ss->src_addr;
+    char ip[INET6_ADDRSTRLEN] = "?";
+    unsigned port = 0;
+    if (ss->src_len >= sizeof(struct sockaddr_in) && sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof ip);
+        port = ntohs(sin->sin_port);
+        snprintf(out, cap, "%s:%u", ip, port);
+    } else if (ss->src_len >= sizeof(struct sockaddr_in6) && sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof ip);
+        port = ntohs(sin6->sin6_port);
+        snprintf(out, cap, "[%s]:%u", ip, port);
+    } else {
+        snprintf(out, cap, "?");
+    }
+}
+
 static void *session_trampoline(void *arg) {
     struct session_start *st = arg;
     dnstt_server *sv = st->sv; srv_session *ss = st->ss;
@@ -1123,7 +1150,13 @@ static void *session_trampoline(void *arg) {
      * membedakan sesi AAAA dari MX/SRV (diagnosa lapangan
      * 2026-12-16: mode non-AAAA tidak meninggalkan jejak yang
      * bisa dikelompokkan). */
-    srv_log("begin session %08x mode=%s", ss->conv, dnstt_mode_name(ss->mode));
+    {
+        char src[INET6_ADDRSTRLEN + 16];
+        format_src(ss, src, sizeof src);
+        srv_log("begin session %08x mode=%s qtype=%u edns=%d src=%s",
+                ss->conv, dnstt_mode_name(ss->mode),
+                ss->hello_qtype, ss->hello_edns, src);
+    }
     uint8_t dk[32];
     struct hs_key_ctx kctx = { sv, ss };
     int hs_ok = dnstt_enet_handshake_cb(ss->ks, sv->psk,
@@ -1322,6 +1355,10 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         dnstt_mode smode = DNSTT_MODE_TXT;
                         (void)server_effective_mode(sv, &qi, &smode);
                         ss->mode = smode;
+                        memcpy(ss->src_addr, rec->addr, rec->addr_len);
+                        ss->src_len = rec->addr_len;
+                        ss->hello_qtype = qi.qtype;
+                        ss->hello_edns = qi.requester_payload;
                         int mtu = dnstt_server_mode_mtu(smode, sv->max_udp, qi.requester_payload);
                         /* Jangan biarkan satu segmen KCP melebihi anggaran
                          * satu response — BERLAKU SEMUA MODE kecuali
@@ -1417,6 +1454,37 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                     }
                 }
                 if (ss) {
+                    /* Duplikat qtype A dari resolver/middlebox operator
+                     * (lapangan 2026-12-16: klien manual AAAA, akun tidak
+                     * dibagikan, tapi sesi mode=a lahir dari hello PSK
+                     * valid yang sama): query AAAA digandakan jadi A
+                     * dengan qname/payload identik. Bila duplikat A
+                     * menang balapan, sesi lahir mode A; query AAAA
+                     * berikutnya (CID+conv sama) menaikkan mode sesi.
+                     * Record A untuk sesi non-A dijawab NXDOMAIN supaya
+                     * tidak mengonsumsi antrean downstream (respons A
+                     * diabaikan klien AAAA; paket H/VERIFY yang terkemas
+                     * ke sana hilang dan handshake macet 65 dtk).
+                     * Klien A asli tidak terpengaruh: sesinya mode A,
+                     * record-nya mode A. */
+                    dnstt_mode qmode = DNSTT_MODE_TXT;
+                    if (server_effective_mode(sv, &qi, &qmode)) {
+                        if (ss->mode == DNSTT_MODE_A && qmode != DNSTT_MODE_A &&
+                            mode_capacity_cached(qmode, 1400) >
+                                mode_capacity_cached(DNSTT_MODE_A, 1400)) {
+                            ss->mode = qmode;
+                            ss->hello_qtype = qi.qtype;
+                            int lim = qi.requester_payload < 4096
+                                    ? qi.requester_payload : 4096;
+                            dnstt_enet_set_response_budget(
+                                ss->ks, mode_capacity_cached(qmode, lim));
+                            srv_log("session %08x mode naik a->%s (duplikat qtype A resolver)",
+                                    ss->conv, dnstt_mode_name(qmode));
+                        } else if (qmode == DNSTT_MODE_A &&
+                                   ss->mode != DNSTT_MODE_A) {
+                            rec->qi.rcode = 3;
+                        }
+                    }
                     ss->last_seen_ms = dnstt_now_ms();
                     dnstt_enet_input(ss->ks, pkt, plen);
                 }
