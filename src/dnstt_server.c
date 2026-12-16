@@ -156,6 +156,23 @@ static int mode_capacity_cached(dnstt_mode mode, int limit) {
     return cap;
 }
 
+/* MTU sesi untuk satu mode: rumus yang sama saat sesi dibuat maupun
+ * saat promosi mode (a->aaaa dst). Non-TXT/ATXT dikunci room EDNS
+ * lantai 512 supaya segmen selalu muat anggaran respons berapa pun
+ * yang resolver iklankan belakangan (lihat komentar pembuatan sesi). */
+static int session_mode_mtu(int max_udp, dnstt_mode mode,
+                            int requester_payload) {
+    int mtu = dnstt_server_mode_mtu(mode, max_udp, requester_payload);
+    if (mode != DNSTT_MODE_TXT && mode != DNSTT_MODE_ATXT) {
+        int cap = mode_capacity_cached(mode, 512);
+        int room = cap - (dnstt_mode_framed(mode) ? 2 : 0)
+                 - dnstt_mode_chunk_pad(mode);
+        if (room > 0 && mtu > room) mtu = room;
+        if (mtu < 50) mtu = 50;
+    }
+    return mtu;
+}
+
 /* ---------- antrean downstream per ClientID ---------- */
 typedef struct pkt_node { uint8_t *data; size_t len; uint32_t queued_ms; struct pkt_node *next; } pkt_node;
 typedef struct cid_queue {
@@ -919,6 +936,22 @@ static void dgram_handle_input(dnstt_server *sv, record *rec) {
     for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
         if (memcmp(s2->cid, rec->cid, 8) == 0 && s2->dgram_ready) { ss = s2; break; }
     if (!ss) { pthread_mutex_unlock(&sv->tab_mu); return; }
+    /* Duplikat qtype A resolver di jalur DATAGRAM (lapangan
+     * 2026-12-16 pasca PR #23: stash cost 245 > budget 207 mode 1,
+     * antrean downstream 235 fragmen, terkirim cuma 96): query
+     * datagram AAAA juga digandakan jadi A. Jalur ENet sudah
+     * dijaga PR #23, jalur ini belum: duplikat A diproses, budget
+     * fragmen jatuh ke mode A, dan fragmen downstream dikemas ke
+     * respons A yang diabaikan klien AAAA — fragmen terkonsumsi
+     * ke kehampaan, antrean macet, ping bengkak. Jawab NODATA
+     * kosong, jangan proses payload, jangan sentuh budget/antrean.
+     * Klien A asli: sesinya mode A, tidak kena guard ini. */
+    if (qmode_known && qmode == DNSTT_MODE_A &&
+        ss->mode != DNSTT_MODE_A) {
+        rec->nodata = 1;
+        pthread_mutex_unlock(&sv->tab_mu);
+        return;
+    }
     ss->last_seen_ms = now;
     ss->dgram_q++;  /* satu kueri .d0. (record) masuk untuk sesi ini */
     /* Budget fragmen downstream mengikuti EDNS MINIMUM jendela
@@ -1360,41 +1393,13 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         ss->src_len = rec->addr_len;
                         ss->hello_qtype = qi.qtype;
                         ss->hello_edns = qi.requester_payload;
-                        int mtu = dnstt_server_mode_mtu(smode, sv->max_udp, qi.requester_payload);
-                        /* Jangan biarkan satu segmen KCP melebihi anggaran
-                         * satu response — BERLAKU SEMUA MODE kecuali
-                         * TXT/ATXT (MTU-nya memang = kapasitas-2).
-                         * ikcp_input membuang segmen yang terpotong antar
-                         * response (tanpa reassembly), jadi segmen HARUS
-                         * utuh dalam satu response. Angka MTU mode 1/2/4/5/6
-                         * dari log HC (936/932/912/928) berasumsi requester
-                         * 4096; lewat resolver operator yang mengiklankan
-                         * EDNS 1400, kapasitas mode A cuma ~200 byte dan
-                         * mode NS ~461 byte — segmen besar akan membuat
-                         * response melebihi batas. Room = kapasitas
-                         * dikurangi prefix framing (2 byte, mode framed)
-                         * dan bantalan potong chunked (A: 2, AAAA: 14);
-                         * lantai 50 = minimum ikcp_setmtu.
-                         * PENTING: room dihitung dari EDNS LANTAI 512,
-                         * bukan EDNS query pertama. Anggaran response di
-                         * send_record dihitung dari EDNS query yang sedang
-                         * dijawab — dan resolver boleh menulis ulang OPT
-                         * menjadi lebih kecil di tengah sesi (mis. 1400
-                         * -> 512). Bila MTU sesi dikunci dari 1400 tapi
-                         * anggaran kemudian jatuh ke 512, segmen > anggaran
-                         * di-stash selamanya (deadlock tanpa log, stream
-                         * diam terbuka). Dengan lantai 512, segmen selalu
-                         * muat dalam anggaran berapa pun yang akan datang
-                         * (requester_payload dijamin >= 512 oleh parser).
-                         * Harga: segmen lebih kecil (NS 95, AAAA ~104),
-                         * tapi tidak pernah macet. */
-                        if (smode != DNSTT_MODE_TXT && smode != DNSTT_MODE_ATXT) {
-                            int slimit = 512;
-                            int cap = mode_capacity_cached(smode, slimit);
-                            int room = cap - (dnstt_mode_framed(smode) ? 2 : 0) - dnstt_mode_chunk_pad(smode);
-                            if (room > 0 && mtu > room) mtu = room;
-                            if (mtu < 50) mtu = 50;
-                        }
+                        /* MTU dikunci room EDNS lantai 512 (session_mode_mtu):
+                         * segmen harus utuh dalam satu respons berapa pun
+                         * EDNS yang resolver iklankan belakangan, kalau tidak
+                         * segmen besar di-stash selamanya. Promosi mode
+                         * (a->aaaa) menaikkan MTU ini lagi di bawah. */
+                        int mtu = session_mode_mtu(sv->max_udp, smode,
+                                                   qi.requester_payload);
                         enet_out_ctx *kc = malloc(sizeof *kc);
                         if (kc) { kc->sv = sv; memcpy(kc->cid, rec->cid, 8); }
                         ss->kc = kc;
@@ -1493,6 +1498,13 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                                     ? qi.requester_payload : 4096;
                             dnstt_enet_set_response_budget(
                                 ss->ks, mode_capacity_cached(qmode, lim));
+                            /* MTU ikut naik: sesi lahir mode A MTU-nya
+                             * dikunci room A (~56), tanpa ini segmen
+                             * downstream tetap sekecil mode A selamanya
+                             * walau budget respons sudah AAAA. */
+                            dnstt_enet_set_mtu(ss->ks,
+                                session_mode_mtu(sv->max_udp, qmode,
+                                                 qi.requester_payload));
                             srv_log("session %08x mode naik a->%s (duplikat qtype A resolver)",
                                     ss->conv, dnstt_mode_name(qmode));
                         } else if (qmode == DNSTT_MODE_A &&
@@ -1607,6 +1619,26 @@ static void send_record(dnstt_server *sv, record *rec) {
     }
     dnstt_mode mode = DNSTT_MODE_TXT;
     (void)server_effective_mode(sv, &rec->qi, &mode);
+    /* Pengaman kedua duplikat A jalur datagram: record A yang
+     * antre sebelum promosi sesi tercatat tidak boleh mengemas
+     * fragmen downstream ke respons A (budget 207, klien AAAA
+     * mengabaikannya, fragmen hilang). NODATA kosong saja. */
+    if (rec->is_dgram && mode == DNSTT_MODE_A) {
+        int sess_non_a = 0;
+        pthread_mutex_lock(&sv->tab_mu);
+        for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
+            if (memcmp(s2->cid, rec->cid, 8) == 0 &&
+                s2->mode != DNSTT_MODE_A) sess_non_a = 1;
+        pthread_mutex_unlock(&sv->tab_mu);
+        if (sess_non_a) {
+            dnstt_query_info qi = rec->qi;
+            qi.rcode = 0; qi.badvers = 0; qi.has_opt = 0;
+            int w = dnstt_server_build_error(&qi, wire, sizeof wire);
+            if (w > 0) sv->tp.send_wire(sv->tp.ctx, rec->addr,
+                                        rec->addr_len, wire, (size_t)w);
+            return;
+        }
+    }
     /* Anggaran response = yang diiklankan resolver (requester_payload),
      * dibatasi 4096 — SAMA untuk semua mode termasuk TXT/ATXT (dulu TXT
      * memakai sv->max_udp = flag -mtu, mentok 1400). Jadi satu response

@@ -65,6 +65,11 @@ int dnstt_enet_set_tunnel_count(int n);
 /* Byte payload downstream per respons DNS mode+EDNS saat ini;
  * dipakai menghitung window ENet (BDP). */
 void dnstt_enet_set_response_budget(dnstt_enet_session *s, int bytes);
+/* Naikkan MTU wire sesi (promosi mode server a->aaaa dst: sesi lahir
+ * mode A dari duplikat resolver, MTU awalnya dikunci kapasitas A).
+ * Hanya menaikkan; penurunan diabaikan supaya paket yang sudah
+ * terfragmentasi dengan MTU besar tidak pecah di tengah jalan. */
+void dnstt_enet_set_mtu(dnstt_enet_session *s, int mtu);
 /* 1 = peer ENet sudah terhubung (handshake selesai). */
 int dnstt_enet_is_connected(dnstt_enet_session *s);
 /* Pasang output batch client. max_unit_bytes = anggaran total
