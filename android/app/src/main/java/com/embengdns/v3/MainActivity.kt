@@ -75,7 +75,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swLog: MaterialSwitch
     private lateinit var tvPing: TextView
     private lateinit var tvLog: TextView
-    private lateinit var tvLogVersion: TextView
     private lateinit var scrollContent: android.widget.ScrollView
     // Flush log digabung (maks ~4x/detik): listener lama memasang
     // teks penuh (s.d. 100 rb char) ke UI thread TIAP baris mesin —
@@ -1236,36 +1235,7 @@ class MainActivity : AppCompatActivity() {
         // Samakan warna lingkaran + cincin dengan keadaan awal.
         setStatus("Belum terhubung", COLOR_OFF)
         tvLog = findViewById(R.id.tvLog)
-        tvLogVersion = findViewById(R.id.tvLogVersion)
         scrollContent = findViewById(R.id.scrollContent)
-        // Bukti di header: versi APK + tinggi terukur kartu/teks,
-        // ditulis sekali sesudah layout final (bukan post yang bisa
-        // terukur sebelum relayout).
-        val layoutLog = findViewById<View>(R.id.layoutLog)
-        val layoutLogHeader = findViewById<View>(R.id.layoutLogHeader)
-        layoutLog.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-            override fun onLayoutChange(
-                v: View, left: Int, top: Int, right: Int, bottom: Int,
-                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
-            ) {
-                if (layoutLog.height <= 0 || tvLog.height <= 0) return
-                layoutLog.removeOnLayoutChangeListener(this)
-                val density = resources.displayMetrics.density
-                val ver = try {
-                    packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
-                } catch (e: Exception) { "?" }
-                // Diagnostik posisi: header@ = jarak header dari atas
-                // kartu (harus ~12dp), scroll@ = jarak ScrollView,
-                // teks = panjang teks tvLog saat layout final.
-                tvLogVersion.text =
-                    "v$ver · kartu ${(layoutLog.height / density).toInt()}dp" +
-                    " · header@${(layoutLogHeader.top / density).toInt()}dp" +
-                    " · scroll@${(scrollContent.top / density).toInt()}" +
-                    "/${(scrollContent.height / density).toInt()}dp" +
-                    " · log ${(tvLog.height / density).toInt()}dp" +
-                    " · teks ${tvLog.text.length}"
-            }
-        })
         btnClearLog = findViewById(R.id.btnClearLog)
         btnMenu = findViewById(R.id.btnMenu)
         btnCloseProfiles = findViewById(R.id.btnCloseProfiles)
@@ -1449,18 +1419,9 @@ class MainActivity : AppCompatActivity() {
                 )
                 saveAccounts()
             }
-            // Log WAJIB muncul saat menyambung (fix Daniel yang
-            // sempat dibuang salvage): nyalakan lagi bila sempat
-            // dimatikan + simpan, tulis baris pertama SEKARANG
-            // supaya kegagalan apa pun terlihat, bukan kartu kosong.
-            TunnelLog.enabled = true
-            if (::swLog.isInitialized && !swLog.isChecked) swLog.isChecked = true
-            // Simpan eksplisit: saveFields di atas menulis log_enabled
-            // nilai LAMA, dan listener saklar hanya jalan bila keadaan
-            // saklar berubah — tanpa ini pref bisa tetap false lalu
-            // onResume berikutnya mematikan log lagi.
-            getSharedPreferences("embengdns", MODE_PRIVATE).edit()
-                .putBoolean("log_enabled", true).apply()
+            // Saklar log dihormati (Daniel 2026-12-16): log yang
+            // dimatikan TIDAK dinyalakan lagi oleh tombol konek.
+            // Baris ini hanya tampil bila log memang nyala.
             TunnelLog.add("Menyambung…")
             setStatus("Menghubungkan…", COLOR_WAIT)
             val prepare = VpnService.prepare(this)

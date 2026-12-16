@@ -5,7 +5,8 @@
 Yang dijaga:
 - Listener log digabung 250 ms (installLogListener dipakai
   onCreate + onResume), tampilan dibatasi ekor 20 rb char,
-  baris bukti hidup, log dipaksa nyala saat ketuk SAMBUNGKAN.
+  baris bukti hidup. Saklar log dihormati: tombol konek tidak
+  menyalakan lagi log yang dimatikan user (Daniel 2026-12-16).
 - Kegagalan ping hanya dihitung saat isConnected (bukan selama
   handshake/retry) dan ping tidak tumpang tindih.
 - Watchdog menerima data Enet segar sebagai bukti hidup.
@@ -26,8 +27,10 @@ CHECKS = [
     ("installLogListener onCreate+onResume", MAIN.count("installLogListener()") >= 3),
     ("tampilan log ekor 20rb", "full.length > 20000" in MAIN),
     ("baris bukti hidup log", "EmbengDNS siap. Ketuk SAMBUNGKAN." in MAIN),
-    ("log dipaksa nyala saat menyambung",
-     'TunnelLog.enabled = true' in MAIN and 'TunnelLog.add("Menyambung…")' in MAIN),
+    ("konek tidak memaksa log nyala",
+     'putBoolean("log_enabled", true)' not in MAIN
+     and MAIN.count("TunnelLog.enabled = true") == 1  # hanya reset pengaturan
+     and 'TunnelLog.add("Menyambung…")' in MAIN),
     ("ping hanya dihitung saat terhubung",
      "} else if (!EmbengVpnService.isConnected) {" in MAIN),
     ("ping anti tumpang tindih", "pingInFlight.compareAndSet" in MAIN),
@@ -44,8 +47,9 @@ CHECKS = [
      "log siap. Ketuk SAMBUNGKAN." in MAIN),
     ("onResume tidak menimpa enabled dari pref",
      MAIN.count('getBoolean("log_enabled"') == 1),
-    ("paksa log nyala menyimpan pref",
-     'putBoolean("log_enabled", true)' in MAIN),
+    ("pref log hanya dari saklar/reset",
+     'putBoolean("log_enabled", isChecked)' in MAIN
+     and 'putBoolean("log_enabled", TunnelLog.enabled)' in MAIN),
 ]
 
 def main():

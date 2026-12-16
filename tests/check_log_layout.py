@@ -15,8 +15,10 @@ wrap_content membengkak 241dp karena View spacer pengganti
 tombol SALIN memakai layout_height wrap_content — plain View
 mengukur dirinya setinggi ruang AT_MOST yang tersedia —
 mendorong ScrollView ke tinggi 0 di dasar kartu. Fix: tinggi
-header dikunci 48dp, spacer dibuang (label versi 0dp+bobot 1
-satu baris), warna diagnostik dikembalikan normal.
+header dikunci 48dp, warna diagnostik dikembalikan normal.
+Label geometri dibuang setelah log terbukti tampil di HP
+Daniel 2026-12-16 (scroll@68/185dp); pendorong tombol hapus
+sekarang spacer View tinggi eksplisit 1dp.
 
 Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
 - Root FrameLayout; kolom utama LinearLayout vertikal
@@ -28,7 +30,7 @@ Struktur yang dijaga di sini (kartu DIJAMIN terlihat):
   (kartu ~sepertiga layar, tombol konek tetap terlihat).
 - Header (layoutLogHeader) anak pertama kartu, tinggi dikunci
   48dp tanpa bobot/latar diagnostik, berisi swLog +
-  tvLogVersion (0dp+bobot 1, satu baris) + btnClearLog, tanpa
+  spacer 1dp eksplisit + btnClearLog, tanpa label geometri,
   SALIN/"lengkap"/"pacer" dan tanpa View spacer wrap_content
   (penyebab header membengkak, PR #17).
 - scrollContent ScrollView anak kedua kartu, 0dp + bobot 1,
@@ -126,20 +128,15 @@ def main():
             # Plain View spacer layout_height wrap_content =
             # penyebab pasti header membengkak (View mengukur
             # dirinya setinggi ruang AT_MOST). Dilarang di header.
-            if child.tag == "View":
-                errors.append("header log tidak boleh berisi View spacer")
+            if child.tag == "View" and attr(child, "layout_height") == "wrap_content":
+                errors.append("View spacer header tidak boleh layout_height wrap_content (membengkak AT_MOST)")
         for vid in ("swLog", "btnClearLog"):
             if find_by_id(header, vid) is None:
                 errors.append(f"{vid} harus di dalam header log")
         if find_by_id(header, "btnCopyLog") is not None:
             errors.append("btnCopyLog/SALIN tidak boleh ada (salin = tekan lama)")
-        label = find_by_id(header, "tvLogVersion")
-        if label is not None:
-            if attr(label, "layout_width") != "0dp" \
-                    or attr(label, "layout_weight") != "1":
-                errors.append("tvLogVersion harus 0dp + bobot 1 (pengganti spacer)")
-            if attr(label, "maxLines") != "1":
-                errors.append("tvLogVersion harus maxLines 1 (label panjang tidak membungkus)")
+        if find_by_id(header, "tvLogVersion") is not None:
+            errors.append("tvLogVersion diagnostik harus sudah dibuang")
 
     scroll = find_by_id(root, "scrollContent")
     if scroll is None:
@@ -155,8 +152,6 @@ def main():
             errors.append("scrollContent harus fillViewport=true")
         if attr(scroll, "background") is not None:
             errors.append("scrollContent tidak boleh punya latar diagnostik")
-    if header is not None and find_by_id(header, "tvLogVersion") is None:
-        errors.append("tvLogVersion harus di header (bukti versi/geometri)")
 
     tv_log = find_by_id(root, "tvLog")
     if tv_log is None:

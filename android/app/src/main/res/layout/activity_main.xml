@@ -247,8 +247,10 @@
              header wrap_content membengkak memenuhi kartu (241dp)
              karena View spacer layout_height wrap_content mengukur
              dirinya setinggi ruang AT_MOST yang tersedia, mendorong
-             ScrollView ke tinggi 0. Spacer dibuang; label versi
-             yang mengambil sisa lebar (0dp + bobot 1, satu baris). -->
+             ScrollView ke tinggi 0. Label geometri diagnostik
+             sudah dibuang (log terbukti tampil 2026-12-16);
+             pendorong tombol hapus = spacer View tinggi EKSPLISIT
+             1dp (bukan wrap_content) supaya tidak membengkak. -->
         <LinearLayout
             android:id="@+id/layoutLogHeader"
             android:layout_width="match_parent"
@@ -273,17 +275,10 @@
                 android:checked="true"
                 android:contentDescription="Tulis log" />
 
-            <TextView
-                android:id="@+id/tvLogVersion"
+            <View
                 android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="v?"
-                android:textColor="@color/embeng_text_muted"
-                android:textSize="11sp" />
+                android:layout_height="1dp"
+                android:layout_weight="1" />
 
             <ImageButton
                 android:id="@+id/btnClearLog"

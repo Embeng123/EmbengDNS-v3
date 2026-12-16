@@ -610,11 +610,12 @@ dnstt_enet_session *dnstt_enet_new(uint32_t conv, int mtu, int is_server,
         pacer_init(&s->pacer, 240, 40, 1920, 64, dnstt_now_ms());
     else
         /* Awal agregat 20 QPS + burst 6 untuk SEMUA tunnel
-         * (pacer bersama). Panduan slow-start 8-10 QPS diuji
-         * 12/10/3: e2e lokal tidak selesai satu mode dalam
-         * 60 dtk (ramp AIMD butuh hasil, hasil butuh token).
-         * Micro-burst di t=0 tetap dicegah token awal 1 di
-         * pacer_init; lantai 20 anti kelaparan handshake. */
+         * (pacer bersama). Awal 40 diuji 2026-12-16 dan
+         * MEMBUNUH handshake tunnel 2 di test_carrier_e2e
+         * (penalty box operator) — jangan naikkan. Lemotnya
+         * bukan QPS awal, tapi potongan bloat pacer yang
+         * membatalkan ramp tiap 500 ms (lihat pacer.c).
+         * Micro-burst t=0 dicegah token awal 1 di pacer_init. */
         pacer_shared_init(&g_client_pacer, 20, 20,
                           client_pace_ceiling(), 6, dnstt_now_ms());
     ENetAddress addr;

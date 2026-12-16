@@ -45,6 +45,21 @@ int main(void) {
     assert(p.qps < before * 0.6);
     assert(p.qps >= 5);
 
+    /* Jitter seluler lapangan by.U 2026-12-16: RTT min 65 ms,
+     * rata-rata ~900 ms, TANPA loss. Rasio bloat ~12 permanen
+     * TIDAK boleh memotong QPS (ambang lama mengunci QPS di
+     * lantai 20, semua qtype lemot). QPS harus tetap naik. */
+    pacer_init(&p, 20, 20, 480, 6, 0);
+    pacer_on_result(&p, 65, 0); /* rtt_min = 65 */
+    t = 0;
+    for (int s2 = 0; s2 < 20; s2++) {
+        t += 500;
+        for (int i = 0; i < 30; i++)
+            pacer_on_result(&p, 900, t);
+    }
+    printf("jitter seluler tanpa loss: qps=%.1f\n", p.qps);
+    assert(p.qps > 60);
+
     /* Pola produksi: kirim sebatas token tiap 10 ms, separuh query
      * hilang; yang dilaporkan = respons sukses + query hilang.
      * QPS awal 40 (awal client baru) TIDAK boleh naik ke plafon
