@@ -470,8 +470,11 @@ class EmbengVpnService : VpnService() {
      *   otomatis bisa pindah ke DNS operator lain bila entri
      *   pertama tidak menjawab (M1+M2);
      * - IP/hostname -> pakai itu (tambah :53 bila tanpa port).
-     * Bila "auto" gagal dibaca, jatuh ke 8.8.8.8/8.8.4.4
-     * (lolos whitelist by.U; 1.1.1.1 diblokir di sana).
+     * Bila "auto" gagal dibaca, jatuh ke 1.1.1.1:53 (server langsung
+     * diblokir XL/by.U, jadi bukan fallback yang berguna).
+     * Auto SENGAJA memakai DNS yang diberikan jaringan aktif
+     * (keputusan Daniel 2026-12-16) — jangan ditambah kandidat
+     * Google/operator lain.
      * HANYA dipanggil dari thread tunnel (loop runTunnel, sesudah
      * teardownConnection) — Thread.sleep di jalur S3 aman di sini.
      *
@@ -489,20 +492,9 @@ class EmbengVpnService : VpnService() {
         // proxy yang meneruskan + fallback UDP.
         if (spec.needsProxy) return "127.0.0.1:18082" to spec.logLabel
         if (spec.kind == ResolverKind.AUTO) {
-            // Kandidat auto: DNS operator dari jaringan aktif DULU,
-            // lalu Google 8.8.8.8/8.8.4.4 yang terbukti lolos
-            // whitelist by.U (lapangan 2026-12-16: auto memilih
-            // 192.168.4.28 dari LinkProperties — bukan resolver
-            // operator by.U 192.168.39.28 — dan rotasi lama hanya
-            // berputar di daftar operator, jadi tidak pernah
-            // sampai 8.8.8.8 yang menyambung dalam 2 detik).
-            // 1.1.1.1 TIDAK dipakai: diblokir whitelist by.U.
-            val detected = detectOperatorDnsList()
-            val list = (detected + listOf("8.8.8.8", "8.8.4.4")).distinct()
-            if (detected.isEmpty()) {
-                val pick = if (preferred != null && preferred in list) preferred
-                           else list[attempt % list.size]
-                return "$pick:53" to "auto udp://$pick:53 (cadangan)"
+            val list = detectOperatorDnsList()
+            if (list.isEmpty()) {
+                return "1.1.1.1:53" to "auto udp://1.1.1.1:53 (cadangan)"
             }
             // Konsistensi: resolver yang terakhir terbukti bisa
             // menyambung dipakai lagi, bukan dirotasi buta tiap
@@ -519,8 +511,10 @@ class EmbengVpnService : VpnService() {
             val fake = dnsInternet.ifEmpty { "1.1.1.1" }
             if (pick == fake) {
                 try { Thread.sleep(1000) } catch (_: InterruptedException) {}
-                val relist = (detectOperatorDnsList() +
-                    listOf("8.8.8.8", "8.8.4.4")).distinct()
+                val relist = detectOperatorDnsList()
+                if (relist.isEmpty()) {
+                    return "1.1.1.1:53" to "auto udp://1.1.1.1:53 (cadangan)"
+                }
                 pick = if (preferred != null && preferred in relist) preferred
                        else relist[attempt % relist.size]
             }
