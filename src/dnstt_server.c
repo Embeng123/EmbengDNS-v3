@@ -1692,10 +1692,14 @@ static void send_record(dnstt_server *sv, record *rec) {
      * menjaga backlog tetap penuh = kunci mati sampai deadline
      * 65 dtk (regresi 2026-12-15). Sesudah hs_done budget penuh. */
     if (!rec->is_dgram &&
-        (mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA)) {
-        /* Hanya A/AAAA: paket server mode ini <=~106 B cost, muat
-         * di 240. Mode raw besar (TXT dll) paketnya bisa >240 dan
-         * cap ini akan membuatnya tidak pernah terkirim. */
+        (mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||
+         mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||
+         mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||
+         mode == DNSTT_MODE_CNAME)) {
+        /* Mode jalur by.U: paket server muat di 240. Mode raw
+         * besar (TXT dll) paketnya bisa >240 dan cap ini akan
+         * membuatnya tidak pernah terkirim. NAPTR dulu tidak
+         * dicap: respons hello penuh hilang, tidak konek. */
         int hs_done = 1, any = 0;
         pthread_mutex_lock(&sv->tab_mu);
         for (srv_session *s2 = sv->sessions; s2; s2 = s2->next)
