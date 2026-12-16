@@ -306,7 +306,7 @@ static void *socks5_conn(void *arg) {
                 }
             }
             freeaddrinfo(res);
-            if (up < 0) { send_reply(fd, rep_for_errno(saved)); goto out; }
+            if (up < 0) { fprintf(stderr, "embengdns-socks5: CONNECT atyp=3 gagal rep=%d errno=%d\n", rep_for_errno(saved), saved); send_reply(fd, rep_for_errno(saved)); goto out; }
         } else if (h[3] == S5_ATYP_V6) {
             uint8_t a[16], p[2];
             if (read_exact(fd, a, 16) != 0 || read_exact(fd, p, 2) != 0) goto out;
@@ -336,9 +336,10 @@ static void *socks5_conn(void *arg) {
                 send_reply(fd, rep_for_errno(errno)); goto out;
             }
         }
-        /* Log per CONNECT dihapus (audit 2026-12-12): volume +
-         * host:port tujuan di log adalah data privasi pengguna.
-         * Kegagalan tetap terlihat dari kode reply ke client. */
+        /* Sukses dilog per ATYP saja (tanpa host:port, privasi):
+         * ketiadaan baris CONNECT di jurnal PR28 tidak bisa
+         * membedakan dial sukses vs CONNECT tak pernah tiba. */
+        fprintf(stderr, "embengdns-socks5: CONNECT atyp=%d ok\n", h[3]);
         (void)host; (void)dport;
     }
 
