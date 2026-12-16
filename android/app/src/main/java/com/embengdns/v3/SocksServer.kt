@@ -53,6 +53,39 @@ class SocksServer(private val port: Int) {
     private val udpForwarded = AtomicLong(0)
     private val udpReplies = AtomicLong(0)
     private val udpDropped = AtomicLong(0)
+    // Peredam log beruntun (2026-12-17): kegagalan stream yang sama
+    // dan penolakan CONNECT IPv6 (rep=4, VPS tanpa rute IPv6) bisa
+    // membanjiri log. Keduanya diringkas maks 1 baris/10 dtk dengan
+    // hitungan yang diringkas; penolakan IPv6 tetap gagal cepat
+    // (tidak di-retry) supaya aplikasi jatuh ke IPv4.
+    private val logLock = Any()
+    private var lastStreamFailLogMs = 0L
+    private var suppressedStreamFail = 0
+    private var lastIpv6RepLogMs = 0L
+    private var suppressedIpv6Rep = 0
+    private fun logStreamFail(msg: String) {
+        synchronized(logLock) {
+            val now = System.currentTimeMillis()
+            if (now - lastStreamFailLogMs >= 10_000) {
+                val s = suppressedStreamFail
+                suppressedStreamFail = 0
+                lastStreamFailLogMs = now
+                TunnelLog.add(if (s > 0) "$msg (+$s kegagalan serupa diringkas)" else msg)
+            } else suppressedStreamFail++
+        }
+    }
+    private fun logIpv6Rep(rep: Int) {
+        synchronized(logLock) {
+            val now = System.currentTimeMillis()
+            if (now - lastIpv6RepLogMs >= 10_000) {
+                val s = suppressedIpv6Rep
+                suppressedIpv6Rep = 0
+                lastIpv6RepLogMs = now
+                TunnelLog.add("SOCKS CONNECT IPv6 ditolak ujung terowongan rep=$rep (tanpa rute IPv6; aplikasi jatuh ke IPv4)" +
+                    if (s > 0) " (+$s serupa diringkas)" else "")
+            } else suppressedIpv6Rep++
+        }
+    }
 
     /** (diteruskan ke mesin, balasan ke HP, dibuang gagal parse). */
     fun udpStats(): Triple<Long, Long, Long> =
@@ -274,10 +307,11 @@ class SocksServer(private val port: Int) {
                     try { cand.close() } catch (_: Exception) {}
                     if (repReceived != null) {
                         failRep = repReceived
-                        TunnelLog.add("SOCKS CONNECT ditolak ujung terowongan rep=$repReceived")
+                        if (addrBytes[0].toInt() == 4) logIpv6Rep(repReceived)
+                        else TunnelLog.add("SOCKS CONNECT ditolak ujung terowongan rep=$repReceived")
                         break
                     }
-                    TunnelLog.add("SOCKS stream gagal (percobaan $attempt): ${e.javaClass.simpleName} ${e.message ?: ""}")
+                    logStreamFail("SOCKS stream gagal (percobaan $attempt): ${e.javaClass.simpleName} ${e.message ?: ""}")
                     if (attempt >= 2) failRep = 5
                 }
             }
