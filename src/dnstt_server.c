@@ -64,7 +64,17 @@
                                            * CID dibatasi di bawah, jadi tidak
                                            * tumbuh tanpa batas. Penuh tetap
                                            * buang + hitung drop_enet_queue. */
-#define DGRAM_QUEUE_MAX 256               /* antrean downstream datagram per CID.
+#define DGRAM_QUEUE_MAX 64                /* dulu 256: kedaluwarsa fragmen 1 dtk
+                                           * + maks ~1 fragmen penuh/respons
+                                           * datagram = antrean 256 butuh 256
+                                           * QPS datagram untuk drain sebelum
+                                           * basi (lapangan 2026-12-16: antre
+                                           * kumulatif 14153, ke-client 14079,
+                                           * antre-penuh 160). 64 sudah >3x
+                                           * lantai pacer 20 QPS. Enqueue
+                                           * all-or-nothing per balasan +
+                                           * purge basi di sisi push (lihat
+                                           * dgram_recv_main). */               /* antrean downstream datagram per CID.
                                            * Satu
                                            * datagram 1200 byte di mode A butuh 240
                                            * fragmen (5 byte plaintext/fragmen) —
@@ -152,6 +162,57 @@ static int mode_capacity_cached(dnstt_mode mode, int limit) {
             cache[i].cap = cap; cache[i].valid = 1;
             break;
         }
+    pthread_mutex_unlock(&cache_mu);
+    return cap;
+}
+
+/* Budget qname-aware per record (audit 2026-12-16): capacity
+ * worst-case mengasumsikan qname 255 oktet, padahal poll kosong
+ * 48 oktet / ACK ~93 — slack wire 207/162 B terbuang di cap 1232.
+ * Bucket question_len dibulatkan ke atas kelipatan 32 (konservatif,
+ * rugi <32 B) supaya cache tidak meledak: qi sintetis = question
+ * aktual disisipi label padding sebelum suffix domain, wire-nya
+ * persis bucket. Hanya mode clamp by.U yang memakai ini (limit
+ * <=1232); mode raw besar tetap capacity worst-case. */
+static int mode_budget_qname(dnstt_mode mode, int limit,
+                             const dnstt_query_info *qi) {
+    if (limit > 1232) return mode_capacity_cached(mode, limit);
+    int bucket = (int)((qi->question_len + 31) / 32);
+    int suffix = (int)(qi->qname_wire_len - qi->domain_wire_off);
+    static struct { int mode, limit, bucket, suffix, has_opt, cap, valid; } cache[256];
+    static pthread_mutex_t cache_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&cache_mu);
+    for (int i = 0; i < 256; i++)
+        if (cache[i].valid && cache[i].mode == (int)mode &&
+            cache[i].limit == limit && cache[i].bucket == bucket &&
+            cache[i].suffix == suffix && cache[i].has_opt == qi->has_opt) {
+            int cap = cache[i].cap;
+            pthread_mutex_unlock(&cache_mu);
+            return cap;
+        }
+    pthread_mutex_unlock(&cache_mu);
+    dnstt_query_info sq = *qi;
+    int pad = bucket * 32 - (int)qi->question_len;
+    if (pad > 0 && qi->question_len + (size_t)pad <= sizeof sq.question) {
+        /* Sisipkan label padding (1 byte panjang + pad-1 char)
+         * tepat sebelum suffix domain; question sesudahnya
+         * (domain+type/class) bergeser utuh. */
+        size_t off = qi->domain_wire_off;
+        memmove(sq.question + off + pad, sq.question + off,
+                qi->question_len - off);
+        sq.question[off] = (uint8_t)(pad - 1);
+        memset(sq.question + off + 1, 'a', (size_t)(pad - 1));
+        sq.question_len += (size_t)pad;
+        sq.qname_wire_len += (size_t)pad;
+        sq.domain_wire_off += (size_t)pad;
+    }
+    int cap = dnstt_server_mode_capacity_qi(mode, limit, &sq);
+    pthread_mutex_lock(&cache_mu);
+    static int next_slot;
+    int i = next_slot; next_slot = (next_slot + 1) % 256;
+    cache[i].mode = (int)mode; cache[i].limit = limit;
+    cache[i].bucket = bucket; cache[i].suffix = suffix;
+    cache[i].has_opt = qi->has_opt; cache[i].cap = cap; cache[i].valid = 1;
     pthread_mutex_unlock(&cache_mu);
     return cap;
 }
@@ -352,6 +413,7 @@ struct dnstt_server {
     /* antrean record untuk send thread */
     pthread_mutex_t rq_mu;
     struct record *rq_head, *rq_tail; int rq_count;
+    int rq_dgram_streak; /* record datagram beruntun terakhir (fairness) */
     pthread_t send_thread, reaper_thread;
     /* Counter buang antrean (audit 2026-12-12): dulu queue_push dan
      * antrean record membuang diam-diam. Diakses atomik; dilog berkala
@@ -408,8 +470,13 @@ static int queue_push(dnstt_server *sv, const uint8_t cid[8], const uint8_t *pkt
             n->data = malloc(len ? len : 1);
             if (n->data) { memcpy(n->data, pkt, len); n->len = len;
                 n->queued_ms = dnstt_now_ms(); n->next = NULL;
+                /* FIFO murni: menyisipkan paket kecil di depan
+                 * mengacak urutan reliable ENet dan memecah echo
+                 * TCP di test_dgram_server (2026-12-16). Prioritas
+                 * ACK server lewat skip-scan send_record saja. */
                 if (q->tail) q->tail->next = n; else q->head = n;
-                q->tail = n; q->count++; rc = 0;
+                q->tail = n;
+                q->count++; rc = 0;
             } else free(n);
         }
     }
@@ -489,8 +556,24 @@ static int dgram_queue_push(dnstt_server *sv, const uint8_t cid[8], const uint8_
             n->data = malloc(len ? len : 1);
             if (n->data) { memcpy(n->data, frag, len); n->len = len;
                 n->queued_ms = dnstt_now_ms(); n->next = NULL;
-                if (q->tail) q->tail->next = n; else q->head = n;
-                q->tail = n; q->count++; rc = 0;
+                /* Fast-track balasan kecil (DNS/STUN, plaintext
+                 * <250 B = fragmen <=285 B): jangan antre di
+                 * belakang fragmen QUIC penuh sampai kedaluwarsa
+                 * 1 dtk. Urutan fragmen tidak penting (reassembly
+                 * per idx). Sisipkan sesudah fragmen kecil yang
+                 * sudah di kepala. */
+                if (len <= 285 && q->head && q->head->len > 285) {
+                    n->next = q->head; q->head = n;
+                } else if (len <= 285 && q->head) {
+                    dgram_node *ins = q->head;
+                    while (ins->next && ins->next->len <= 285) ins = ins->next;
+                    n->next = ins->next; ins->next = n;
+                    if (!n->next) q->tail = n;
+                } else {
+                    if (q->tail) q->tail->next = n; else q->head = n;
+                    q->tail = n;
+                }
+                q->count++; rc = 0;
             } else free(n);
         }
     }
@@ -869,6 +952,52 @@ static void *dgram_recv_main(void *arg) {
         if (total > DNSTT_DGRAM_MAX_FRAGS) {
             __atomic_add_fetch(&ss->dgram_down_dropped, 1, __ATOMIC_RELAXED);
             continue;   /* kebesaran: buang utuh */
+        }
+        /* Admission all-or-nothing + purge basi (audit 2026-12-16):
+         * fragmen basi >1 dtk di kepala dibuang dulu (jangan
+         * tail-drop fragmen segar di belakang yang sudah mati),
+         * lalu balasan hanya diantrekan bila SEMUA fragmennya
+         * muat — antrean penuh di tengah balasan = fragmen kepala
+         * terkirim tapi tidak pernah bisa reassembly (buang
+         * budget murni). Cermin aturan burst client. */
+        {
+            uint32_t now_ms = dnstt_now_ms();
+            pthread_mutex_lock(&sv->dg_mu);
+            dgram_queue *dq = dgram_queue_for(sv, ss->cid, 1);
+            int depth = 0;
+            if (dq) {
+                while (dq->head && dq->head->queued_ms &&
+                       (uint32_t)(now_ms - dq->head->queued_ms) > 1000) {
+                    dgram_node *dead = dq->head;
+                    dq->head = dead->next;
+                    if (!dq->head) dq->tail = NULL;
+                    dq->count--;
+                    free(dead->data); free(dead);
+                    __atomic_add_fetch(&ss->dgram_down_dropped, 1, __ATOMIC_RELAXED);
+                }
+                depth = dq->count + (dq->stash ? 1 : 0);
+                /* Fairness per-peer: satu flow QUIC maks separuh
+                 * antrean (32 fragmen); peer DNS/STUN lain selalu
+                 * kebagian slot. Kunci peer plaintext di header
+                 * fragmen [10,18): ip+port+app_port. */
+                int peer_depth = 0;
+                for (dgram_node *nd = dq->head; nd; nd = nd->next) {
+                    if (nd->len >= 18 &&
+                        memcmp(nd->data + 10, src_ip, 4) == 0 &&
+                        nd->data[14] == (uint8_t)(src_port >> 8) &&
+                        nd->data[15] == (uint8_t)src_port &&
+                        nd->data[16] == (uint8_t)(app_port >> 8) &&
+                        nd->data[17] == (uint8_t)app_port)
+                        peer_depth++;
+                }
+                if (peer_depth + (int)total > DGRAM_QUEUE_MAX / 2)
+                    depth = DGRAM_QUEUE_MAX; /* paksa drop utuh di bawah */
+            }
+            pthread_mutex_unlock(&sv->dg_mu);
+            if (depth + (int)total > DGRAM_QUEUE_MAX) {
+                __atomic_add_fetch(&ss->dgram_qfull, total, __ATOMIC_RELAXED);
+                continue;   /* buang balasan utuh */
+            }
         }
         uint32_t did = __atomic_add_fetch(&ss->dgram_next_id, 1, __ATOMIC_RELAXED) - 1;
         /* Cipher down bisa diganti hs_key_cb saat re-key: pegang
@@ -1600,7 +1729,13 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
 static record *rq_pop(dnstt_server *sv) {
     pthread_mutex_lock(&sv->rq_mu);
     record *r = sv->rq_head;
-    if (r && !r->is_dgram &&
+    /* Fairness (lapangan 2026-12-16: browser QUIC jalan, Telegram
+     * TCP stuck): prioritas datagram mutlak membuat record ENet
+     * (ACK/buka stream) selalu di belakang banjir datagram.
+     * Maks 2 record datagram beruntun selama ada record ENet
+     * menunggu; sesudah itu ENet jalan. Media realtime tetap
+     * dapat 2/3 giliran send thread. */
+    if (r && !r->is_dgram && sv->rq_dgram_streak < 2 &&
         (int32_t)(dnstt_now_ms() - r->queued_ms) <= 100) {
         record **pp = &sv->rq_head;
         while (*pp && !(*pp)->is_dgram) pp = &(*pp)->next;
@@ -1614,6 +1749,7 @@ static record *rq_pop(dnstt_server *sv) {
             }
             r->next = NULL;
             sv->rq_count--;
+            sv->rq_dgram_streak++;
             pthread_mutex_unlock(&sv->rq_mu);
             return r;
         }
@@ -1623,6 +1759,7 @@ static record *rq_pop(dnstt_server *sv) {
         sv->rq_head = r->next;
         if (!sv->rq_head) sv->rq_tail = NULL;
         sv->rq_count--;
+        sv->rq_dgram_streak = r->is_dgram ? sv->rq_dgram_streak + 1 : 0;
     }
     pthread_mutex_unlock(&sv->rq_mu);
     return r;
@@ -1677,7 +1814,7 @@ static void send_record(dnstt_server *sv, record *rec) {
      * cuma 1 segmen. Bila resolver/client hanya mengiklankan 1400
      * (fallback), anggaran otomatis turun ke 1400. */
     int limit = response_limit(mode, rec->qi.requester_payload);
-    int budget = mode_capacity_cached(mode, limit);
+    int budget = mode_budget_qname(mode, limit, &rec->qi);
     /* Record basi: query sudah lama kedaluwarsa di resolver/client;
      * mengemas H/VERIFY ke respons ini membuangnya (ID tak cocok /
      * resolver sudah menyerah) dan mengunci backlog. Lewati tanpa
@@ -1970,6 +2107,7 @@ static void snapshot_streams(dnstt_server *sv) {
         uint32_t conv; uint64_t q, frag, sent, qfull;
         uint64_t down_rx, down_unknown, down_queued, down_to_client, down_dropped;
         uint64_t blocked, rate;
+        int depth_enet, depth_dgram; /* kedalaman antrean saat snapshot */
     } snap_dgram;
     snap_stream *streams = NULL; size_t nstreams = 0, capstreams = 0;
     snap_dgram *dgrams = NULL; size_t ndgrams = 0, capdgrams = 0;
@@ -2022,6 +2160,20 @@ static void snapshot_streams(dnstt_server *sv) {
             ss->dgram_rep_down_dropped = down_dropped;
             ss->dgram_rep_blocked = blocked;
             ss->dgram_rep_rate = rate;
+            /* Kedalaman antrean (bukan kumulatif): antre 14153
+             * lapangan 2026-12-16 terbaca sebagai kedalaman padahal
+             * counter kumulatif. Urutan kunci tab->dq/dg sama
+             * seperti purge_queues_if_last. */
+            dgrams[ndgrams - 1].depth_enet = -1;
+            dgrams[ndgrams - 1].depth_dgram = -1;
+            pthread_mutex_lock(&sv->dq_mu);
+            cid_queue *cq = queue_for(sv, ss->cid, 0);
+            if (cq) dgrams[ndgrams - 1].depth_enet = cq->count + (cq->stash ? 1 : 0);
+            pthread_mutex_unlock(&sv->dq_mu);
+            pthread_mutex_lock(&sv->dg_mu);
+            dgram_queue *dq2 = dgram_queue_for(sv, ss->cid, 0);
+            if (dq2) dgrams[ndgrams - 1].depth_dgram = dq2->count + (dq2->stash ? 1 : 0);
+            pthread_mutex_unlock(&sv->dg_mu);
         }
         if (!ss->streams) continue;
         uint32_t unacked = 0, retrans = 0;
@@ -2046,8 +2198,8 @@ static void snapshot_streams(dnstt_server *sv) {
     pthread_mutex_unlock(&sv->tab_mu);
     for (size_t i = 0; i < ndgrams; i++)
         srv_log("datagram sesi %08x: kueri %llu, fragmen %llu, terkirim %llu, antre-penuh %llu, "
-                "balasan %llu, tak-dikenal %llu, antre %llu, ke-client %llu, buang %llu, "
-                "blokir %llu, batas %llu",
+                "balasan %llu, tak-dikenal %llu, antre-total %llu, ke-client %llu, buang %llu, "
+                "blokir %llu, batas %llu, kedalaman enet %d dgram %d",
                 dgrams[i].conv, (unsigned long long)dgrams[i].q,
                 (unsigned long long)dgrams[i].frag,
                 (unsigned long long)dgrams[i].sent,
@@ -2058,7 +2210,8 @@ static void snapshot_streams(dnstt_server *sv) {
                 (unsigned long long)dgrams[i].down_to_client,
                 (unsigned long long)dgrams[i].down_dropped,
                 (unsigned long long)dgrams[i].blocked,
-                (unsigned long long)dgrams[i].rate);
+                (unsigned long long)dgrams[i].rate,
+                dgrams[i].depth_enet, dgrams[i].depth_dgram);
     for (size_t i = 0; i < nstreams; i++)
         srv_log("stream %08x:%u hidup: naik %llu B, turun %llu B (enet unacked %u, retrans %u)",
                 streams[i].conv, streams[i].sid,

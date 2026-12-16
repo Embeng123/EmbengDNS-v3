@@ -1389,10 +1389,10 @@ int main(void) {
               "counter kelas salah: terima %llu gugur %llu belum-siap %llu",
               (unsigned long long)crx, (unsigned long long)cburst,
               (unsigned long long)cnot);
-        CHECK(dnstt_dgram_burst_limit(128, 0) == 112 &&
+        CHECK(dnstt_dgram_burst_limit(128, 0) == 64 &&
               dnstt_dgram_burst_limit(128, 1) == 128 &&
-              dnstt_dgram_burst_limit(64, 0) == 48 &&
-              dnstt_dgram_burst_limit(16, 0) == 12 &&
+              dnstt_dgram_burst_limit(64, 0) == 32 &&
+              dnstt_dgram_burst_limit(16, 0) == 8 &&
               dnstt_dgram_burst_limit(16, 1) == 16,
               "batas burst cadangan headroom salah");
         uint8_t ckey[32];

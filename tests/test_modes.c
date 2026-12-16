@@ -469,6 +469,36 @@ static void test_mx_srv_light(void) {
           dnstt_server_mode_capacity(DNSTT_MODE_PTR, 4096) > 2040 &&
           dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 4096) > 2040,
           "kapasitas MX/SRV/PTR/NAPTR > AAAA @1400 dan @4096");
+    /* Qname-aware (2026-12-16): question pendek (poll) memberi
+     * budget lebih besar dari worst-case, wire tetap <= limit. */
+    {
+        dnstt_query_info qi; memset(&qi, 0, sizeof qi);
+        size_t o = 0;
+        const char *labels[4] = { "abc", "ns2", "embeng", "biz" };
+        /* nama: abc.ns2.embeng.biz.id */
+        const char *all[5] = { "abc", "ns2", "embeng", "biz", "id" };
+        (void)labels;
+        for (int i = 0; i < 5; i++) {
+            size_t l = strlen(all[i]);
+            qi.question[o++] = (uint8_t)l;
+            memcpy(qi.question + o, all[i], l); o += l;
+            if (i == 0) qi.domain_wire_off = o;
+        }
+        qi.question[o++] = 0;
+        qi.qname_wire_len = o;
+        qi.question[o++] = 0; qi.question[o++] = 35;
+        qi.question[o++] = 0; qi.question[o++] = 1;
+        qi.question_len = o; qi.qclass = 1; qi.has_opt = 1;
+        int worst = dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1232);
+        int aware = dnstt_server_mode_capacity_qi(DNSTT_MODE_NAPTR, 1232, &qi);
+        static uint8_t big[4096];
+        static uint8_t wire[8192];
+        int w = dnstt_server_build_response(&qi, DNSTT_MODE_NAPTR,
+                                            big, (size_t)aware, wire, sizeof wire);
+        printf("  qname-aware NAPTR: aware %d worst %d wire %d\n", aware, worst, w);
+        CHECK(aware > worst + 50 && w > 0 && w <= 1232,
+              "qname-aware NAPTR poll budget naik, wire <= 1232");
+    }
     static uint8_t payload[1000];
     for (int i = 0; i < 1000; i++) payload[i] = (uint8_t)(i * 37 + 11);
     dnstt_mode modes[4] = { DNSTT_MODE_MX, DNSTT_MODE_SRV, DNSTT_MODE_PTR, DNSTT_MODE_NAPTR };

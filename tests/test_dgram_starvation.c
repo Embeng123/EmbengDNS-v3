@@ -173,10 +173,10 @@ int main(void) {
           dnstt_enet_in_flight_limit(1));
     /* Cadangan burst prioritas (2026-12-12): burst biasa cap-cadangan
      * (cap/4 dijepit 4..16), prioritas cap penuh. */
-    CHECK(dnstt_dgram_burst_limit(128, 0) == 112 &&
+    CHECK(dnstt_dgram_burst_limit(128, 0) == 64 &&
           dnstt_dgram_burst_limit(128, 1) == 128 &&
-          dnstt_dgram_burst_limit(64, 0) == 48 &&
-          dnstt_dgram_burst_limit(16, 0) == 12 &&
+          dnstt_dgram_burst_limit(64, 0) == 32 &&
+          dnstt_dgram_burst_limit(16, 0) == 8 &&
           dnstt_dgram_burst_limit(16, 1) == 16,
           "burst_limit cadangan prioritas salah");
     printf("limit: OK (128->112, 64->48, 16->12, 9->5, 8->4, 2->1, 1->1)\n");
