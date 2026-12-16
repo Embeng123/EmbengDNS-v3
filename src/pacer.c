@@ -59,9 +59,13 @@ uint32_t pacer_wait_ms(embeng_pacer *p, uint64_t now_ms) {
  * token, cooldown 250 ms (refill berhenti), plafon belajar 70%
  * laju pemicu selama 30 dtk. Sekali per cooldown supaya batch
  * kedaluwarsa tidak memotong berulang. */
-static void pacer_policer_cut(embeng_pacer *p, uint64_t now_ms) {
-    if (now_ms < p->cooldown_until_ms) return;
-    if (p->qps > 60) {
+static void pacer_policer_cut(embeng_pacer *p, uint64_t now_ms, int force) {
+    if (now_ms < p->cooldown_until_ms) { p->consec_lost = 0; return; }
+    /* Di lantai, potong timeout hanya membunuh duty cycle
+     * (cooldown berulang, kirim aktual ~10 QPS di RTT 2,35 dtk).
+     * REFUSED tetap dipotong (force). */
+    if (!force && p->qps <= p->qps_min * 1.2) { p->consec_lost = 0; return; }
+    if (p->qps > 30) {
         p->learned_max = p->qps * 0.70;
         p->learned_until_ms = now_ms + 30000;
     }
@@ -75,7 +79,7 @@ static void pacer_policer_cut(embeng_pacer *p, uint64_t now_ms) {
 void pacer_on_refused(embeng_pacer *p, uint64_t now_ms) {
     p->results++;
     p->lost++;
-    pacer_policer_cut(p, now_ms);
+    pacer_policer_cut(p, now_ms, 1);
 }
 void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
     p->results++;
@@ -93,7 +97,7 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
      * beruntun tanpa satu pun balasan = rate-limiter CGNAT/
      * resolver, potong seketika + cooldown. */
     if (rtt_ms >= 0) p->consec_lost = 0;
-    else if (++p->consec_lost >= 3) pacer_policer_cut(p, now_ms);
+    else if (++p->consec_lost >= 3) pacer_policer_cut(p, now_ms, 0);
 
     /* Sesuaikan paling cepat tiap 500 ms dan sesudah >= 8 hasil.
      * Penyebut loss = hasil terlapor (sukses+hilang), BUKAN token
@@ -141,7 +145,7 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
          * lagi, lalu naik kembali dari titik aman itu. */
         /* Ingat titik pemicu limit: 85% laju sebelum mundur
          * jadi plafon sementara 30 detik. */
-        if (p->qps > 60) {
+        if (p->qps > 30) {
             p->learned_max = p->qps * 0.70;
             p->learned_until_ms = now_ms + 30000;
         }
