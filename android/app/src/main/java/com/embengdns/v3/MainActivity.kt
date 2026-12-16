@@ -1242,6 +1242,7 @@ class MainActivity : AppCompatActivity() {
         // ditulis sekali sesudah layout final (bukan post yang bisa
         // terukur sebelum relayout).
         val layoutLog = findViewById<View>(R.id.layoutLog)
+        val layoutLogHeader = findViewById<View>(R.id.layoutLogHeader)
         layoutLog.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
             override fun onLayoutChange(
                 v: View, left: Int, top: Int, right: Int, bottom: Int,
@@ -1253,9 +1254,16 @@ class MainActivity : AppCompatActivity() {
                 val ver = try {
                     packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
                 } catch (e: Exception) { "?" }
+                // Diagnostik posisi: header@ = jarak header dari atas
+                // kartu (harus ~12dp), scroll@ = jarak ScrollView,
+                // teks = panjang teks tvLog saat layout final.
                 tvLogVersion.text =
                     "v$ver · kartu ${(layoutLog.height / density).toInt()}dp" +
-                    " · log ${(tvLog.height / density).toInt()}dp"
+                    " · header@${(layoutLogHeader.top / density).toInt()}dp" +
+                    " · scroll@${(scrollContent.top / density).toInt()}" +
+                    "/${(scrollContent.height / density).toInt()}dp" +
+                    " · log ${(tvLog.height / density).toInt()}dp" +
+                    " · teks ${tvLog.text.length}"
             }
         })
         btnClearLog = findViewById(R.id.btnClearLog)

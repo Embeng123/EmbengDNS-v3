@@ -235,6 +235,7 @@
         android:layout_marginBottom="8dp"
         android:layout_weight="1"
         android:background="@drawable/bg_card"
+        android:gravity="top"
         android:orientation="vertical"
         android:padding="12dp">
 
@@ -246,6 +247,8 @@
             android:id="@+id/layoutLogHeader"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_gravity="top"
+            android:background="#FFCDD2"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -299,6 +302,7 @@
             android:layout_height="0dp"
             android:layout_marginTop="8dp"
             android:layout_weight="1"
+            android:background="#C8E6C9"
             android:fillViewport="true"
             android:scrollbars="none">
 
@@ -306,16 +310,16 @@
                 android:id="@+id/tvLog"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="@drawable/bg_log"
+                android:background="#BBDEFB"
                 android:fontFamily="monospace"
                 android:gravity="top"
                 android:lineSpacingExtra="1dp"
                 android:minHeight="120dp"
                 android:padding="12dp"
                 android:text="EmbengDNS — log siap. Ketuk SAMBUNGKAN."
-                android:textColor="@color/embeng_text_secondary"
+                android:textColor="@color/embeng_text_primary"
                 android:textIsSelectable="true"
-                android:textSize="11sp" />
+                android:textSize="14sp" />
         </ScrollView>
     </LinearLayout>
 
