@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <time.h>
 #include <sys/socket.h>
 #include "dnstt_session.h"
 #include "dnstt_enet.h"
@@ -138,6 +139,73 @@ fail:
  * lain; koneksi yang sudah jalan di terowongan yang mati ikut putus,
  * tapi terowongan lain tetap jalan. */
 static dnstt_tunnels *g_tunnels;
+/* Kesehatan per terowongan (2026-12-17, log lapangan: satu sesi
+ * nyangkut - stream turun 12 B, retrans naik - sementara sesi lain
+ * sehat; stream baru terus masuk ke yang nyangkut, ping ikut gagal).
+ * Bukti tidak sehat harus BERUNTUN supaya jalur lossy sesaat tidak
+ * dibunuh: (a) >=3 stream berturut-turut berakhir tanpa satu byte
+ * pun turun padahal ada kiriman dan umurnya >=4 dtk, dalam 60 dtk;
+ * atau (b) unacked >0 selama >=8 dtk, retrans naik >=3, dan byte
+ * turun tidak bergerak. Yang tidak sehat dilewati pick() (stream
+ * baru ke yang sehat) lalu disambung ulang sendiri oleh watchdog
+ * di bawah, tanpa memutus terowongan sehat. Pulih sendiri bila ada
+ * byte turun lagi / sesudah reconnect berhasil. */
+static dnstt_session *g_sess[DNSTT_TUNNELS_MAX];
+static dnstt_dns_transport *g_tp[DNSTT_TUNNELS_MAX];
+static char g_domain[256];
+static uint8_t g_psk[32];
+static dnstt_mode g_mode = DNSTT_MODE_AUTO;
+static int g_mtu = -1, g_edns_given = 0, g_edns_arg = 0;
+static int g_ntunnels = 0, g_services_idx = -1;
+static pthread_mutex_t g_health_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_fail_streak[DNSTT_TUNNELS_MAX];
+static int g_reconnecting[DNSTT_TUNNELS_MAX];
+static long long g_last_fail_ms[DNSTT_TUNNELS_MAX];
+static long long g_unhealthy_since[DNSTT_TUNNELS_MAX];
+static long long g_last_reconnect_ms[DNSTT_TUNNELS_MAX];
+static atomic_llong g_bytes_down[DNSTT_TUNNELS_MAX];
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static void health_mark_unhealthy(int idx, const char *why) {
+    if (idx < 0 || idx >= DNSTT_TUNNELS_MAX || !g_tunnels) return;
+    int first = 0;
+    pthread_mutex_lock(&g_health_mu);
+    if (!g_unhealthy_since[idx]) { g_unhealthy_since[idx] = now_ms(); first = 1; }
+    pthread_mutex_unlock(&g_health_mu);
+    dnstt_tunnels_set_unhealthy(g_tunnels, idx, 1);
+    if (first)
+        fprintf(stderr, "tunnel %d tidak sehat (%s): stream baru dialihkan, reconnect menyusul\n", idx, why);
+}
+static void health_success(int idx) {
+    if (idx < 0 || idx >= DNSTT_TUNNELS_MAX || !g_tunnels) return;
+    int recover = 0;
+    pthread_mutex_lock(&g_health_mu);
+    g_fail_streak[idx] = 0;
+    if (g_unhealthy_since[idx] && !g_reconnecting[idx]) {
+        g_unhealthy_since[idx] = 0;
+        recover = 1;
+    }
+    pthread_mutex_unlock(&g_health_mu);
+    if (recover) {
+        dnstt_tunnels_set_unhealthy(g_tunnels, idx, 0);
+        fprintf(stderr, "tunnel %d pulih (data turun lagi)\n", idx);
+    }
+}
+static void health_failure(int idx) {
+    if (idx < 0 || idx >= DNSTT_TUNNELS_MAX) return;
+    long long now = now_ms();
+    int streak;
+    pthread_mutex_lock(&g_health_mu);
+    if (now - g_last_fail_ms[idx] > 60000) g_fail_streak[idx] = 0;
+    g_last_fail_ms[idx] = now;
+    streak = ++g_fail_streak[idx];
+    pthread_mutex_unlock(&g_health_mu);
+    if (streak >= 3)
+        health_mark_unhealthy(idx, "3 stream beruntun tanpa data turun");
+}
 /* Layanan sesudah terowongan pertama siap (listener TCP lokal,
  * pompa datagram, stream relay, query pendamping): dimulai SEKALI
  * begitu terowongan pertama (yang mana pun) berhasil, TANPA
@@ -154,7 +222,8 @@ static socklen_t g_q_resolver_len = 0;
 
 /* Buka stream di terowongan mana pun yang masih hidup (round-robin).
  * Terowongan yang gagal dibuka ditandai mati. NULL bila semua mati. */
-static dnstt_enet_stream *open_stream_any(void) {
+static dnstt_enet_stream *open_stream_any(int *out_idx) {
+    if (out_idx) *out_idx = -1;
     if (!g_tunnels) return NULL;
     int n = dnstt_tunnels_count(g_tunnels);
     for (int attempt = 0; attempt < n; attempt++) {
@@ -167,6 +236,7 @@ static dnstt_enet_stream *open_stream_any(void) {
          * belakangan berhasil tetap bisa dipakai. */
         if (!enet) continue;
         dnstt_enet_stream *st = dnstt_enet_open_stream(enet);
+        if (st && out_idx) *out_idx = idx;
         if (st) return st;
         /* NULL juga berarti 64 channel penuh sesaat. Itu BUKAN
          * tunnel mati: menandainya mati permanen membunuh semua
@@ -184,7 +254,9 @@ static dnstt_enet_stream *open_stream_any(void) {
  * (Bug lama: handle_conn membebaskan ctx sementara stream_to_tcp masih
  * memakainya — blok memori/fd terpakai ulang oleh koneksi berikutnya,
  * thread yatim lalu men-shutdown fd koneksi baru. Perbaikan Tahap 8.) */
-struct conn_ctx { int fd; dnstt_enet_stream *st; atomic_int refs; };
+struct conn_ctx { int fd; dnstt_enet_stream *st; atomic_int refs;
+    int idx; atomic_llong down; atomic_int got_down;
+    long long up; long long started_ms; };
 static void ctx_release(struct conn_ctx *c) {
     if (atomic_fetch_sub(&c->refs, 1) == 1) { close(c->fd); free(c); }
 }
@@ -194,6 +266,9 @@ static void *stream_to_tcp(void *arg) {
     for (;;) {
         long n = dnstt_enet_read_some(c->st, buf, sizeof buf);
         if (n <= 0) break;
+        atomic_fetch_add(&c->down, n);
+        if (c->idx >= 0) atomic_fetch_add(&g_bytes_down[c->idx], n);
+        if (!atomic_exchange(&c->got_down, 1)) health_success(c->idx);
         size_t off = 0;
         while (off < (size_t)n) { ssize_t w = write(c->fd, buf + off, (size_t)n - off); if (w <= 0) goto done; off += (size_t)w; }
     }
@@ -205,7 +280,9 @@ done:
 }
 static void *handle_conn(void *arg) {
     struct conn_ctx *c = arg;
-    c->st = open_stream_any();
+    c->st = open_stream_any(&c->idx);
+        atomic_init(&c->down, 0); atomic_init(&c->got_down, 0);
+        c->up = 0; c->started_ms = now_ms();
     if (!c->st) { close(c->fd); free(c); return NULL; }
     dnstt_enet_stream_retain(c->st); /* milik stream_to_tcp */
     fputs(".\n", stderr);
@@ -218,8 +295,15 @@ static void *handle_conn(void *arg) {
     for (;;) {
         ssize_t n = read(c->fd, buf, sizeof buf);
         if (n <= 0) break;
+        c->up += n;
         if (dnstt_enet_write(c->st, buf, (size_t)n) != 0) break;
     }
+    /* Stream berakhir tanpa byte turun padahal ada kiriman dan
+     * sudah menunggu >=4 dtk: bukti kegagalan kesehatan
+     * terowongan (tiga beruntun = tidak sehat). */
+    if (c->up > 0 && atomic_load(&c->down) == 0 &&
+        now_ms() - c->started_ms >= 4000)
+        health_failure(c->idx);
     dnstt_enet_close_stream(c->st);
     shutdown(c->fd, SHUT_RD);
     dnstt_enet_stream_release(c->st);
@@ -241,7 +325,7 @@ static void start_relay_stream(dnstt_session *sess, dnstt_enet_session *enet) {
     if (!sess) { fputs(".\n", stderr); return; }
     if (!enet) { fputs(".\n", stderr); return; }
     dnstt_enet_stream *st = dnstt_enet_open_stream(enet);
-    if (!st) { fputs(".\n", stderr); return; }
+        if (!st) { fputs(".\n", stderr); return; }
     if (dnstt_enet_write(st, dnstt_udp_relay_magic, DNSTT_UDP_RELAY_MAGIC_LEN) != 0) {
         fputs(".\n", stderr);
         dnstt_enet_close_stream(st);
@@ -284,6 +368,114 @@ static void *accept_main(void *arg) {
  * berbarengan dengan fase cek Kotlin. Mengembalikan -1 hanya bila
  * listener gagal dibuka — pemanggil keluar proses supaya Kotlin
  * mencoba ulang, bukan jalan tanpa listener. */
+/* Sambung ulang SATU terowongan yang tidak sehat / gagal awal, di
+ * thread sendiri: sesi baru dibuat di transport yang sama dengan
+ * mode+EDNS yang sama, dipasang menggantikan slotnya, sesi lama
+ * dibebaskan (stream lamanya EOF, klien mencoba lagi dan masuk ke
+ * terowongan sehat). Terowongan sehat lain tidak disentuh. Bila
+ * slot ini pemilik layanan (pompa datagram + relay), relay dibuka
+ * sebagai stream pertama sesi baru sebelum dipasang, pompa
+ * dipindah sesudah sesi lama bebas. Gagal: tetap tidak sehat,
+ * watchdog mencoba lagi dengan jeda. */
+static void *reconnect_main(void *arg) {
+    long idx = (long)arg;
+    dnstt_tunnels_set_unhealthy(g_tunnels, (int)idx, 1);
+    dnstt_session *ns = dnstt_session_new(g_tp[idx], g_domain, g_mtu);
+    dnstt_enet_session *enet = NULL;
+    if (ns) {
+        dnstt_session_set_mode(ns, g_mode);
+        if (g_edns_given) dnstt_session_set_edns(ns, g_edns_arg);
+        enet = dnstt_session_connect_timeout(ns, g_psk, 30000);
+    }
+    if (!enet) {
+        if (ns) dnstt_session_free(ns);
+        pthread_mutex_lock(&g_health_mu);
+        g_reconnecting[idx] = 0;
+        g_last_reconnect_ms[idx] = now_ms();
+        pthread_mutex_unlock(&g_health_mu);
+        fprintf(stderr, "tunnel %ld reconnect gagal, dicoba lagi nanti\n", idx);
+        return NULL;
+    }
+    if ((int)idx == g_services_idx) start_relay_stream(ns, enet);
+    dnstt_session *old = g_sess[idx];
+    g_sess[idx] = ns;
+    dnstt_tunnels_set(g_tunnels, (int)idx, enet);
+    pthread_mutex_lock(&g_health_mu);
+    g_reconnecting[idx] = 0;
+    g_fail_streak[idx] = 0;
+    g_unhealthy_since[idx] = 0;
+    g_last_reconnect_ms[idx] = now_ms();
+    pthread_mutex_unlock(&g_health_mu);
+    if (old) dnstt_session_free(old);
+    if ((int)idx == g_services_idx) start_dgram_pump(ns);
+    fprintf(stderr, "tunnel %ld reconnect berhasil\n", idx);
+    return NULL;
+}
+static void spawn_reconnect(int idx) {
+    pthread_mutex_lock(&g_health_mu);
+    if (g_reconnecting[idx]) { pthread_mutex_unlock(&g_health_mu); return; }
+    g_reconnecting[idx] = 1;
+    pthread_mutex_unlock(&g_health_mu);
+    pthread_t th;
+    if (pthread_create(&th, NULL, reconnect_main, (void *)(long)idx) == 0)
+        pthread_detach(th);
+    else {
+        pthread_mutex_lock(&g_health_mu);
+        g_reconnecting[idx] = 0;
+        pthread_mutex_unlock(&g_health_mu);
+    }
+}
+/* Watchdog 1 dtk: bukti macet (unacked>0, retrans naik, byte turun
+ * diam >=8 dtk) menandai tidak sehat; yang tidak sehat / mati /
+ * belum pernah tersambung disambung ulang dengan jeda >=15 dtk
+ * antarpercobaan, tanpa reconnect total. */
+static void *watchdog_main(void *arg) {
+    (void)arg;
+    long long start = now_ms();
+    long long stuck_since[DNSTT_TUNNELS_MAX] = {0};
+    long long prev_down[DNSTT_TUNNELS_MAX] = {0};
+    uint32_t retrans_at_stuck[DNSTT_TUNNELS_MAX] = {0};
+    for (;;) {
+        sleep(1);
+        long long now = now_ms();
+        for (int idx = 0; idx < g_ntunnels; idx++) {
+            dnstt_enet_session *enet = dnstt_tunnels_smux(g_tunnels, idx);
+            int reconnecting; long long last_rec, unhealthy_since;
+            pthread_mutex_lock(&g_health_mu);
+            reconnecting = g_reconnecting[idx];
+            last_rec = g_last_reconnect_ms[idx];
+            unhealthy_since = g_unhealthy_since[idx];
+            pthread_mutex_unlock(&g_health_mu);
+            if (!enet) {
+                if (now - start > 20000 && !reconnecting &&
+                    now - last_rec > 20000)
+                    spawn_reconnect(idx);
+                continue;
+            }
+            if (!dnstt_enet_is_connected(enet))
+                health_mark_unhealthy(idx, "sesi enet putus");
+            int unacked = 0, queued = 0; uint32_t retrans = 0;
+            dnstt_enet_stats(enet, &unacked, &retrans, &queued);
+            long long down = atomic_load(&g_bytes_down[idx]);
+            if (unacked <= 0 || down != prev_down[idx]) {
+                stuck_since[idx] = 0;
+                prev_down[idx] = down;
+            } else if (!stuck_since[idx]) {
+                stuck_since[idx] = now;
+                retrans_at_stuck[idx] = retrans;
+            } else if (now - stuck_since[idx] >= 8000 &&
+                       retrans - retrans_at_stuck[idx] >= 3) {
+                health_mark_unhealthy(idx, "unacked macet, retrans naik, tidak ada data turun 8 dtk");
+                stuck_since[idx] = 0;
+            }
+            if (dnstt_tunnels_is_unhealthy(g_tunnels, idx) &&
+                !reconnecting && now - last_rec >= 15000 &&
+                (!unhealthy_since || now - unhealthy_since >= 5000))
+                spawn_reconnect(idx);
+        }
+    }
+    return NULL;
+}
 static int start_services_once(dnstt_session *sess, dnstt_enet_session *enet) {
     if (g_services_started) return 0;
     g_services_started = 1;
@@ -522,6 +714,13 @@ int main(int argc, char **argv) {
     }
     dnstt_enet_set_tunnel_count(ntunnels);
     g_tunnels = dnstt_tunnels_new(ntunnels);
+    /* Parameter reconnect per terowongan untuk watchdog: tp[]/uctx[]
+     * hidup selama proses (main tidak pernah return). */
+    g_ntunnels = ntunnels;
+    snprintf(g_domain, sizeof g_domain, "%s", pos[0]);
+    memcpy(g_psk, psk, sizeof g_psk);
+    g_edns_given = edns_given; g_edns_arg = edns_arg;
+    for (int i = 0; i < ntunnels; i++) g_tp[i] = &tp[i];
     if (!g_tunnels) { fputs(".\n", stderr); return 1; }
     /* Sesi hidup selama proses (main tidak pernah return). */
     dnstt_session *sess[DNSTT_TUNNELS_MAX] = {0};
@@ -564,6 +763,7 @@ int main(int argc, char **argv) {
         if (edns_given && edns_arg <= dnstt_session_edns(sess[0]))
             dnstt_session_set_edns(sess[0], edns_arg);
         dnstt_tunnels_set(g_tunnels, 0, smux0);
+        g_mode = won; g_mtu = -1; g_sess[0] = sess[0]; g_services_idx = 0;
         nup = 1;
         /* Listener + pompa + relay sekarang juga — jangan tunggu
          * terowongan 2..N yang dicoba berurutan di bawah. */
@@ -580,7 +780,7 @@ int main(int argc, char **argv) {
                 fputs(".\n", stderr);
                 dnstt_session_free(sess[i]); sess[i] = NULL; continue;
             }
-            dnstt_tunnels_set(g_tunnels, i, sm);
+            dnstt_tunnels_set(g_tunnels, i, sm); g_sess[i] = sess[i];
             nup++;
         }
     } else {
@@ -588,6 +788,7 @@ int main(int argc, char **argv) {
          * Query A/AAAA (MTU 132, R4) — jawaban untuk query panjang
          * bisa hilang di DNS operator XL. */
         int mtu = dnstt_mode_is_addr(mode) ? 132 : -1;
+        g_mode = mode; g_mtu = mtu;
         for (int i = 0; i < ntunnels; i++) {
             sess[i] = dnstt_session_new(&tp[i], pos[0], mtu);
             if (!sess[i]) { fputs(".\n", stderr); continue; }
@@ -602,12 +803,13 @@ int main(int argc, char **argv) {
                     fputs(".\n", stderr);
                 dnstt_session_free(sess[i]); sess[i] = NULL; continue;
             }
-            dnstt_tunnels_set(g_tunnels, i, sm);
+            dnstt_tunnels_set(g_tunnels, i, sm); g_sess[i] = sess[i];
             nup++;
             /* Terowongan pertama yang berhasil langsung membuka
              * listener + pompa + relay; terowongan berikutnya
              * menyusul tanpa menahan fase cek Kotlin. */
-            if (nup == 1 && start_services_once(sess[i], sm) != 0) return 1;
+            if (nup == 1) { g_services_idx = i;
+                if (start_services_once(sess[i], sm) != 0) return 1; }
         }
         if (nup == 0) {
             fputs(".\n", stderr);
@@ -621,6 +823,9 @@ int main(int argc, char **argv) {
     (void)sess;
     if (!g_services_started) { fputs(".\n", stderr); return 1; }
     fputs(".\n", stderr);
+    { pthread_t wth;
+      if (pthread_create(&wth, NULL, watchdog_main, NULL) == 0)
+          pthread_detach(wth); }
     for (;;) sleep(3600);
     return 0;
 }
