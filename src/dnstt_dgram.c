@@ -202,6 +202,12 @@ size_t dnstt_dgram_max_plaintext_down_limit(dnstt_mode mode, int limit) {
     if (mode == DNSTT_MODE_AUTO) return 0;
     if (limit < 512) limit = 512;
     if (limit > 4096) limit = 4096;
+    /* Samakan clamp send_record server: A/AAAA 1400<EDNS<4096
+     * dijepit 1400, kalau tidak fragmen diukur untuk 1472
+     * (cost 222) tapi budget respons 207 — tidak pernah muat. */
+    if ((mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA) &&
+        limit > 1400 && limit < 4096)
+        limit = 1400;
     return dnstt_dgram_max_plaintext_down_for_capacity(
         mode, dnstt_server_mode_capacity(mode, limit));
 }

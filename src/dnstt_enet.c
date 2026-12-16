@@ -554,13 +554,16 @@ static void *svc_main(void *arg) {
                      * ikut terikat cap ini. */
                     double win_max = s->is_server ? 98304 : 24576;
                     if (win > win_max) win = win_max;
-                    /* Cap window relatif MTU: window raksasa di
-                     * MTU kecil (A/AAAA MTU 80) membuat handshake
-                     * macet di tes e2e (ACK upstream tidak sanggup
-                     * mengejar ratusan paket kecil in-flight).
-                     * 64 paket in-flight cukup untuk BDP mode
-                     * besar dan aman untuk mode kecil. */
-                    double win_cap = (double)s->host->mtu * 64.0;
+                    /* Cap window relatif MTU: 512 paket in-flight.
+                     * Cap lama 64 paket = window ~5 KB di mode
+                     * AAAA (host MTU 80): pada RTT DNS 1,6 dtk
+                     * plafon downstream cuma ~3 KB/dtk per tunnel
+                     * — konek cepat tapi internet tidak jalan,
+                     * unacked/retrans menumpuk (lapangan
+                     * 2026-12-16). BDP nyata: QPS x budget respons
+                     * x RTT di atas; win_max asimetris tetap
+                     * mengikat (server 96 KB / client 24 KB). */
+                    double win_cap = (double)s->host->mtu * 512.0;
                     if (win > win_cap) win = win_cap < 4096 ? 4096 : win_cap;
                     pthread_mutex_lock(&s->enet_mu);
                     enet_host_bandwidth_limit(s->host,

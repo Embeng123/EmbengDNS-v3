@@ -58,7 +58,10 @@ int main(void) {
             pacer_on_result(&p, 900, t);
     }
     printf("jitter seluler tanpa loss: qps=%.1f\n", p.qps);
-    assert(p.qps > 60);
+    /* Naik jauh di atas lantai 20, tapi ramp sadar-RTT (+5% di
+     * ewma >700) menahan overshoot sebelum sinyal loss 2 dtk
+     * tiba: 10 dtk tidak boleh meledak ke ~192 seperti +10%. */
+    assert(p.qps > 60 && p.qps < 130);
 
     /* Pola produksi: kirim sebatas token tiap 10 ms, separuh query
      * hilang; yang dilaporkan = respons sukses + query hilang.

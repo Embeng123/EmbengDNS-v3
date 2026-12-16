@@ -157,12 +157,19 @@ void pacer_on_result(embeng_pacer *p, int rtt_ms, uint64_t now_ms) {
          * bersih, jadi loss berikutnya langsung memicu mundur
          * di atas; plafon preset tetap mengikat. */
         /* Resolver terbukti cepat (RTT <50 ms): ramp agresif
-         * +25%. RTT seluler +10%/500ms (ramp +20% dan QPS awal
-         * 40 diuji 2026-12-16: handshake tunnel 2 mati kena
-         * penalty box di test_carrier_e2e — jangan naikkan).
-         * Yang diperbaiki bukan ramp-nya, tapi potongan bloat
-         * di atas yang dulu membatalkan ramp ini tiap 500 ms. */
-        double ramp = p->rtt_ewma_ms < 50 ? 1.25 : 1.10;
+         * +25%. RTT seluler sedang +10%/500ms. RTT ewma >700 ms
+         * (by.U rata-rata 819 ms): ramp +5% saja — sinyal loss
+         * baru tiba sesudah query kedaluwarsa 2 dtk, jadi ramp
+         * +10% sempat naik ~46% (4 penyesuaian) sebelum loss
+         * pertama terlihat dan membanjiri resolver ke penalty
+         * box (lapangan 2026-12-16 sesudah potongan bloat
+         * dicabut: unacked/retrans meledak, ping bengkak).
+         * +5% tetap jauh di atas kunci lantai 20 era bloat,
+         * tapi memberi sinyal loss waktu mengejar. Ramp +20%
+         * dan QPS awal 40 pernah membunuh handshake tunnel 2
+         * di test_carrier_e2e — jangan naikkan. */
+        double ramp = p->rtt_ewma_ms < 50 ? 1.25
+                    : p->rtt_ewma_ms > 700 ? 1.05 : 1.10;
         p->qps = clampd(p->qps * ramp + 1.0, p->qps_min, p->qps_max);
     } else {
         /* Bersih biasa: naik pelan +5% + 1 QPS. */

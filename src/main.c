@@ -332,24 +332,26 @@ static void usage(const char *prog) {
     fprintf(stderr, "embengdns :: %s\n", embengdns_signature);
 }
 /* ---------- auto-trial tipe record (ala Tomato Tunnel) ---------- */
-/* Urutan trial baku: TXT -> OPENPGPKEY -> HTTPS -> NULL -> CAA ->
- * URI -> NAPTR -> MX -> SRV -> PTR -> SPF -> DNSKEY. MX/SRV bentuk ringan
- * (kapasitas di atas AAAA) untuk operator seperti by.U yang
- * membuang TXT/HTTPS/OPENPGPKEY tapi meloloskan MX/SRV
- * (lapangan 2026-12-15). OPENPGPKEY/HTTPS bentuk ringan sekarang
- * di depan karena kapasitasnya setara TXT dan tampilannya lebih
- * wajar. SPF tetap ikut di posisi belakang: di lapangan ada
- * operator yang hanya meloloskan SPF+CAA, jadi auto harus bisa
- * menemukan SPF walau TXT gagal. Harga terburuk +7 detik.
- * A/AAAA sengaja TIDAK masuk trial: di jalur yang hanya
- * meloloskan A/AAAA, trial gagal setelah ~56 detik dan mode
- * a/aaaa harus dipilih manual. */
+/* Urutan trial baku: TXT -> OPENPGPKEY -> HTTPS -> NAPTR -> MX ->
+ * SRV -> PTR -> AAAA -> NULL -> CAA -> URI -> SPF -> DNSKEY.
+ * NAPTR/MX/SRV/PTR/AAAA dinaikkan ke depan NULL/CAA/URI:
+ * lapangan by.U 2026-12-15/16 hanya meloloskan A/AAAA/CNAME/MX/
+ * SRV/NAPTR/PTR, jadi urutan lama membakar 3x7 detik di tipe
+ * yang pasti dibuang sebelum sampai NAPTR. AAAA kini ikut trial
+ * (posisi sesudah PTR): kapasitas 585 B @EDNS1400 jauh di atas
+ * A (207 B) dan by.U terbukti menyambung lewat AAAA; harga
+ * terburuk +7 detik di operator yang tidak meloloskannya.
+ * A TIDAK PERNAH ikut trial/ingatan: kapasitasnya terkecil dan
+ * sesi mode=a lapangan 2026-12-16 (29 sesi, 19 handshake gagal)
+ * membakar penalty box resolver. SPF tetap di belakang: ada
+ * operator yang hanya meloloskan SPF+CAA. */
 #define TRIAL_MS 7000    /* batas waktu tiap tipe */
 #define MANUAL_MS 60000  /* batas waktu mode manual (diperpanjang 30 -> 60 detik: jalur loss butuh waktu lebih untuk menyelesaikan round-trip handshake ENet) */
 static const dnstt_mode TRIAL_ORDER[] = {
     DNSTT_MODE_TXT, DNSTT_MODE_OPENPGPKEY, DNSTT_MODE_HTTPS,
-    DNSTT_MODE_NULL, DNSTT_MODE_CAA, DNSTT_MODE_URI,
     DNSTT_MODE_NAPTR, DNSTT_MODE_MX, DNSTT_MODE_SRV, DNSTT_MODE_PTR,
+    DNSTT_MODE_AAAA,
+    DNSTT_MODE_NULL, DNSTT_MODE_CAA, DNSTT_MODE_URI,
     DNSTT_MODE_SPF, DNSTT_MODE_DNSKEY,
 };
 /* Jalur file ingatan mode: -r, lalu $HOME/.embengdns_last_mode.
@@ -513,7 +515,16 @@ int main(int argc, char **argv) {
         const char *rpath = remember_path(remember_file);
         dnstt_mode order[16]; int norder = 0;  /* trial 8 + mode ingatan di luar trial */
         dnstt_mode rem = DNSTT_MODE_AUTO; int have_rem = 0;
-        if (rpath && read_remembered(rpath, &rem) == 0) {
+        if (rpath && read_remembered(rpath, &rem) == 0 &&
+            /* Ingatan mode kecil (A 207 B @EDNS1400, NS/dll di
+             * bawah AAAA 585 B) TIDAK dihormati: file ingatan lama
+             * bisa berisi "a" dan dulu dicoba PERTAMA tiap auto
+             * connect — sesi mode=a lapangan 2026-12-16 membakar
+             * penalty box resolver dan handshake-nya gagal 19x.
+             * Mode manual tetap bebas memilih A; yang dilarang
+             * hanya auto mengutamakannya. */
+            dnstt_server_mode_capacity(rem, 1400) >=
+                dnstt_server_mode_capacity(DNSTT_MODE_AAAA, 1400)) {
             have_rem = 1;
             fputs(".\n", stderr);
             order[norder++] = rem;
