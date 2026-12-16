@@ -472,9 +472,6 @@ class EmbengVpnService : VpnService() {
      * - IP/hostname -> pakai itu (tambah :53 bila tanpa port).
      * Bila "auto" gagal dibaca, jatuh ke 1.1.1.1:53 (server langsung
      * diblokir XL/by.U, jadi bukan fallback yang berguna).
-     * Auto SENGAJA memakai DNS yang diberikan jaringan aktif
-     * (keputusan Daniel 2026-12-16) — jangan ditambah kandidat
-     * Google/operator lain.
      * HANYA dipanggil dari thread tunnel (loop runTunnel, sesudah
      * teardownConnection) — Thread.sleep di jalur S3 aman di sini.
      *
@@ -1053,18 +1050,13 @@ class EmbengVpnService : VpnService() {
             connectPhase = "Cek 1/3"
             // Fail-fast Cek 1/3: mode MANUAL saja — Otomatis
             // ("" / "txt" lama) trial sah bisa memakan waktu lama
-            // sebelum balasan pertama datang. Bila 8 dtk tanpa
+            // sebelum balasan pertama datang. Bila 25 dtk tanpa
             // SATU PUN respons DNS baru, jalur/resolver percobaan
-            // ini mati: matikan mesin dan retry (rotasi resolver
-            // auto berikutnya), alih-alih membakar anggaran
-            // 130 dtk. 25 dtk lama kelamaan: lapangan 2026-12-16
-            // pengguna membatalkan manual sesudah 6-12 dtk di
-            // resolver auto yang mati, padahal 8.8.8.8 menyambung
-            // 2 dtk. RTT by.U terukur maks ~1,4 dtk, jadi 8 dtk
-            // tanpa satu pun respons = resolver/jalur mati.
-            // Respons apa pun (poll kosong sekalipun) membatalkan
-            // fail-fast — handshake lossy tidak dibunuh.
-            val noRespMs = if (mode.isNotEmpty() && !mode.equals("txt", ignoreCase = true)) 8_000L else 0L
+            // ini mati: matikan mesin dan retry, alih-alih
+            // membakar anggaran 130 dtk. Respons apa pun (poll
+            // kosong sekalipun) membatalkan fail-fast — handshake
+            // yang sedang berjalan di jalur lossy tidak dibunuh.
+            val noRespMs = if (mode.isNotEmpty() && !mode.equals("txt", ignoreCase = true)) 25_000L else 0L
             when (waitPort(EMBENG_LOCAL_PORT, 130000, proc, noRespMs, dnsBaselineMs, enetBaselineMs)) {
                 PortResult.OPEN -> {}
                 PortResult.STOPPED -> {
@@ -1077,7 +1069,7 @@ class EmbengVpnService : VpnService() {
                 }
                 PortResult.NO_RESP -> {
                     TunnelLog.add("Cek 1/3 gagal — sambung ulang…")
-                    killOwnEngine(gen, "tidak ada respons DNS dalam 8 dtk")
+                    killOwnEngine(gen, "tidak ada respons DNS dalam 25 dtk")
                     return false
                 }
                 PortResult.TIMEOUT -> {
