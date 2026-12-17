@@ -212,8 +212,8 @@ size_t dnstt_dgram_max_plaintext_down_limit(dnstt_mode mode, int limit) {
          mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||
          mode == DNSTT_MODE_CNAME) && limit > 1232)
         limit = 1232;
-    return dnstt_dgram_max_plaintext_down_for_capacity(
-        mode, dnstt_server_mode_capacity(mode, limit));
+    { size_t plain = dnstt_dgram_max_plaintext_down_for_capacity(
+        mode, dnstt_server_mode_capacity(mode, limit)); if (mode == DNSTT_MODE_AAAA && plain > 440) plain = 440; return plain; }
 }
 
 size_t dnstt_dgram_max_plaintext_down(dnstt_mode mode) {

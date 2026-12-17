@@ -175,8 +175,7 @@ static int outq_push_prio(dnstt_enet_session *s, const uint8_t *pkt, size_t len,
     /* FIFO murni (reorder ACK di depan data memecah echo TCP
      * test_dgram_server 2026-12-16): prio hanya untuk eviction
      * saat penuh + bypass token bila sudah di kepala. */
-    if (s->out_tail) s->out_tail->next = n; else s->out_head = n;
-    s->out_tail = n;
+    if (len <= 128) { out_node **pp = &s->out_head; while (*pp && (*pp)->len <= 128) pp = &(*pp)->next; n->next = *pp; *pp = n; if (!n->next) s->out_tail = n; } else if (s->out_tail) { s->out_tail->next = n; s->out_tail = n; } else { s->out_head = n; s->out_tail = n; }
     s->out_count++;
     pthread_mutex_unlock(&s->pace_mu);
     pthread_mutex_lock(&s->mu);
@@ -1255,7 +1254,7 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         if (s->dead) return -1;
-        while (in_transit(s) > intransit_limit(s) && !s->dead) {
+        while (len > 128 && in_transit(s) > intransit_limit(s) && !s->dead) {
             pthread_mutex_lock(&s->mu);
             /* fin_recv BUKAN alasan berhenti menulis: FIN lawan
              * hanya berarti lawan berhenti mengirim, arah kita
@@ -1282,7 +1281,7 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
          * flight TLS yang selesai duluan. Mutex hanya dipegang
          * selama satu chunk diantrekan, bukan selama brake tidur. */
         pthread_mutex_lock(&s->write_mu);
-        if (in_transit(s) > intransit_limit(s)) {
+        if (len > 128 && in_transit(s) > intransit_limit(s)) {
             pthread_mutex_unlock(&s->write_mu);
             struct timespec ts = { 0, 5 * 1000 * 1000 };
             nanosleep(&ts, NULL);
@@ -1291,7 +1290,7 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
         int rc = send_ctrl(s, channel, h->gen, 'D', buf + off, chunk);
         pthread_mutex_unlock(&s->write_mu);
         if (rc != 0) return -1;
-        off += chunk;
+        off += chunk; if (off < len) { struct timespec yts = { 0, 1000 * 1000 }; nanosleep(&yts, NULL); }
     }
     return 0;
 }

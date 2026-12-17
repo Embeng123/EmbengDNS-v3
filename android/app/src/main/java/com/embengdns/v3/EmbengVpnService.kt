@@ -92,7 +92,7 @@ class EmbengVpnService : VpnService() {
         // (MainActivity) supaya
         // status layar menunjukkan fase, bukan cuma "Menghubungkan…"
         // (cek77 #3b). Kosong bila tidak sedang menyambung.
-        @Volatile var connectPhase = ""
+        @Volatile var connectPhase = ""; @Volatile var lastProbeMs = -1L; @Volatile var lastProbeOk = false; @Volatile var lastProbeAtMs = 0L
         // Referensi service yang hidup (untuk MainActivity:
         // isConnectStuck). Diisi onCreate, dibersihkan onDestroy.
         @Volatile var instance: EmbengVpnService? = null
@@ -256,7 +256,7 @@ class EmbengVpnService : VpnService() {
     // jalur hidup dan mesin harus diberi waktu penuhnya.
     @Volatile private var lastDnsRxMs = 0L
     // Hitung probe watchdog yang gagal beruntun (lihat isConnectionAlive).
-    private var aliveProbeFailures = 0
+    private var aliveProbeFailures = 0; private var lastAliveProbeAtMs = 0L
     // Fallback DNS->TCP + 443 relay dipertahankan melewati reconnect
     // (diagnosa #72 §7 #1): state fallback hidup di service, BUKAN
     // di SocksServer yang dibuat baru tiap konek (default OFF) — kalau
@@ -1202,7 +1202,7 @@ class EmbengVpnService : VpnService() {
      * tanpa retry di dalam — pemanggil yang mengatur berapa kali
      * dicoba. Alasan gagal dikembalikan, bukan Boolean buta.
      */
-    private fun probeTunnelOnce(connectTimeoutMs: Int, readTimeoutMs: Int): ProbeResult {
+    private fun probeTunnelOnce(c: Int, r: Int): ProbeResult { val t0 = System.currentTimeMillis(); val res = probeTunnelOnceInner(c, r); lastProbeMs = System.currentTimeMillis() - t0; lastProbeOk = res == ProbeResult.OK; lastProbeAtMs = System.currentTimeMillis(); if (res != ProbeResult.OK) TunnelLog.add("[probe] gagal: $res"); return res }; private fun probeTunnelOnceInner(connectTimeoutMs: Int, readTimeoutMs: Int): ProbeResult {
         try {
             Socket().use { s ->
                 try {
@@ -1315,10 +1315,10 @@ class EmbengVpnService : VpnService() {
         // meloloskan Cek 2/3 bila probe-nya gagal cepat.
         val cek2StartMs = System.currentTimeMillis()
         var last: ProbeResult = ProbeResult.OTHER_ERROR
-        repeat(3) { attempt ->
+        repeat(1) { attempt ->
             // Ronde paralel (cek80 #3): 3 probe sekaligus, satu [5,0]
             // menang — bukan 3 probe berurutan lagi.
-            val r = probeTunnelRoundParallel()
+            val r = probeTunnelOnce(5000, 20000)
             if (r == ProbeResult.OK) return ProbeResult.OK
             last = r
             // STOP di tengah percobaan: keluar cepat, jangan terjebak
@@ -1336,7 +1336,7 @@ class EmbengVpnService : VpnService() {
             if (lastEnetRxMs >= cek2StartMs && now - lastEnetRxMs < 10_000) {
                 return ProbeResult.OK
             }
-            if (attempt < 2) {
+            if (attempt < 0) {
                 try { Thread.sleep(2000) } catch (_: InterruptedException) { return ProbeResult.STOPPED }
             }
         }
@@ -1683,8 +1683,8 @@ class EmbengVpnService : VpnService() {
         // baru masuk tunnel sehat (yang nyangkut ditandai tidak sehat
         // di mesin), jadi satu tunnel nyangkut tidak boleh membuat
         // cek ini menyatakan internet mati.
-        var probe = probeTunnelOnce(5000, 5000)
-        if (probe != ProbeResult.OK) probe = probeTunnelOnce(5000, 5000)
+        val nowMs = System.currentTimeMillis(); if (nowMs - lastAliveProbeAtMs < 30_000) return true; lastAliveProbeAtMs = nowMs; val probe = probeTunnelOnce(5000, 5000)
+        // [probe] tanpa retry stream baru
         if (probe == ProbeResult.OK) {
             aliveProbeFailures = 0
             return true
@@ -1701,8 +1701,8 @@ class EmbengVpnService : VpnService() {
             return true
         }
         aliveProbeFailures++
-        TunnelLog.add("Cek watchdog gagal ($aliveProbeFailures/3, $probe).")
-        if (aliveProbeFailures >= 3) {
+        TunnelLog.add("Cek watchdog gagal ($aliveProbeFailures/2, $probe).")
+        if (aliveProbeFailures >= 2) {
             TunnelLog.add("Internet tidak ada respons — sambung ulang otomatis.")
             aliveProbeFailures = 0
             return false

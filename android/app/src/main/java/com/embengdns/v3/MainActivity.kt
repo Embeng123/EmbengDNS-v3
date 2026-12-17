@@ -2026,7 +2026,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 Thread {
-                    val ms = try { measurePingMs() } finally { pingInFlight.set(false) }
+                    val ms = try { if (EmbengVpnService.lastProbeOk && EmbengVpnService.lastProbeMs >= 0) EmbengVpnService.lastProbeMs else -1L } finally { pingInFlight.set(false) }
                     // Kalau ping gagal, cek terpisah: port terowongan (18080) buka?
                     // Port lokal (11080) buka? Biar ketahuan rusaknya di mana.
                     var diag = ""

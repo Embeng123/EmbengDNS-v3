@@ -275,10 +275,10 @@ class SocksServer(private val port: Int) {
                 var repReceived: Int? = null
                 try {
                     cand.connect(InetSocketAddress("127.0.0.1", TUNNEL_TCP_PORT), 15000)
-                    cand.soTimeout = 15000
+                    cand.soTimeout = 10000 // timeout greeting saja; CONNECT diatur terpisah di bawah
                     val upIn = cand.getInputStream()
                     val upOut = cand.getOutputStream()
-                    greetUpstreamNoAuth(upIn, upOut)
+                    greetUpstreamNoAuth(upIn, upOut); cand.soTimeout = 20000 // timeout CONNECT terpisah dari greeting; retry selalu stream baru
                     // CONNECT ke ujung terowongan: alamat diteruskan
                     // apa adanya (lihat addrBytes di atas).
                     upOut.write(byteArrayOf(5, 1, 0) + addrBytes +
@@ -311,7 +311,7 @@ class SocksServer(private val port: Int) {
                         else TunnelLog.add("SOCKS CONNECT ditolak ujung terowongan rep=$repReceived")
                         break
                     }
-                    logStreamFail("SOCKS stream gagal (percobaan $attempt): ${e.javaClass.simpleName} ${e.message ?: ""}")
+                    logStreamFail("[pengguna] SOCKS stream gagal (percobaan $attempt): ${e.javaClass.simpleName} ${e.message ?: ""}")
                     if (attempt >= 2) failRep = 5
                 }
             }
