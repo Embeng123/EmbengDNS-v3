@@ -272,18 +272,18 @@ class MainActivity : AppCompatActivity() {
     private val resolverNames = arrayOf(
         "Auto (DNS operator)",
         "1.1.1.1 (UDP)", "8.8.8.8 (UDP)", "8.8.4.4 (UDP)",
-        "1.1.1.1 (TCP)", "8.8.8.8 (TCP)", "8.8.4.4 (TCP)",
+        
         "Manual",
     )
     private val resolverValues = arrayOf(
         "auto", "1.1.1.1", "8.8.8.8", "8.8.4.4",
-        "tcp://1.1.1.1", "tcp://8.8.8.8", "tcp://8.8.4.4",
+        
     )
 
     /** Tampilkan pilihan resolver sesuai nilai tersimpan.
      *  Nilai di luar dropdown -> "Manual" + kolom ketik ditampilkan. */
     private fun setResolverField(value: String) {
-        val v = value.trim()
+        val v = value.trim().let { if (it.lowercase() in listOf("tcp://1.1.1.1", "tcp://8.8.8.8", "tcp://8.8.4.4")) it.substring(6) else it } // TCP lama -> UDP
         val idx = when {
             v.isEmpty() -> 0
             else -> resolverValues.indexOfFirst { it.equals(v, ignoreCase = true) }
@@ -401,7 +401,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun setEdnsField(value: String) {
-        val v = value.trim()
+        val v = value.trim().let { if (it.lowercase() in listOf("tcp://1.1.1.1", "tcp://8.8.8.8", "tcp://8.8.4.4")) it.substring(6) else it } // TCP lama -> UDP
         val idx = if (v == "4096") 0 else ednsValues.indexOf(v)
         val disp = if (idx >= 0) ednsNames[idx] else ednsNames[0]
         (etEdns as? AutoCompleteTextView)?.setText(disp, false) ?: etEdns.setText(disp)
@@ -680,7 +680,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun setDnsInternetField(value: String) {
-        val v = value.trim()
+        val v = value.trim().let { if (it.lowercase() in listOf("tcp://1.1.1.1", "tcp://8.8.8.8", "tcp://8.8.4.4")) it.substring(6) else it } // TCP lama -> UDP
         val idx = dnsInternetValues.indexOf(v)
         if (v.isEmpty() || idx == 0) {
             (etDnsInternetMode as? AutoCompleteTextView)
