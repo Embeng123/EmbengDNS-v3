@@ -723,8 +723,8 @@ static void *up_to_stream(void *arg) {
             if (n < 0) srv_log("stream %u up_to_stream read errno=%d", dnstt_enet_stream_id(r->st), errno);
             break;
         }
-        if (dnstt_enet_write(r->st, buf, (size_t)n) != 0) {
-            srv_log("stream %u up_to_stream enet_write gagal", dnstt_enet_stream_id(r->st));
+        int wrc = dnstt_enet_write(r->st, buf, (size_t)n); if (wrc != 0) {
+            srv_log("stream %u up_to_stream enet_write gagal kode=%d", dnstt_enet_stream_id(r->st), wrc);
             break;
         }
         /* smux_write mengembalikan 0 bila SEMUA byte sudah diantrekan
