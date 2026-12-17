@@ -395,8 +395,8 @@ long dnstt_psk_pkt_decrypt(dnstt_psk_pkt *st, const uint8_t *pkt, size_t len,
     if (st->recv_any) {
         if (ctr <= st->recv_max) {
             uint32_t back = st->recv_max - ctr;
-            if (back >= 1024) { pthread_mutex_unlock(&st->mu); return -1; }
-            if (st->recv_win[back / 8] & (1u << (back % 8))) {
+            if (back >= 1024) { pthread_mutex_unlock(&st->mu); return -3; }
+            if (st->recv_win[back / 8] & (1u << (back % 8))) { pthread_mutex_unlock(&st->mu); return -2; } if (0) {
                 pthread_mutex_unlock(&st->mu); return -1;
             }
         }
