@@ -389,7 +389,7 @@ typedef struct srv_session {
     struct srv_session *next;
 } srv_session;
 
-typedef struct enet_out_ctx { struct dnstt_server *sv; uint8_t cid[8]; } enet_out_ctx;
+typedef struct enet_out_ctx { struct dnstt_server *sv; uint8_t cid[8]; int dup_down; } enet_out_ctx;
 
 struct dnstt_server {
     dnstt_server_transport tp;
@@ -525,7 +525,7 @@ static void queue_requeue_front(dnstt_server *sv, const uint8_t cid[8],
 }
 static int enet_output(const uint8_t *pkt, size_t len, void *user) {
     enet_out_ctx *kc = user;
-    int rc = queue_push(kc->sv, kc->cid, pkt, len);  if (rc == 0) { pthread_mutex_lock(&kc->sv->dq_mu); cid_queue *q = queue_for(kc->sv, kc->cid, 0); if (q) q->queued_total++; pthread_mutex_unlock(&kc->sv->dq_mu); }  return rc;
+    int rc = queue_push(kc->sv, kc->cid, pkt, len); if (rc == 0 && kc->dup_down && len > 64 && len <= 128) queue_push(kc->sv, kc->cid, pkt, len);  if (rc == 0) { pthread_mutex_lock(&kc->sv->dq_mu); cid_queue *q = queue_for(kc->sv, kc->cid, 0); if (q) q->queued_total++; pthread_mutex_unlock(&kc->sv->dq_mu); }  return rc;
 }
 
 /* ---------- util antrean downstream datagram ---------- */
@@ -1580,7 +1580,7 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         int mtu = session_mode_mtu(sv->max_udp, smode,
                                                    qi.requester_payload);
                         enet_out_ctx *kc = malloc(sizeof *kc);
-                        if (kc) { kc->sv = sv; memcpy(kc->cid, rec->cid, 8); }
+                        if (kc) { kc->sv = sv; memcpy(kc->cid, rec->cid, 8); kc->dup_down = mode_small_downstream(smode); }
                         ss->kc = kc;
                         ss->ks = kc ? dnstt_enet_new(conv, mtu, 1, enet_output, kc) : NULL;
                         if (ss->ks) {
