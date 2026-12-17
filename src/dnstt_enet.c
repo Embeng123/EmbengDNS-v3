@@ -98,7 +98,7 @@ typedef struct stream_slot {
     int app_refs;      /* handle hidup yang menunjuk slot ini */
     int fin_sent, fin_recv;
     int recv_error;
-    uint8_t *buf; size_t buf_len, buf_cap, buf_off;
+    uint8_t *buf; size_t buf_len, buf_cap, buf_off; uint64_t rx_total, fwd_total;
 } stream_slot;
 struct dnstt_enet_stream {
     stream_slot *slot;
@@ -473,7 +473,7 @@ static int send_hello(dnstt_enet_session *s) {
 /* ----- aliran ----- */
 static void stream_reset_locked(stream_slot *st) {
     st->used = 0; st->accepted = 0; st->queued = 0;
-    st->fin_sent = 0; st->fin_recv = 0; st->recv_error = 0;
+    st->fin_sent = 0; st->fin_recv = 0; st->recv_error = 0; st->rx_total = 0; st->fwd_total = 0;
     st->buf_len = 0; st->buf_off = 0;
 }
 static void maybe_free_slot_locked(stream_slot *st) {
@@ -535,7 +535,7 @@ static void handle_receive(dnstt_enet_session *s, int channel,
                 }
             }
         }
-    } else if (st->used && st->gen == gen) {
+    } else if (!(st->used && st->gen == gen)) { static int drop_n; if (++drop_n <= 20 || drop_n % 20 == 0) { fprintf(stderr, "[stream] buang kanal=%d tipe=%c gen=%u slotgen=%u used=%d len=%zu total=%d", channel, type, gen, st->gen, st->used, len, drop_n); fputc(10, stderr); } } else if (st->used && st->gen == gen) {
         if (type == 'D' && len > HDR_LEN) {
             size_t add = len - HDR_LEN;
             if (st->recv_error) {
@@ -550,7 +550,7 @@ static void handle_receive(dnstt_enet_session *s, int channel,
                     if (nb) { st->buf = nb; st->buf_cap = ncap; }
                 }
                 if (st->buf_len + add <= st->buf_cap) {
-                    memcpy(st->buf + st->buf_len, data + HDR_LEN, add);
+                    memcpy(st->buf + st->buf_len, data + HDR_LEN, add); st->rx_total += add; if (st->rx_total == add || add <= 16) { fprintf(stderr, "[stream] rx kanal=%d gen=%u len=%zu total=%llu", channel, gen, add, (unsigned long long)st->rx_total); fputc(10, stderr); }
                     st->buf_len += add;
                 } else {
                     st->fin_recv = 1; st->recv_error = 1;
@@ -619,7 +619,7 @@ static void *svc_main(void *arg) {
                 pthread_mutex_unlock(&s->mu);
             } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
                 handle_receive(s, ev.channelID, ev.packet->data, ev.packet->dataLength);
-                enet_packet_destroy(ev.packet);
+                enet_packet_destroy(ev.packet); outq_flush(s);
             } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
                 pthread_mutex_lock(&s->mu);
                 s->connected = 0;
@@ -1349,7 +1349,7 @@ static long read_common(dnstt_enet_stream *h, uint8_t *buf, size_t cap,
             pthread_cond_wait(&s->cond, &s->mu);
         }
     }
-    int fin = slot->gen != h->gen || !slot->used || slot->fin_recv || s->dead;
+    if (got > 0) { slot->fwd_total += (uint64_t)got; if (slot->fwd_total == (uint64_t)got || got <= 16) { fprintf(stderr, "[stream] fwd kanal=%d gen=%u len=%d total=%llu rx=%llu", slot->channel, h->gen, got, (unsigned long long)slot->fwd_total, (unsigned long long)slot->rx_total); fputc(10, stderr); } } int fin = slot->gen != h->gen || !slot->used || slot->fin_recv || s->dead;
     pthread_mutex_unlock(&s->mu);
     if (got > 0) return (long)got;
     if (fin) return exact ? -1 : 0;
