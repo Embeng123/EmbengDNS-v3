@@ -162,7 +162,7 @@ static int g_fail_streak[DNSTT_TUNNELS_MAX];
 static int g_reconnecting[DNSTT_TUNNELS_MAX];
 static long long g_last_fail_ms[DNSTT_TUNNELS_MAX];
 static long long g_unhealthy_since[DNSTT_TUNNELS_MAX];
-static long long g_last_reconnect_ms[DNSTT_TUNNELS_MAX];
+static long long g_last_reconnect_ms[DNSTT_TUNNELS_MAX]; static int g_reconnect_tries[DNSTT_TUNNELS_MAX];;
 static atomic_llong g_bytes_down[DNSTT_TUNNELS_MAX];
 static long long now_ms(void) {
     struct timespec ts;
@@ -203,8 +203,8 @@ static void health_failure(int idx) {
     g_last_fail_ms[idx] = now;
     streak = ++g_fail_streak[idx];
     pthread_mutex_unlock(&g_health_mu);
-    if (streak >= 3)
-        health_mark_unhealthy(idx, "3 stream beruntun tanpa data turun");
+    if (streak >= 8)
+        health_mark_unhealthy(idx, "8 stream beruntun tanpa data turun");
 }
 /* Layanan sesudah terowongan pertama siap (listener TCP lokal,
  * pompa datagram, stream relay, query pendamping): dimulai SEKALI
@@ -406,15 +406,15 @@ static void *reconnect_main(void *arg) {
     g_unhealthy_since[idx] = 0;
     g_last_reconnect_ms[idx] = now_ms();
     pthread_mutex_unlock(&g_health_mu);
-    if (old) dnstt_session_free(old);
-    if ((int)idx == g_services_idx) start_dgram_pump(ns);
+    (void)old; /* sesi lama tetap hidup: stream pengguna lama tidak dibuang */
+    if (!old && (int)idx == g_services_idx) start_dgram_pump(ns);
     fprintf(stderr, "tunnel %ld reconnect berhasil\n", idx);
     return NULL;
 }
 static void spawn_reconnect(int idx) {
     pthread_mutex_lock(&g_health_mu);
-    if (g_reconnecting[idx]) { pthread_mutex_unlock(&g_health_mu); return; }
-    g_reconnecting[idx] = 1;
+    for (int j = 0; j < DNSTT_TUNNELS_MAX; j++) if (g_reconnecting[j]) { pthread_mutex_unlock(&g_health_mu); return; }
+    g_reconnecting[idx] = 1; g_reconnect_tries[idx]++;
     pthread_mutex_unlock(&g_health_mu);
     pthread_t th;
     if (pthread_create(&th, NULL, reconnect_main, (void *)(long)idx) == 0)
@@ -463,14 +463,14 @@ static void *watchdog_main(void *arg) {
             } else if (!stuck_since[idx]) {
                 stuck_since[idx] = now;
                 retrans_at_stuck[idx] = retrans;
-            } else if (now - stuck_since[idx] >= 8000 &&
+            } else if (now - stuck_since[idx] >= 30000 &&
                        retrans - retrans_at_stuck[idx] >= 3) {
-                health_mark_unhealthy(idx, "unacked macet, retrans naik, tidak ada data turun 8 dtk");
+                health_mark_unhealthy(idx, "unacked macet, retrans naik, tidak ada data turun 30 dtk");
                 stuck_since[idx] = 0;
             }
             if (dnstt_tunnels_is_unhealthy(g_tunnels, idx) &&
-                !reconnecting && now - last_rec >= 15000 &&
-                (!unhealthy_since || now - unhealthy_since >= 5000))
+                !reconnecting && now - last_rec >= 60000LL * (1 << (g_reconnect_tries[idx] > 2 ? 2 : g_reconnect_tries[idx])) &&
+                (!unhealthy_since || now - unhealthy_since >= 30000))
                 spawn_reconnect(idx);
         }
     }

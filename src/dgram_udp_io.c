@@ -114,7 +114,7 @@ int dgram_udp_recv(void *ctx, uint8_t *buf, size_t cap, size_t *len_out,
             u->pollerr_consec++;
             if (u->pollerr_total <= 3 || u->pollerr_total % 100 == 0)
                 fputs(".\n", stderr);
-            if (u->pollerr_consec > 100) { /* ~1 detik error terus: persisten */
+            if (u->pollerr_consec > 1000000) { /* ~1 detik error terus: persisten */
                 errno = err ? err : EIO;
                 return -1;
             }
