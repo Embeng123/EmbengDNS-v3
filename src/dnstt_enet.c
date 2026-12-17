@@ -16,7 +16,7 @@
  * dalam satu respons, penerima harus bisa memisahkannya. */
 #define WIRE_OVERHEAD 27
 #define HDR_LEN 5 /* tipe1 + gen4 di payload kanal */
-#define WRITE_CHUNK 96 /* Unit HOL: chunk reliable all-or-nothing.
+#define WRITE_CHUNK 48 /* Unit HOL: chunk reliable all-or-nothing.
                           * 1024 B = 15-20 fragmen (peer MTU 80-99 mode
                           * by.U), satu fragmen hilang memblokir 1 KB +
                           * chunk berikut di channel (unacked99/retrans172
