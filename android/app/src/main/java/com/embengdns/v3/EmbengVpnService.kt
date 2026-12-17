@@ -1683,7 +1683,7 @@ class EmbengVpnService : VpnService() {
         // baru masuk tunnel sehat (yang nyangkut ditandai tidak sehat
         // di mesin), jadi satu tunnel nyangkut tidak boleh membuat
         // cek ini menyatakan internet mati.
-        val nowMs = System.currentTimeMillis(); if (nowMs - lastAliveProbeAtMs < 30_000) return true; lastAliveProbeAtMs = nowMs; val probe = probeTunnelOnce(5000, 5000)
+        val nowMs = System.currentTimeMillis(); if (nowMs - lastAliveProbeAtMs < 10_000) return true; lastAliveProbeAtMs = nowMs; val probe = probeTunnelOnce(5000, 5000)
         // [probe] tanpa retry stream baru
         if (probe == ProbeResult.OK) {
             aliveProbeFailures = 0
