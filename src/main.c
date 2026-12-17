@@ -296,7 +296,7 @@ static void *handle_conn(void *arg) {
         ssize_t n = read(c->fd, buf, sizeof buf);
         if (n <= 0) break;
         c->up += n;
-        if (dnstt_enet_write(c->st, buf, (size_t)n) != 0) break;
+        { int wr = dnstt_enet_write(c->st, buf, (size_t)n); if (c->up == n || n > 128 || wr != 0) { fprintf(stderr, "[naik] baca=%zd total=%lld enet_write=%d", n, c->up, wr); fputc(10, stderr); } if (wr != 0) break; }
     }
     /* Stream berakhir tanpa byte turun padahal ada kiriman dan
      * sudah menunggu >=4 dtk: bukti kegagalan kesehatan
