@@ -959,7 +959,7 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
         : -1;
     pthread_mutex_unlock(&s->psk_mu);
     if (n == -2) return -4; if (n == -3) return -5; if (n <= 0) return -3;
-    return embeng_vsock_inject(s->host->socket, plain, (size_t)n);
+    if (s->is_server) { static int naik_rx; if (++naik_rx <= 20 || naik_rx % 20 == 0) { fprintf(stderr, "[naik] server terima len=%d total=%d", n, naik_rx); fputc(10, stderr); } } return embeng_vsock_inject(s->host->socket, plain, (size_t)n);
 }
 int dnstt_enet_input(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
     if (!s || len < 7) return -1;
@@ -1244,7 +1244,7 @@ static size_t write_chunk(dnstt_enet_session *s) {
      * reliable sequence + ACK per chunk dan tidak bisa digabung
      * ke packet berikut. Chunk yang benar = tepat 2 fragmen. */
     size_t chunk = (size_t)payload * 2 - HDR_LEN;
-    if (chunk < 128) chunk = 128;
+    if (chunk > 48) chunk = 48;
     if (chunk > 1024) chunk = 1024;
     return chunk;
 }
