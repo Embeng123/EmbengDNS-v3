@@ -86,7 +86,7 @@ int main(void) {
         assert(n > 0);
         assert(dnstt_psk_pkt_decrypt(sst, out, (size_t)n,
                                      plain, sizeof plain) == 4);
-        dnstt_psk_pkt_free(cst);
+        /* Downstream server->client: arah yang gagal di lapangan kode=-3.      * Kunci s2c harus sama dengan proof VERIFY, ctr naik, replay dan      * tamper ditolak. */     for (int i = 0; i < 8; i++) { uint8_t msg[40]; for (int j = 0; j < 40; j++) msg[j] = (uint8_t)(i * 40 + j); n = dnstt_psk_pkt_encrypt(sst, msg, sizeof msg, out, sizeof out); assert(n == 40 + 4 + 16); assert(dnstt_psk_pkt_decrypt(cst, out, (size_t)n, plain, sizeof plain) == 40); assert(memcmp(plain, msg, 40) == 0); assert(dnstt_psk_pkt_decrypt(cst, out, (size_t)n, plain, sizeof plain) == -2); }     n = dnstt_psk_pkt_encrypt(sst, (const uint8_t *)"turun", 5, out, sizeof out); assert(n > 0); out[n - 1] ^= 0xFF; assert(dnstt_psk_pkt_decrypt(cst, out, (size_t)n, plain, sizeof plain) == -1);     dnstt_psk_pkt_free(cst);
         dnstt_psk_pkt_free(sst);
         printf("test_psk pkt re-key/proof OK\n");
     }
