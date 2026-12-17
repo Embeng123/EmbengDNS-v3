@@ -1418,7 +1418,7 @@ static void dgram_handle_app(dnstt_session *s, const uint8_t *dgram, size_t len,
      * pemulihan relay penuh tetap lewat reconnect. */
     int relay_alive = s->relay_st && !s->relay_dead;
     int use_relay = 0;
-    if (port == 443 && relay_alive) {
+    if (0 && port == 443 && relay_alive) { /* datagram utama; QUIC relay hanya fallback fb_decide */
         use_relay = 1;
         pthread_mutex_lock(&s->dgram_mu);
         s->dgram_relay_443_count++;
@@ -1955,7 +1955,8 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     s->edns_got_valid = 0;
     s->edns_probe_start_ms = dnstt_now_ms();
     session_update_response_budget(s);
-    reg_add(s); if (pthread_create(&s->recv_thread, NULL, recv_main, s) != 0) { dnstt_session_free(s); return NULL; }
+    { static _Atomic int sesi_total; fprintf(stderr, "[sesi] dibuat total=%d
+", atomic_fetch_add(&sesi_total, 1) + 1); } reg_add(s); if (pthread_create(&s->recv_thread, NULL, recv_main, s) != 0) { dnstt_session_free(s); return NULL; }
     s->recv_started = 1;
     if (pthread_create(&s->poll_thread, NULL, poll_main, s) != 0) { dnstt_session_free(s); return NULL; }
     s->poll_started = 1;
