@@ -187,7 +187,7 @@ struct dnstt_session {
     } dgram_fb[DNSTT_DGRAM_FB_TABLE];
     uint64_t dgram_fb_events;   /* berapa kali masuk hukuman relay */
     uint64_t dgram_fb_relay_pkts; /* paket yang dialihkan ke relay */
-    uint64_t dgram_blocked_pkts;  /* tujuan terblokir dibuang di pompa */
+    uint64_t dgram_blocked_pkts; uint64_t poll_empty_sent;  /* tujuan terblokir dibuang di pompa */
 };
 #define DNSTT_EDNS_PROBE_MS 10000  /* nol respons DNS: tunggu selama ini */
 #define DNSTT_EDNS_PROBE_RESP_MS 30000 /* ada respons, belum valid: tunggu selama ini */
@@ -435,7 +435,7 @@ static int session_send_packets(dnstt_session *s, const uint8_t *const *pkts,
         rc = s->tp.send_wire(s->tp.ctx, wire, (size_t)w);
         if (rc == 0) {
             s->last_send_ms = dnstt_now_ms();
-            s->last_enet_send_ms = s->last_send_ms;
+            s->last_enet_send_ms = s->last_send_ms; if (count == 0) s->poll_empty_sent++;
             s->in_flight++;
             if (s->in_flight > s->max_in_flight) s->max_in_flight = s->in_flight;
             s->sent_win++;
@@ -898,7 +898,7 @@ static void *recv_main(void *arg) {
      * terpisah (rx_extract_empty), bukan digabung dengan yang
      * benar-benar rusak (plen < 0, rx_extract_fail). */
     uint32_t rx_total = 0, rx_extract_empty = 0, rx_extract_fail = 0, rx_enet_ok = 0, rx_enet_reject = 0;
-    uint32_t rx_dgram_ok = 0, rx_dgram_fail = 0;
+    uint32_t rx_dgram_ok = 0, rx_dgram_fail = 0, rx_frame_incomplete = 0;
     uint32_t last_summary_ms = dnstt_now_ms();
     uint32_t last_summary_enet_ok = 0;
     uint32_t last_h_signal_ms = 0, last_k_signal_ms = 0;
@@ -913,7 +913,8 @@ static void *recv_main(void *arg) {
              * sejak ringkas terakhir — Kotlin membacanya sebagai
              * bukti data segar, jadi ringkas tanpa fragmen baru
              * tidak boleh tercetak (positif-palsu). */
-            if (rx_enet_ok > last_summary_enet_ok) {
+            fprintf(stderr, "[rx] poll-kosong-kirim=%llu poll-kosong-respons=%u isi-ok=%u isi-tolak=%u reassembly-rusak=%u frame-tak-lengkap=%u
+", (unsigned long long)__atomic_load_n(&s->poll_empty_sent, __ATOMIC_RELAXED), rx_extract_empty, rx_enet_ok, rx_enet_reject, rx_extract_fail, rx_frame_incomplete); if (rx_enet_ok > last_summary_enet_ok) {
                 fprintf(stderr, ".s %u %u %u %u %u %u %u\n",
                         rx_total, rx_extract_empty, rx_extract_fail, rx_enet_ok, rx_enet_reject, rx_dgram_ok, rx_dgram_fail);
                 last_summary_enet_ok = rx_enet_ok;
@@ -1029,7 +1030,7 @@ static void *recv_main(void *arg) {
             rx_extract_fail++;
             continue;
         }
-        struct feed_ctx fc = { s, 0, 0 };
+        int frame_incomplete = 0; if (dnstt_mode_framed(s->mode)) { size_t off = 0; while (off < (size_t)plen) { if ((size_t)plen - off < 2) { frame_incomplete = 1; break; } size_t fl = ((size_t)payload[off] << 8) | payload[off + 1]; if (fl == 0) break; if (fl > (size_t)plen - off - 2) { frame_incomplete = 1; break; } off += 2 + fl; } } if (frame_incomplete) { rx_frame_incomplete++; s->poll_now = 1; } struct feed_ctx fc = { s, 0, 0 };
         dnstt_decode_downstream_mode(payload, (size_t)plen, s->mode, feed_cb, &fc);
         if (!fc.any && fc.rej == -2 && demux_other(s, payload, plen)) fc.any = 1; if (!fc.any && fc.rej == -4) { s->poll_now = 1; dnstt_enet_flush_queued(s->ks, 1); fc.any = 1; } if (fc.any) rx_enet_ok++; else { rx_enet_reject++; if (rx_enet_reject == 1 || rx_enet_reject % 20 == 0) fprintf(stderr, "[enet-tolak] kode=%d plen=%d total=%llu",
 fc.rej, plen, (unsigned long long)rx_enet_reject); fputc(10, stderr); }
@@ -1884,9 +1885,9 @@ static void session_update_response_budget(dnstt_session *s) {
     if ((s->mode == DNSTT_MODE_A || s->mode == DNSTT_MODE_AAAA ||
          s->mode == DNSTT_MODE_NAPTR || s->mode == DNSTT_MODE_MX ||
          s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR ||
-         s->mode == DNSTT_MODE_CNAME) && edns > 1232)
-        edns = 1232; /* samakan cap server, BDP tidak overestimate 3,5x */
-    int cap = dnstt_server_mode_capacity(s->mode, edns);
+         s->mode == DNSTT_MODE_CNAME) && edns > 1024)
+        edns = 1024; /* samakan cap server, BDP tidak overestimate 3,5x */
+    int cap = dnstt_server_mode_capacity(s->mode, edns); if ((s->mode == DNSTT_MODE_A || s->mode == DNSTT_MODE_AAAA || s->mode == DNSTT_MODE_NAPTR || s->mode == DNSTT_MODE_MX || s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR || s->mode == DNSTT_MODE_CNAME) && cap > 240) cap = 240;
     if (cap > 0) dnstt_enet_set_response_budget(s->ks, cap);
 }
 void dnstt_session_set_mode(dnstt_session *s, dnstt_mode mode) {
@@ -1948,8 +1949,7 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     session_update_batch_budget(s);
     s->in_flight_cap = DNSTT_IN_FLIGHT_INIT;
     s->last_send_ms = dnstt_now_ms();
-    s->last_enet_send_ms = s->last_send_ms;
-    /* EDNS default 4096; fallback ke 1400 menurut probe dua
+    s->last_enet_send_ms = s->last_send_ms; /* EDNS default 4096; fallback ke 1400 menurut probe dua
      * tingkat di poll_main. */
     s->edns_size = DNSTT_EDNS_DEFAULT;
     s->edns_got_valid = 0;
