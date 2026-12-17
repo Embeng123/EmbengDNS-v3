@@ -403,7 +403,7 @@ static void session_update_batch_budget(dnstt_session *s) {
         s->domain, dnstt_mode_is_legacy_text(s->mode) ? 3 : 0);
     size_t mtu_units = s->mtu > 0 ? (size_t)s->mtu + 1 : 1;
     size_t budget = qname_units < mtu_units ? qname_units : mtu_units;
-    if (budget == 0) budget = 1; if (budget > 80) budget = 80;
+    if (budget == 0) budget = 1; if (budget > 64) budget = 64;
     dnstt_enet_set_batch_output(s->ks, enet_batch_output, budget);
 }
 
@@ -1887,7 +1887,7 @@ static void session_update_response_budget(dnstt_session *s) {
          s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR ||
          s->mode == DNSTT_MODE_CNAME) && edns > 1024)
         edns = 1024; /* samakan cap server, BDP tidak overestimate 3,5x */
-    int cap = dnstt_server_mode_capacity(s->mode, edns); if ((s->mode == DNSTT_MODE_A || s->mode == DNSTT_MODE_AAAA || s->mode == DNSTT_MODE_NAPTR || s->mode == DNSTT_MODE_MX || s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR || s->mode == DNSTT_MODE_CNAME) && cap > 120) cap = 120;
+    int cap = dnstt_server_mode_capacity(s->mode, edns); if ((s->mode == DNSTT_MODE_A || s->mode == DNSTT_MODE_AAAA || s->mode == DNSTT_MODE_NAPTR || s->mode == DNSTT_MODE_MX || s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR || s->mode == DNSTT_MODE_CNAME) && cap > 72) cap = 72;
     if (cap > 0) dnstt_enet_set_response_budget(s->ks, cap);
 }
 void dnstt_session_set_mode(dnstt_session *s, dnstt_mode mode) {
