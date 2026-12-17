@@ -926,7 +926,7 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
             pthread_mutex_lock(&s->mu);
             int conn = s->connected;
             pthread_mutex_unlock(&s->mu);
-            if (st == 2 && conn) return 0;
+            if (st == 2 && conn && s->last_salt_s_valid && blen >= 16 && memcmp(s->last_salt_s, body, 16) == 0) return 0;
             pthread_mutex_lock(&s->psk_mu);
             int have_psk = s->psk != NULL;
             int fin = have_psk
