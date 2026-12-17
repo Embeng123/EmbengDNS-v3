@@ -251,7 +251,7 @@ class SocksServer(private val port: Int) {
                 else -> { client.close(); return }
             }
             val pb = readN(input, 2)
-            val destPort = ((pb[0].toInt() and 0xff) shl 8) or (pb[1].toInt() and 0xff)
+            val destPort = ((pb[0].toInt() and 0xff) shl 8) or (pb[1].toInt() and 0xff); if (addrBytes[0].toInt() == 4) { logIpv6Rep(4); output.write(byteArrayOf(5, 4, 0, 1, 0, 0, 0, 0, 0, 0)); output.flush(); client.close(); return }
 
             // TCP ke ujung terowongan, lalu greeting SOCKS5 tanpa login
             // (method 0x00). v2 tidak pakai username/password.
