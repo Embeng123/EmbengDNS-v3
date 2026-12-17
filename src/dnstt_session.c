@@ -197,10 +197,10 @@ struct dnstt_session {
  * paling sering tiap DNSTT_SIGNAL_MS — cukup segar untuk fail-fast
  * dan cek terowongan, tanpa membanjiri pipa log. */
 #define DNSTT_SIGNAL_MS 5000
-#define DNSTT_MAX_IN_FLIGHT 256      /* plafon query berjalan per sesi;
+#define DNSTT_MAX_IN_FLIGHT 32      /* plafon query berjalan per sesi;
                                       * awal 128, naik hanya sesudah
                                       * jendela loss bersih berulang */
-#define DNSTT_IN_FLIGHT_INIT 128
+#define DNSTT_IN_FLIGHT_INIT 32
 /* Lantai cap 16 (perbaikan #2, 2026-12-11): cap tidak boleh ciut di
  * bawah 16 — 16 pernah jadi nilai cap yang jalan (riwayat
  * "16 -> 64"). Dijepit di AKHIR tiap evaluasi jendela, jadi sesudah
