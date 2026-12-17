@@ -1580,7 +1580,7 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         int mtu = session_mode_mtu(sv->max_udp, smode,
                                                    qi.requester_payload);
                         enet_out_ctx *kc = malloc(sizeof *kc);
-                        if (kc) { kc->sv = sv; memcpy(kc->cid, rec->cid, 8); kc->dup_down = mode_small_downstream(smode); }
+                        if (kc) { kc->sv = sv; memcpy(kc->cid, rec->cid, 8); kc->dup_down = 0; }
                         ss->kc = kc;
                         ss->ks = kc ? dnstt_enet_new(conv, mtu, 1, enet_output, kc) : NULL;
                         if (ss->ks) {
