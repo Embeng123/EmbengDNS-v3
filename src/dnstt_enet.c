@@ -937,7 +937,7 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
                     memcmp(s->last_salt_s, body, 16) != 0;
                 memcpy(s->last_salt_s, body, 16);
                 s->last_salt_s_valid = 1;
-                if (st == 2 && salt_changed) {
+                if (st == 2 && salt_changed) { fprintf(stderr, "[rekey] salt server berubah conn=%d", conn); fputc(10, stderr); if (conn) { pthread_mutex_lock(&s->mu); s->connected = 0; for (int i = 0; i < DNSTT_ENET_MAX_STREAMS; i++) if (s->streams[i].used) s->streams[i].fin_recv = 1; pthread_cond_broadcast(&s->cond); pthread_mutex_unlock(&s->mu); s->dead = 1; }
                     purge_outq(s);
                     reset_streams_preconnect(s);
                 }
@@ -1008,7 +1008,7 @@ int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
             if (done) break;
             uint32_t now = dnstt_now_ms();
             if (deadline_ms && (int32_t)(now - deadline_ms) >= 0) return -1;
-            if (s->dead) return -1;
+            if (s->dead) return -2;
             if (now - last_send >= 1000 || last_send == 0) {
                 send_hello(s);
                 last_send = now;
@@ -1088,7 +1088,7 @@ int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
         }
         uint32_t now = dnstt_now_ms();
         if (deadline_ms && (int32_t)(now - deadline_ms) >= 0) return -1;
-        if (s->dead) return -1;
+        if (s->dead) return -2;
         struct timespec ts = { 0, 20 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
@@ -1253,7 +1253,7 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
     dnstt_enet_session *s = h->slot->sess;
     size_t off = 0;
     while (off < len) {
-        if (s->dead) return -1;
+        if (s->dead) return -2;
         while (len > 128 && in_transit(s) > intransit_limit(s) && !s->dead) {
             pthread_mutex_lock(&s->mu);
             /* fin_recv BUKAN alasan berhenti menulis: FIN lawan
@@ -1289,7 +1289,7 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
         }
         int rc = send_ctrl(s, channel, h->gen, 'D', buf + off, chunk);
         pthread_mutex_unlock(&s->write_mu);
-        if (rc != 0) return -1;
+        if (rc != 0) return -4;
         off += chunk; if (off < len) { struct timespec yts = { 0, 1000 * 1000 }; nanosleep(&yts, NULL); }
     }
     return 0;
