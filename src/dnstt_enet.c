@@ -175,7 +175,7 @@ static int outq_push_prio(dnstt_enet_session *s, const uint8_t *pkt, size_t len,
     /* FIFO murni (reorder ACK di depan data memecah echo TCP
      * test_dgram_server 2026-12-16): prio hanya untuk eviction
      * saat penuh + bypass token bila sudah di kepala. */
-    if (len <= 128) { out_node **pp = &s->out_head; while (*pp && (*pp)->len <= 128) pp = &(*pp)->next; n->next = *pp; *pp = n; if (!n->next) s->out_tail = n; } else if (s->out_tail) { s->out_tail->next = n; s->out_tail = n; } else { s->out_head = n; s->out_tail = n; }
+    if (len <= 128) { out_node **pp = &s->out_head; while (*pp && (*pp)->len <= 128) pp = &(*pp)->next; n->next = *pp; *pp = n; if (!n->next) s->out_tail = n; } else if (s->out_tail) { s->out_tail->next = n; s->out_tail = n; } else { s->out_head = s->out_tail = n; } else { s->out_head = n; s->out_tail = n; }
     s->out_count++;
     pthread_mutex_unlock(&s->pace_mu);
     pthread_mutex_lock(&s->mu);
