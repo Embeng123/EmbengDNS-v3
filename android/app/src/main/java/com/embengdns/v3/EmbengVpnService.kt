@@ -80,7 +80,7 @@ class EmbengVpnService : VpnService() {
         // MainActivity untuk membedakan "masih menyambung/retry" (tap =
         // coba lagi dari awal) dari "sudah terhubung" (tap = PUTUSKAN).
         // Ditulis thread tunnel, dibaca thread UI.
-        @Volatile var isConnected = false; lastProbeMs = -1L; lastProbeOk = false; lastProbeAtMs = 0L
+        @Volatile var isConnected = false
         // Minta sambung ulang dari luar loop tunnel (dipakai ping
         // MainActivity: bila ping gagal 9x, internet sudah mati tapi
         // watchdog belum tentu tahu — flag ini dibaca loop runTunnel
