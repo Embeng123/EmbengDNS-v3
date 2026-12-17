@@ -1468,7 +1468,7 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
     dnstt_query_info qi;
     int pr = dnstt_server_parse_query(wire, len, sv->domain, sv->max_udp, want, &qi);
     if (pr != 0) {
-        if (pr == -1) srv_log("cannot parse DNS query");
+        { static _Atomic int qrx; int qn = atomic_fetch_add(&qrx, 1) + 1; if (len >= 100 && (qn <= 20 || qn % 20 == 0)) srv_log("[naik] server query wire=%zu pr=%d total=%d", len, pr, qn); } if (pr == -1) srv_log("[naik] server query ditolak wire=%zu", len);
         return;   /* -2: bukan query, abaikan */
     }
     record *rec = calloc(1, sizeof *rec);
