@@ -535,7 +535,7 @@ static int session_send_dgram(dnstt_session *s, const uint8_t *fragment, size_t 
  * ketat lagi (cap - min(16,cap/8), lihat dnstt_enet_in_flight_limit).
  * Fungsi murni supaya bisa dites langsung. */
 int dnstt_dgram_burst_limit(int cap, int prio) {
-    if (prio) return cap;
+    if (prio) return cap * 3 / 4 > 0 ? cap * 3 / 4 : 1;
     /* Fairness TCP (lapangan 2026-12-16: browser QUIC jalan,
      * Telegram stuck, 15805 query datagram/2 mnt): dulu bulk
      * datagram boleh cap-reserve — sama dengan batas ENet —
@@ -544,7 +544,7 @@ int dnstt_dgram_burst_limit(int cap, int prio) {
      * separuh cap; separuh lain dijamin ENet/TCP. Cap lantai 16:
      * bulk 8, burst QUIC 13 fragmen masuk jalur jumbo->relay
      * yang sudah ada, bukan menginjak TCP. */
-    int lim = cap / 2;
+    int lim = cap / 4;
     return lim < 1 ? 1 : lim;
 }
 static int session_send_dgram_burst(dnstt_session *s, const uint8_t *frags,
@@ -1276,7 +1276,7 @@ static void dgram_drop_inc(dnstt_session *s, uint64_t *counter) {
     pthread_mutex_unlock(&s->dgram_mu);
 }
 static int dgram_cls_port(uint16_t port) {
-    return port == 3478 || port == 5349;
+    return port == 53 || port == 3478 || port == 5349;
 }
 static void dgram_cls_inc(dnstt_session *s, uint64_t *counter) {
     pthread_mutex_lock(&s->dgram_mu);
@@ -1417,7 +1417,7 @@ static void dgram_handle_app(dnstt_session *s, const uint8_t *dgram, size_t len,
      * pemulihan relay penuh tetap lewat reconnect. */
     int relay_alive = s->relay_st && !s->relay_dead;
     int use_relay = 0;
-    if (port == 443 && s->dgram_relay_443 && relay_alive) {
+    if (port == 443 && relay_alive) {
         use_relay = 1;
         pthread_mutex_lock(&s->dgram_mu);
         s->dgram_relay_443_count++;

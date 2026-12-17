@@ -64,7 +64,7 @@
                                            * CID dibatasi di bawah, jadi tidak
                                            * tumbuh tanpa batas. Penuh tetap
                                            * buang + hitung drop_enet_queue. */
-#define DGRAM_QUEUE_MAX 64                /* dulu 256: kedaluwarsa fragmen 1 dtk
+#define DGRAM_QUEUE_MAX 24                /* dulu 256: kedaluwarsa fragmen 1 dtk
                                            * + maks ~1 fragmen penuh/respons
                                            * datagram = antrean 256 butuh 256
                                            * QPS datagram untuk drain sebelum
@@ -1750,7 +1750,7 @@ static record *rq_pop(dnstt_server *sv) {
      * Maks 2 record datagram beruntun selama ada record ENet
      * menunggu; sesudah itu ENet jalan. Media realtime tetap
      * dapat 2/3 giliran send thread. */
-    if (r && !r->is_dgram && sv->rq_dgram_streak < 2 &&
+    if (r && !r->is_dgram && sv->rq_dgram_streak < 1 &&
         (int32_t)(dnstt_now_ms() - r->queued_ms) <= 100) {
         record **pp = &sv->rq_head;
         while (*pp && !(*pp)->is_dgram) pp = &(*pp)->next;

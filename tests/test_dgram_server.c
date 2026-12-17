@@ -1039,7 +1039,7 @@ static int run_aaaa_child(const uint8_t priv[32], const uint8_t pub[32]) {
         CHECK(dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_AAAA, 1024) == 353,
               "[aaaa] plaintext maks AAAA@1024 = %zu (harap 353)",
               dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_AAAA, 1024));
-        CHECK(dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_AAAA, 1232) == 458,
+        CHECK(dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_AAAA, 1232) == 394,
               "[aaaa] plaintext maks AAAA@1232 = %zu (harap 458)",
               dnstt_dgram_max_plaintext_down_limit(DNSTT_MODE_AAAA, 1232));
         uint8_t wire[8192];

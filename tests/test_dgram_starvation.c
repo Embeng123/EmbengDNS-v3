@@ -176,8 +176,8 @@ int main(void) {
     CHECK(dnstt_dgram_burst_limit(128, 0) == 64 &&
           dnstt_dgram_burst_limit(128, 1) == 128 &&
           dnstt_dgram_burst_limit(64, 0) == 32 &&
-          dnstt_dgram_burst_limit(16, 0) == 8 &&
-          dnstt_dgram_burst_limit(16, 1) == 16,
+          dnstt_dgram_burst_limit(16, 0) == 4 &&
+          dnstt_dgram_burst_limit(16, 1) == 12,
           "burst_limit cadangan prioritas salah");
     printf("limit: OK (128->112, 64->48, 16->12, 9->5, 8->4, 2->1, 1->1)\n");
 

@@ -1392,8 +1392,8 @@ int main(void) {
         CHECK(dnstt_dgram_burst_limit(128, 0) == 64 &&
               dnstt_dgram_burst_limit(128, 1) == 128 &&
               dnstt_dgram_burst_limit(64, 0) == 32 &&
-              dnstt_dgram_burst_limit(16, 0) == 8 &&
-              dnstt_dgram_burst_limit(16, 1) == 16,
+              dnstt_dgram_burst_limit(16, 0) == 4 &&
+              dnstt_dgram_burst_limit(16, 1) == 12,
               "batas burst cadangan headroom salah");
         uint8_t ckey[32];
         CHECK(dnstt_session_dgram_key(e.sess, ckey) == 0, "kunci sesi (counter)");
