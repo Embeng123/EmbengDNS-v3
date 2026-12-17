@@ -1254,7 +1254,7 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         if (s->dead) return -2;
-        while (len > 128 && in_transit(s) > intransit_limit(s) && !s->dead) {
+        if (len > 128 && in_transit(s) > intransit_limit(s)) { fprintf(stderr, "[naik] brake len=%zu in_transit=%u limit=%u", len, in_transit(s), intransit_limit(s)); fputc(10, stderr); } for (int brake_ms = 0; len > 512 && brake_ms < 2000 && in_transit(s) > intransit_limit(s) && !s->dead; brake_ms += 5) {
             pthread_mutex_lock(&s->mu);
             /* fin_recv BUKAN alasan berhenti menulis: FIN lawan
              * hanya berarti lawan berhenti mengirim, arah kita
