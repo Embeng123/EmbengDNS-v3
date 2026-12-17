@@ -1281,8 +1281,7 @@ int dnstt_enet_write(dnstt_enet_stream *h, const uint8_t *buf, size_t len) {
          * flight TLS yang selesai duluan. Mutex hanya dipegang
          * selama satu chunk diantrekan, bukan selama brake tidur. */
         pthread_mutex_lock(&s->write_mu);
-        if (len > 128 && in_transit(s) > intransit_limit(s)) {
-            pthread_mutex_unlock(&s->write_mu);
+        if (len > 512 && in_transit(s) > intransit_limit(s)) {      pthread_mutex_unlock(&s->write_mu);
             struct timespec ts = { 0, 5 * 1000 * 1000 };
             nanosleep(&ts, NULL);
             continue;
