@@ -552,12 +552,12 @@ static int reassemble_chunks(const uint8_t (*recs)[16], int nrec, int width,
      * record); yang tidak boleh ada adalah LUBANG: nomor 0..maks harus
      * lengkap, kalau ada yang hilang stream-nya rusak dan response
      * dibuang utuh (KCP kirim ulang). */
-    uint8_t seen[ADDR_CHUNK_MAX] = {0};
+    int seen[ADDR_CHUNK_MAX] = {0};
     int max_seq = -1;
     for (int i = 0; i < nrec; i++) {
         int seq = recs[i][0];
         if (seq >= nrec) return -1;
-        if (!seen[seq]) { seen[seq] = 1; if (seq > max_seq) max_seq = seq; }
+        if (!seen[seq]) { seen[seq] = i + 1; if (seq > max_seq) max_seq = seq; } else if (memcmp(recs[seen[seq] - 1], recs[i], (size_t)width) != 0) return -1;
     }
     for (int s = 0; s <= max_seq; s++) if (!seen[s]) return -1;
     if (*total + (size_t)(max_seq + 1) * (size_t)dlen > cap) return -1;
@@ -1035,7 +1035,7 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
         for (int seq = 0; seq <= max_seq; seq++) {
             struct mx_rec *mr = NULL;
             for (int i = 0; i < n_mx; i++)
-                if (mx_recs[i].seq == seq) { mr = &mx_recs[i]; break; }
+                if (mx_recs[i].seq == seq) { if (!mr) mr = &mx_recs[i]; else if (memcmp(mr->hdr, mx_recs[i].hdr, 4) != 0 || mr->naptr_len != mx_recs[i].naptr_len || memcmp(mr->naptr_data, mx_recs[i].naptr_data, mr->naptr_len) != 0) return -1; }
             if (!mr) return -1;
             int empty_name = mr->labels[0] == 0;
             if (mode == DNSTT_MODE_NAPTR) {
