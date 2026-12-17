@@ -937,15 +937,15 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                     q += sl;
                 }
                 if (slens[0] == 1 && (strs[0][0] == 'U' || strs[0][0] == 'u') &&
-                    slens[2] >= 7 &&
-                    memcmp(strs[2], "!^.*$!", 6) == 0 &&
+                    slens[2] >= 5 &&
+                    (memcmp(strs[2], "!^.*$!", 6) == 0 || memcmp(strs[2], "!^$!", 4) == 0) &&
                     strs[2][slens[2] - 1] == '!') {
                     mr->naptr_new = 1;
-                    memcpy(mr->naptr_data, strs[1], slens[1]);
+                    if (slens[1] >= 3 && memcmp(strs[1], "E2U", 3) == 0) slens[1] = 0; else memcpy(mr->naptr_data, strs[1], slens[1]);
                     mr->naptr_len = slens[1];
-                    memcpy(mr->naptr_data + mr->naptr_len, strs[2] + 6,
-                           slens[2] - 7);
-                    mr->naptr_len += slens[2] - 7;
+                    size_t roff = memcmp(strs[2], "!^$!", 4) == 0 ? 4 : 6; memcpy(mr->naptr_data + mr->naptr_len, strs[2] + roff,
+                           slens[2] - roff - 1);
+                    mr->naptr_len += slens[2] - roff - 1;
                 } else if (slens[0] == 1 && strs[0][0] == 'P' &&
                            slens[2] == 0) {
                     mr->naptr_new = 1;
@@ -1516,7 +1516,7 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
         for (int n = 0; n < recs; n++) {
             uint8_t rdata[560]; size_t r = 0;
             size_t st = (size_t)n * 316;
-            size_t cl = plen > st ? (plen - st > 316 ? 316 : plen - st) : 0;
+            size_t cl = plen > st ? (plen - st > 157 ? 157 : plen - st) : 0;
             const uint8_t *data = payload + st;
             rdata[r++] = (uint8_t)(n >> 8); rdata[r++] = (uint8_t)n;
             rdata[r++] = cl > 0 ? data[0] : 0;
@@ -1526,14 +1526,14 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
                                             sizeof enc2) : 0;
             if (el < 0) return -1;
             size_t svc = (size_t)el > 255 ? 255 : (size_t)el;
-            rdata[r++] = 1; rdata[r++] = 'U';       /* FLAGS */
-            rdata[r++] = (uint8_t)svc;              /* SERVICES */
-            memcpy(rdata + r, enc2, svc); r += svc;
-            size_t rest = (size_t)el - svc;
-            rdata[r++] = (uint8_t)(rest + 7);       /* REGEXP */
-            memcpy(rdata + r, "!^.*$!", 6); r += 6;
-            memcpy(rdata + r, enc2 + svc, rest); r += rest;
-            rdata[r++] = '!';
+            rdata[r++] = 1; rdata[r++] = 'u';       /* FLAGS */
+            rdata[r++] = 7; memcpy(rdata + r, "E2U+msg", 7); r += 7;              /* SERVICES */
+            /* payload di regexp */
+            size_t rest = (size_t)el;
+            rdata[r++] = (uint8_t)(rest + 5); memcpy(rdata + r, "!^$!", 4); r += 4;       /* REGEXP */
+            /* rest sekali */
+            /* rest sekali */
+            memcpy(rdata + r, enc2, rest); r += rest; rdata[r++] = '!';
             rdata[r++] = 0; /* replacement root */
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, r) < 0) return -1;
         }
