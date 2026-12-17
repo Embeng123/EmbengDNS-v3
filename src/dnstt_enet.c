@@ -867,7 +867,7 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
     if (len < 7) return -1;
     uint32_t conv = (uint32_t)pkt[0] | ((uint32_t)pkt[1] << 8) |
                     ((uint32_t)pkt[2] << 16) | ((uint32_t)pkt[3] << 24);
-    if (conv != s->conv) return -1;
+    if (conv != s->conv) return -2;
     size_t blen = (size_t)pkt[5] | ((size_t)pkt[6] << 8);
     if (7 + blen > len) return -1;
     const uint8_t *body = pkt + 7;
@@ -958,7 +958,7 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
         ? dnstt_psk_pkt_decrypt(s->psk, body, blen, plain, sizeof plain)
         : -1;
     pthread_mutex_unlock(&s->psk_mu);
-    if (n <= 0) return -1;
+    if (n <= 0) return -3;
     return embeng_vsock_inject(s->host->socket, plain, (size_t)n);
 }
 int dnstt_enet_input(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
@@ -970,7 +970,7 @@ int dnstt_enet_input(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
     while (off + 7 <= len) {
         size_t blen = (size_t)pkt[off + 5] | ((size_t)pkt[off + 6] << 8);
         if (off + 7 + blen > len) break;
-        if (enet_input_one(s, pkt + off, 7 + blen) == 0) any = 0;
+        int rc = enet_input_one(s, pkt + off, 7 + blen); if (rc == 0) any = 0; else if (any != 0) any = rc;
         off += 7 + blen;
     }
     pthread_mutex_lock(&s->mu);
