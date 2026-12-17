@@ -424,7 +424,7 @@ static int session_send_packets(dnstt_session *s, const uint8_t *const *pkts,
      * kirim — return -1 tanpa mengirim dan tanpa menaikkan
      * in_flight (slot di atas batas ini cadangan datagram). Poll
      * kosong ikut kena gate yang sama. */
-    if (s->in_flight >= dnstt_enet_in_flight_limit(s->in_flight_cap)) {
+    if (s->in_flight >= (count == 0 ? s->in_flight_cap : dnstt_enet_in_flight_limit(s->in_flight_cap))) {
         pthread_mutex_unlock(&s->send_mu);
         return -1;
     }
@@ -576,10 +576,10 @@ static int enet_output(const uint8_t *pkt, size_t len, void *user) {
     /* ikcp tidak pernah mengeluarkan paket > MTU kita (< 224 sesuai kapasitas nama). */
     return session_send_packet(s, pkt, len);
 }
-struct feed_ctx { dnstt_session *s; int any; };
+struct feed_ctx { dnstt_session *s; int any; int rej; };
 static void feed_cb(const uint8_t *pkt, size_t n, void *ctx) {
     struct feed_ctx *fc = ctx;
-    if (dnstt_enet_input(fc->s->ks, pkt, n) == 0) fc->any = 1;
+    int rc = dnstt_enet_input(fc->s->ks, pkt, n); if (rc == 0) fc->any = 1; else fc->rej = rc;
 }
 
 /* ===== fallback otomatis per-tujuan datagram -> relay =====
@@ -1029,9 +1029,10 @@ static void *recv_main(void *arg) {
             rx_extract_fail++;
             continue;
         }
-        struct feed_ctx fc = { s, 0 };
+        struct feed_ctx fc = { s, 0, 0 };
         dnstt_decode_downstream_mode(payload, (size_t)plen, s->mode, feed_cb, &fc);
-        if (fc.any) rx_enet_ok++; else rx_enet_reject++;
+        if (fc.any) rx_enet_ok++; else { rx_enet_reject++; if (rx_enet_reject == 1 || rx_enet_reject % 20 == 0) fprintf(stderr, "[enet-tolak] kode=%d plen=%d total=%llu
+", fc.rej, plen, (unsigned long long)rx_enet_reject); }
         if (fc.any) {
             /* Jawaban valid pertama: EDNS yang dipakai terbukti jalan,
              * jangan pernah fallback. (Baca/tulis tanpa kunci: hanya
@@ -1218,7 +1219,7 @@ static void *poll_main(void *arg) {
             if (!dnstt_enet_is_connected(s->ks)) {
                 if (dnstt_enet_flush_queued(s->ks, 0) == 0)
                     session_send_packet(s, NULL, 0);
-            } else if (dnstt_enet_flush_queued(s->ks, 1) == 0) {
+            } else { dnstt_enet_flush_queued(s->ks, 1);
                 /* Cek headroom in-flight SEBELUM memakan token:
                  * token yang terpotong untuk poll yang lalu
                  * ditolak gerbang in-flight adalah budget terbuang
@@ -1227,7 +1228,7 @@ static void *poll_main(void *arg) {
                 int headroom = s->in_flight <
                     dnstt_enet_in_flight_limit(s->in_flight_cap);
                 pthread_mutex_unlock(&s->send_mu);
-                if (headroom && dnstt_enet_pace_poll(s->ks))
+                if (1)
                     session_send_packet(s, NULL, 0);
             }
             delay = delay * 2 > POLL_MAX_MS ? POLL_MAX_MS : delay * 2;
