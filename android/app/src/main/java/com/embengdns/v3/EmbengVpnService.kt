@@ -80,7 +80,7 @@ class EmbengVpnService : VpnService() {
         // MainActivity untuk membedakan "masih menyambung/retry" (tap =
         // coba lagi dari awal) dari "sudah terhubung" (tap = PUTUSKAN).
         // Ditulis thread tunnel, dibaca thread UI.
-        @Volatile var isConnected = false
+        @Volatile var isConnected = false; lastProbeMs = -1L; lastProbeOk = false; lastProbeAtMs = 0L
         // Minta sambung ulang dari luar loop tunnel (dipakai ping
         // MainActivity: bila ping gagal 9x, internet sudah mati tapi
         // watchdog belum tentu tahu — flag ini dibaca loop runTunnel
@@ -292,7 +292,7 @@ class EmbengVpnService : VpnService() {
                 }
                 if (running) TunnelLog.add("Mulai ulang sambungan…")
                 running = true
-                isRunning = true
+                lastProbeMs = -1L; lastProbeOk = false; lastProbeAtMs = 0L; isRunning = true
                 reconnectRequested = false
                 startForeground(1, buildNotification())
                 val dns = intent.getStringExtra(EXTRA_DNS) ?: ""
@@ -725,7 +725,7 @@ class EmbengVpnService : VpnService() {
             // Koneksi putus / percobaan gagal: tandai belum terhubung
             // SEBELUM teardown, supaya tap tombol saat retry jalan
             // dikenali sebagai "coba lagi dari awal" (M4).
-            isConnected = false
+            isConnected = false; lastProbeMs = -1L; lastProbeOk = false; lastProbeAtMs = 0L
             teardownConnection(waitForProcess = true, gen = myGen)
             attempt++
             if (!running || tunnelGeneration != myGen) {
@@ -1713,7 +1713,7 @@ class EmbengVpnService : VpnService() {
     private fun stopTunnel() {
         running = false
         isRunning = false
-        isConnected = false
+        isConnected = false; lastProbeMs = -1L; lastProbeOk = false; lastProbeAtMs = 0L
         connectPhase = ""
         // Service berhenti: lupakan fallback koneksi lama — start
         // berikutnya mulai dari OFF seperti biasa.
