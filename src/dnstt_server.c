@@ -235,12 +235,12 @@ static int response_limit(dnstt_mode mode, int edns) {
     if ((mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||
          mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||
          mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||
-         mode == DNSTT_MODE_CNAME) && limit > 1232)
-        limit = 1232;
+         mode == DNSTT_MODE_CNAME) && limit > 1024)
+        limit = 1024;
     return limit;
 }
 
-static int session_mode_mtu(int max_udp, dnstt_mode mode,
+static int mode_small_downstream(dnstt_mode mode) {   return mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||          mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||          mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||          mode == DNSTT_MODE_CNAME; } /* Lapangan #157: respons ENet besar mode kecil (plen 405/567) hilang/tag  * gagal, respons <=240 lolos (handshake/greeting/CONNECT). Cap ENet  * downstream hanya mode kecil; mode besar tetap adaptif. Datagram tidak  * dicap di sini, fragmennya tetap adaptif per mode. */ static int downstream_enet_budget(dnstt_mode mode, int edns) {   int b = mode_capacity_cached(mode, response_limit(mode, edns));   if (mode_small_downstream(mode) && b > 240) b = 240;   return b; } static int session_mode_mtu(int max_udp, dnstt_mode mode,
                             int requester_payload) {
     int mtu = dnstt_server_mode_mtu(mode, max_udp, requester_payload);
     if (mode != DNSTT_MODE_TXT && mode != DNSTT_MODE_ATXT) {
@@ -260,7 +260,7 @@ typedef struct cid_queue {
     pkt_node *head, *tail; int count;
     uint8_t *stash; size_t stash_len;         /* 1 paket (ala Stash Go) */
     uint32_t stash_ms;
-    struct cid_queue *next;
+    uint64_t queued_total, packed_total, sent_resp, sent_bytes, dropped_total;  struct cid_queue *next;
 } cid_queue;
 
 /* ---------- antrean downstream datagram per ClientID ----------
@@ -384,7 +384,7 @@ typedef struct srv_session {
     dnstt_udp_rate egress_rate;
     dnstt_udp_rate frag_rate;
     uint64_t dgram_rep_blocked, dgram_rep_rate;
-    uint32_t created_ms;         /* lahir sesi (pilih zombie tertua per CID) */
+    uint64_t down_rep_queued, down_rep_packed, down_rep_resp, down_rep_bytes;  uint32_t created_ms;         /* lahir sesi (pilih zombie tertua per CID) */
     int hs_done;                 /* handshake PSK selesai */
     struct srv_session *next;
 } srv_session;
@@ -525,7 +525,7 @@ static void queue_requeue_front(dnstt_server *sv, const uint8_t cid[8],
 }
 static int enet_output(const uint8_t *pkt, size_t len, void *user) {
     enet_out_ctx *kc = user;
-    return queue_push(kc->sv, kc->cid, pkt, len);
+    int rc = queue_push(kc->sv, kc->cid, pkt, len);  if (rc == 0) { pthread_mutex_lock(&kc->sv->dq_mu); cid_queue *q = queue_for(kc->sv, kc->cid, 0); if (q) q->queued_total++; pthread_mutex_unlock(&kc->sv->dq_mu); }  return rc;
 }
 
 /* ---------- util antrean downstream datagram ---------- */
@@ -1585,7 +1585,7 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                         ss->ks = kc ? dnstt_enet_new(conv, mtu, 1, enet_output, kc) : NULL;
                         if (ss->ks) {
                             dnstt_enet_set_response_budget(ss->ks,
-                                mode_capacity_cached(smode,
+                                downstream_enet_budget(smode,
                                     response_limit(smode,
                                                    qi.requester_payload)));
                         }
@@ -1674,7 +1674,7 @@ void dnstt_server_input(dnstt_server *sv, const void *addr, size_t addr_len,
                             ss->mode = qmode;
                             ss->hello_qtype = qi.qtype;
                             dnstt_enet_set_response_budget(ss->ks,
-                                mode_capacity_cached(qmode,
+                                downstream_enet_budget(qmode,
                                     response_limit(qmode,
                                                    qi.requester_payload)));
                             /* MTU ikut naik: sesi lahir mode A MTU-nya
@@ -1860,14 +1860,14 @@ static void send_record(dnstt_server *sv, record *rec) {
                 if (!s2->hs_done) hs_done = 0;
             }
         pthread_mutex_unlock(&sv->tab_mu);
-        if (any && !hs_done && budget > 240) budget = 240;
+        if (any && budget > 240) budget = 240; (void)hs_done;
     }
     int framed = dnstt_mode_framed(mode);
     uint8_t *payload = malloc(8192);
     if (!payload) return;
     size_t used = 0;
     uint64_t dgram_packed = 0;   /* fragmen datagram dalam respons ini */
-    uint64_t dgram_stale = 0;    /* fragmen basi dibuang respons ini */
+    uint64_t dgram_stale = 0;  uint8_t *enet_packed_pkts[128]; size_t enet_packed_lens[128]; uint32_t enet_packed_ms[128]; int enet_npacked = 0;    /* fragmen basi dibuang respons ini */
     if (rec->is_dgram) {
         /* Respons datagram: ambil fragmen dari antrean downstream
          * datagram CID itu (stash dulu, lalu antrean — cermin logika
@@ -2057,11 +2057,7 @@ static void send_record(dnstt_server *sv, record *rec) {
             payload[used++] = (uint8_t)(pkt_len >> 8);
             payload[used++] = (uint8_t)pkt_len;
         }
-        memcpy(payload + used, pkt, pkt_len); used += pkt_len;
-        free(pkt);
-        first = 0;
-    }
-    queue_requeue_front(sv, rec->cid, skip, skip_len, skip_ms, nskip);
+        memcpy(payload + used, pkt, pkt_len); used += pkt_len; if (enet_npacked < 128) { enet_packed_pkts[enet_npacked] = pkt; enet_packed_lens[enet_npacked] = pkt_len; enet_packed_ms[enet_npacked] = pkt_ms; enet_npacked++; } else free(pkt); first = 0; } queue_requeue_front(sv, rec->cid, skip, skip_len, skip_ms, nskip);
     } /* else: respons KCP */
     /* Mode A/AAAA chunked: potongan terakhir dibantali nol oleh encoder
      * (di dalam build_response) — kapasitas sudah menghitungnya secara
@@ -2070,7 +2066,7 @@ static void send_record(dnstt_server *sv, record *rec) {
      * memberi makan frame yang utuh. */
     int w = dnstt_server_build_response(&rec->qi, mode, payload, used, wire, sizeof wire);
     free(payload);
-    if (w < 0) { dgram_down_count(sv, rec->cid, 0, dgram_packed + dgram_stale); return; }
+    if (w < 0) { queue_requeue_front(sv, rec->cid, enet_packed_pkts, enet_packed_lens, enet_packed_ms, enet_npacked); dgram_down_count(sv, rec->cid, 0, dgram_packed + dgram_stale); return; }
     if (w > limit) {
         /* JANGAN potong: response terpotong (TC) = frame rusak di client,
          * paket downstream di dalamnya hilang dan KCP harus kirim ulang.
@@ -2079,11 +2075,11 @@ static void send_record(dnstt_server *sv, record *rec) {
          * menganggapnya hilang, KCP kirim ulang) daripada mengirim
          * data rusak. */
         srv_log("response %d byte melebihi batas %d (mode %d): dibuang, bukan dipotong", w, limit, (int)mode);
-        dgram_down_count(sv, rec->cid, 0, dgram_packed + dgram_stale);
+        queue_requeue_front(sv, rec->cid, enet_packed_pkts, enet_packed_lens, enet_packed_ms, enet_npacked); dgram_down_count(sv, rec->cid, 0, dgram_packed + dgram_stale);
         return;
     }
     sv->tp.send_wire(sv->tp.ctx, rec->addr, rec->addr_len, wire, (size_t)w);
-    dgram_down_count(sv, rec->cid, dgram_packed, dgram_stale);
+    if (!rec->is_dgram) { pthread_mutex_lock(&sv->dq_mu); cid_queue *cq = queue_for(sv, rec->cid, 1); if (cq) { cq->packed_total += (uint64_t)enet_npacked; cq->sent_resp++; cq->sent_bytes += used; } pthread_mutex_unlock(&sv->dq_mu); for (int i = 0; i < enet_npacked; i++) free(enet_packed_pkts[i]); } dgram_down_count(sv, rec->cid, dgram_packed, dgram_stale);
 }
 
 static void *send_main(void *arg) {
@@ -2127,7 +2123,7 @@ static void snapshot_streams(dnstt_server *sv) {
         int depth_enet, depth_dgram; /* kedalaman antrean saat snapshot */
     } snap_dgram;
     snap_stream *streams = NULL; size_t nstreams = 0, capstreams = 0;
-    snap_dgram *dgrams = NULL; size_t ndgrams = 0, capdgrams = 0;
+    snap_dgram *dgrams = NULL; size_t ndgrams = 0, capdgrams = 0; typedef struct { uint32_t conv; uint64_t queued, packed, resp, bytes; int depth; } snap_down; snap_down *downs = NULL; size_t ndowns = 0, capdowns = 0;
     pthread_mutex_lock(&sv->tab_mu);
     for (srv_session *ss = sv->sessions; ss; ss = ss->next) {
         uint64_t down_rx = __atomic_load_n(&ss->dgram_down_rx, __ATOMIC_RELAXED);
@@ -2192,7 +2188,7 @@ static void snapshot_streams(dnstt_server *sv) {
             if (dq2) dgrams[ndgrams - 1].depth_dgram = dq2->count + (dq2->stash ? 1 : 0);
             pthread_mutex_unlock(&sv->dg_mu);
         }
-        if (!ss->streams) continue;
+        { uint64_t dq_queued = 0, dq_packed = 0, dq_resp = 0, dq_bytes = 0; int dq_depth = -1; pthread_mutex_lock(&sv->dq_mu); cid_queue *cq = queue_for(sv, ss->cid, 0); if (cq) { dq_queued = cq->queued_total; dq_packed = cq->packed_total; dq_resp = cq->sent_resp; dq_bytes = cq->sent_bytes; dq_depth = cq->count + (cq->stash ? 1 : 0); } pthread_mutex_unlock(&sv->dq_mu); if (dq_queued != ss->down_rep_queued || dq_packed != ss->down_rep_packed || dq_resp != ss->down_rep_resp || dq_bytes != ss->down_rep_bytes) { if (ndowns == capdowns) { size_t nc = capdowns ? capdowns * 2 : 8; snap_down *nb = realloc(downs, nc * sizeof *nb); if (nb) { downs = nb; capdowns = nc; } } if (ndowns < capdowns) { downs[ndowns].conv = ss->conv; downs[ndowns].queued = dq_queued; downs[ndowns].packed = dq_packed; downs[ndowns].resp = dq_resp; downs[ndowns].bytes = dq_bytes; downs[ndowns].depth = dq_depth; ndowns++; } ss->down_rep_queued = dq_queued; ss->down_rep_packed = dq_packed; ss->down_rep_resp = dq_resp; ss->down_rep_bytes = dq_bytes; } } if (!ss->streams) continue;
         uint32_t unacked = 0, retrans = 0, queued = 0;
         dnstt_enet_stats(ss->ks, &unacked, &retrans, &queued);
         for (stream_stats *st = ss->streams; st; st = st->next) {
@@ -2230,12 +2226,12 @@ static void snapshot_streams(dnstt_server *sv) {
                 (unsigned long long)dgrams[i].blocked,
                 (unsigned long long)dgrams[i].rate,
                 dgrams[i].depth_enet, dgrams[i].depth_dgram);
-    for (size_t i = 0; i < nstreams; i++)
+    for (size_t i = 0; i < ndowns; i++) srv_log("downstream sesi %08x: antre %llu kemas %llu respons %llu byte %llu kedalaman %d", downs[i].conv, (unsigned long long)downs[i].queued, (unsigned long long)downs[i].packed, (unsigned long long)downs[i].resp, (unsigned long long)downs[i].bytes, downs[i].depth); for (size_t i = 0; i < nstreams; i++)
         srv_log("stream %08x:%u hidup: naik %llu B, turun %llu B (enet unacked %u, retrans %u, antre %u B)",
                 streams[i].conv, streams[i].sid,
                 (unsigned long long)streams[i].up, (unsigned long long)streams[i].down,
                 streams[i].unacked, streams[i].retrans, streams[i].queued);
-    free(dgrams); free(streams);
+    free(dgrams); free(downs); free(streams);
     uint64_t dk = __atomic_load_n(&sv->drop_enet_queue, __ATOMIC_RELAXED);
     uint64_t dr = __atomic_load_n(&sv->drop_record_queue, __ATOMIC_RELAXED);
     if (dk != sv->drop_rep_enet || dr != sv->drop_rep_record) {
