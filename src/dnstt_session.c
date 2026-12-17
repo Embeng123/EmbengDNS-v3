@@ -576,7 +576,7 @@ static int enet_output(const uint8_t *pkt, size_t len, void *user) {
     /* ikcp tidak pernah mengeluarkan paket > MTU kita (< 224 sesuai kapasitas nama). */
     return session_send_packet(s, pkt, len);
 }
-struct feed_ctx { dnstt_session *s; int any; int rej; };
+static dnstt_session *g_reg[16]; static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER; static void feed_cb(const uint8_t *pkt, int n, void *ctx); struct feed_ctx { dnstt_session *s; int any; int rej; }; static void reg_add(dnstt_session *s) { pthread_mutex_lock(&g_reg_mu); for (int i = 0; i < 16; i++) if (!g_reg[i]) { g_reg[i] = s; break; } pthread_mutex_unlock(&g_reg_mu); } static void reg_del(dnstt_session *s) { pthread_mutex_lock(&g_reg_mu); for (int i = 0; i < 16; i++) if (g_reg[i] == s) g_reg[i] = NULL; pthread_mutex_unlock(&g_reg_mu); } static int demux_other(dnstt_session *s, const uint8_t *payload, int plen) { int ok = 0; pthread_mutex_lock(&g_reg_mu); for (int i = 0; i < 16 && !ok; i++) { dnstt_session *o = g_reg[i]; if (o && o != s && o->tp.ctx == s->tp.ctx) { struct feed_ctx fc = { o, 0, 0 }; dnstt_decode_downstream_mode(payload, plen, o->mode, feed_cb, &fc); if (fc.any) { o->poll_now = 1; ok = 1; } } } pthread_mutex_unlock(&g_reg_mu); return ok; }
 static void feed_cb(const uint8_t *pkt, size_t n, void *ctx) {
     struct feed_ctx *fc = ctx;
     int rc = dnstt_enet_input(fc->s->ks, pkt, n); if (rc == 0) fc->any = 1; else fc->rej = rc;
@@ -1031,8 +1031,8 @@ static void *recv_main(void *arg) {
         }
         struct feed_ctx fc = { s, 0, 0 };
         dnstt_decode_downstream_mode(payload, (size_t)plen, s->mode, feed_cb, &fc);
-        if (fc.any) rx_enet_ok++; else { rx_enet_reject++; if (rx_enet_reject == 1 || rx_enet_reject % 20 == 0) fprintf(stderr, "[enet-tolak] kode=%d plen=%d total=%llu",
-fc.rej, plen, (unsigned long long)rx_enet_reject); }
+        if (!fc.any && fc.rej == -2 && demux_other(s, payload, plen)) fc.any = 1; if (fc.any) rx_enet_ok++; else { rx_enet_reject++; if (rx_enet_reject == 1 || rx_enet_reject % 20 == 0) fprintf(stderr, "[enet-tolak] kode=%d plen=%d total=%llu",
+fc.rej, plen, (unsigned long long)rx_enet_reject); fputc(10, stderr); }
         if (fc.any) {
             /* Jawaban valid pertama: EDNS yang dipakai terbukti jalan,
              * jangan pernah fallback. (Baca/tulis tanpa kunci: hanya
@@ -1955,7 +1955,7 @@ dnstt_session *dnstt_session_new(const dnstt_dns_transport *tp, const char *doma
     s->edns_got_valid = 0;
     s->edns_probe_start_ms = dnstt_now_ms();
     session_update_response_budget(s);
-    if (pthread_create(&s->recv_thread, NULL, recv_main, s) != 0) { dnstt_session_free(s); return NULL; }
+    reg_add(s); if (pthread_create(&s->recv_thread, NULL, recv_main, s) != 0) { dnstt_session_free(s); return NULL; }
     s->recv_started = 1;
     if (pthread_create(&s->poll_thread, NULL, poll_main, s) != 0) { dnstt_session_free(s); return NULL; }
     s->poll_started = 1;
@@ -2012,7 +2012,7 @@ dnstt_session *dnstt_session_connect_auto(const dnstt_dns_transport *tp, const c
 dnstt_enet_session *dnstt_session_connect(dnstt_session *s, const uint8_t psk[32]) {
     return dnstt_session_connect_timeout(s, psk, 0);
 }
-void dnstt_session_free(dnstt_session *s) {
+void dnstt_session_free(dnstt_session *s) { reg_del(s);
     if (!s) return;
     s->dead = 1;
     /* Tutup stream relay dulu: membangunkan thread balasan yang
