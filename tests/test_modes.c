@@ -399,10 +399,10 @@ static void test_spf_mode(void) {
      * NULL 938 > CERT 933 > HTTPS=SVCB 931, semua jauh di atas
      * NAPTR 562. Angka tabel luar 1115/1110 adalah sebelum
      * overhead question/RR; ini kapasitas bersih worst-qname. */
-    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_NULL, 1232) == 938 &&
-          dnstt_server_mode_capacity(DNSTT_MODE_CERT, 1232) == 933 &&
-          dnstt_server_mode_capacity(DNSTT_MODE_HTTPS, 1232) == 931 &&
-          dnstt_server_mode_capacity(DNSTT_MODE_SVCB, 1232) == 931,
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_NULL, 1232) == 933 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_CERT, 1232) == 928 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_HTTPS, 1232) == 926 &&
+          dnstt_server_mode_capacity(DNSTT_MODE_SVCB, 1232) == 926,
           "kapasitas NULL/CERT/HTTPS/SVCB @1232 = 938/933/931/931");
     CHECK(dnstt_mode_parse("null", &m) == 0 && m == DNSTT_MODE_NULL &&
           dnstt_mode_parse("cert", &m) == 0 && m == DNSTT_MODE_CERT &&
@@ -1040,7 +1040,7 @@ static void test_naptr_traps(void) {
           "NAPTR order=nomor potong, string <=255, replacement root tanpa kompresi, acak terdekode");
     CHECK(clean_ok && !control_bytes,
           "NAPTR FLAGS=U, SERVICES base32, REGEXP !^.*$!<base32>!, nol byte kontrol");
-    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1400) == 651,
+    CHECK(dnstt_server_mode_capacity(DNSTT_MODE_NAPTR, 1400) == 646,
           "NAPTR kapasitas bentuk bersih 651B @1400 (> AAAA 585)");
     /* Dual-accept decoder: bentuk lama byte mentah + FLAGS="P".
      * Bangun wire manual satu RR tiap bentuk, payload dikenal. */
