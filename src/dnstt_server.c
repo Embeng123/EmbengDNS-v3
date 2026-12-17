@@ -474,7 +474,7 @@ static int queue_push(dnstt_server *sv, const uint8_t cid[8], const uint8_t *pkt
                  * mengacak urutan reliable ENet dan memecah echo
                  * TCP di test_dgram_server (2026-12-16). Prioritas
                  * ACK server lewat skip-scan send_record saja. */
-                if (len <= 128) { pkt_node **pp = &q->head; while (*pp && (*pp)->len <= 128) pp = &(*pp)->next; n->next = *pp; *pp = n; if (!n->next) q->tail = n; } else if (q->tail) { q->tail->next = n; q->tail = n; } else { q->head = n; 
+                if (len <= 128) { pkt_node **pp = &q->head; while (*pp && (*pp)->len <= 128) pp = &(*pp)->next; n->next = *pp; *pp = n; if (!n->next) q->tail = n; } else if (q->tail) { q->tail->next = n; q->tail = n; } else { q->head = n; q->tail = n; } 
                 q->count++; rc = 0;
             } else free(n);
         }
