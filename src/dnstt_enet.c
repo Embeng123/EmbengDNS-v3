@@ -958,7 +958,7 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
         ? dnstt_psk_pkt_decrypt(s->psk, body, blen, plain, sizeof plain)
         : -1;
     pthread_mutex_unlock(&s->psk_mu);
-    if (n <= 0) return -3;
+    if (n == -2) return -4; if (n == -3) return -5; if (n <= 0) return -3;
     return embeng_vsock_inject(s->host->socket, plain, (size_t)n);
 }
 int dnstt_enet_input(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
