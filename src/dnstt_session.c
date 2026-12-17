@@ -435,7 +435,7 @@ static int session_send_packets(dnstt_session *s, const uint8_t *const *pkts,
         rc = s->tp.send_wire(s->tp.ctx, wire, (size_t)w);
         if (rc == 0) {
             s->last_send_ms = dnstt_now_ms();
-            s->last_enet_send_ms = s->last_send_ms; if (count == 0) s->poll_empty_sent++;
+            s->last_enet_send_ms = s->last_send_ms; if (count == 0) s->poll_empty_sent++; else { static int naik_q; if (++naik_q <= 20 || naik_q % 20 == 0) { fprintf(stderr, "[naik] query paket=%d len0=%zu total=%d", count, lens[0], naik_q); fputc(10, stderr); } }
             s->in_flight++;
             if (s->in_flight > s->max_in_flight) s->max_in_flight = s->in_flight;
             s->sent_win++;
