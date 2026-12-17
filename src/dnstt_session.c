@@ -1031,8 +1031,8 @@ static void *recv_main(void *arg) {
         }
         struct feed_ctx fc = { s, 0, 0 };
         dnstt_decode_downstream_mode(payload, (size_t)plen, s->mode, feed_cb, &fc);
-        if (fc.any) rx_enet_ok++; else { rx_enet_reject++; if (rx_enet_reject == 1 || rx_enet_reject % 20 == 0) fprintf(stderr, "[enet-tolak] kode=%d plen=%d total=%llu
-", fc.rej, plen, (unsigned long long)rx_enet_reject); }
+        if (fc.any) rx_enet_ok++; else { rx_enet_reject++; if (rx_enet_reject == 1 || rx_enet_reject % 20 == 0) fprintf(stderr, "[enet-tolak] kode=%d plen=%d total=%llu",
+fc.rej, plen, (unsigned long long)rx_enet_reject); }
         if (fc.any) {
             /* Jawaban valid pertama: EDNS yang dipakai terbukti jalan,
              * jangan pernah fallback. (Baca/tulis tanpa kunci: hanya
