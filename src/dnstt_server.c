@@ -2064,6 +2064,7 @@ static void send_record(dnstt_server *sv, record *rec) {
      * persis, jadi tidak ada bantalan frame lagi di sini. Bantalan nol
      * di ujung stream tidak pernah sampai ke KCP: deframer client hanya
      * memberi makan frame yang utuh. */
+    if (used >= 64) { uint32_t hh = 2166136261u; for (size_t i = 0; i < used; i++) { hh ^= payload[i]; hh *= 16777619u; } fprintf(stderr, "[tx] plen=%zu hash=%08x mode=%d\n", used, hh, (int)mode); }
     int w = dnstt_server_build_response(&rec->qi, mode, payload, used, wire, sizeof wire);
     free(payload);
     if (w < 0) { queue_requeue_front(sv, rec->cid, enet_packed_pkts, enet_packed_lens, enet_packed_ms, enet_npacked); dgram_down_count(sv, rec->cid, 0, dgram_packed + dgram_stale); return; }

@@ -997,7 +997,7 @@ static void *recv_main(void *arg) {
              * suffix domain — marker tidak merusak ekstraksi (diuji
              * di tests/test_dgram_client.c, tidak perlu perbaikan). */
             if (plen == 0) continue; /* jawaban poll tanpa data: normal */
-            if (plen < 0) { rx_dgram_fail++; continue; }
+            if (plen < 0) { rx_dgram_fail++; if (plen == -2) s->poll_now = 1; continue; }
             rx_dgram_ok++;
             int fed = dgram_scan_downstream(s, payload, (size_t)plen);
             /* Jemput instan (Aturan 2): respons yang MEMBAWA fragmen
@@ -1026,7 +1026,7 @@ static void *recv_main(void *arg) {
             continue;
         }
         if (plen < 0) {
-            rx_extract_fail++;
+            rx_extract_fail++; if (plen == -2) s->poll_now = 1;
             continue;
         }
         int frame_incomplete = 0; if (dnstt_mode_framed(s->mode)) { size_t off = 0; while (off < (size_t)plen) { if ((size_t)plen - off < 2) { frame_incomplete = 1; break; } size_t fl = ((size_t)payload[off] << 8) | payload[off + 1]; if (fl == 0) break; if (fl > (size_t)plen - off - 2) { frame_incomplete = 1; break; } off += 2 + fl; } } if (frame_incomplete) { rx_frame_incomplete++; s->poll_now = 1; } struct feed_ctx fc = { s, 0, 0 };
