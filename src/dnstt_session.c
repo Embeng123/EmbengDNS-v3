@@ -913,8 +913,7 @@ static void *recv_main(void *arg) {
              * sejak ringkas terakhir — Kotlin membacanya sebagai
              * bukti data segar, jadi ringkas tanpa fragmen baru
              * tidak boleh tercetak (positif-palsu). */
-            fprintf(stderr, "[rx] poll-kosong-kirim=%llu poll-kosong-respons=%u isi-ok=%u isi-tolak=%u reassembly-rusak=%u frame-tak-lengkap=%u
-", (unsigned long long)__atomic_load_n(&s->poll_empty_sent, __ATOMIC_RELAXED), rx_extract_empty, rx_enet_ok, rx_enet_reject, rx_extract_fail, rx_frame_incomplete); if (rx_enet_ok > last_summary_enet_ok) {
+            fprintf(stderr, "[rx] poll-kosong-kirim=%llu poll-kosong-respons=%u isi-ok=%u isi-tolak=%u reassembly-rusak=%u frame-tak-lengkap=%u", (unsigned long long)__atomic_load_n(&s->poll_empty_sent, __ATOMIC_RELAXED), rx_extract_empty, rx_enet_ok, rx_enet_reject, rx_extract_fail, rx_frame_incomplete); fputc(10, stderr); if (rx_enet_ok > last_summary_enet_ok) {
                 fprintf(stderr, ".s %u %u %u %u %u %u %u\n",
                         rx_total, rx_extract_empty, rx_extract_fail, rx_enet_ok, rx_enet_reject, rx_dgram_ok, rx_dgram_fail);
                 last_summary_enet_ok = rx_enet_ok;
