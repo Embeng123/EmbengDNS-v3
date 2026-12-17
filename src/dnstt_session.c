@@ -1031,7 +1031,7 @@ static void *recv_main(void *arg) {
         }
         int frame_incomplete = 0; if (dnstt_mode_framed(s->mode)) { size_t off = 0; while (off < (size_t)plen) { if ((size_t)plen - off < 2) { frame_incomplete = 1; break; } size_t fl = ((size_t)payload[off] << 8) | payload[off + 1]; if (fl == 0) break; if (fl > (size_t)plen - off - 2) { frame_incomplete = 1; break; } off += 2 + fl; } } if (frame_incomplete) { rx_frame_incomplete++; s->poll_now = 1; } struct feed_ctx fc = { s, 0, 0 };
         dnstt_decode_downstream_mode(payload, (size_t)plen, s->mode, feed_cb, &fc);
-        if (!fc.any && fc.rej == -2 && demux_other(s, payload, plen)) fc.any = 1; if (!fc.any && fc.rej == -4) { s->poll_now = 1; dnstt_enet_flush_queued(s->ks, 1); fc.any = 1; } if (fc.any) rx_enet_ok++; else { rx_enet_reject++; if (rx_enet_reject == 1 || rx_enet_reject % 20 == 0) fprintf(stderr, "[enet-tolak] kode=%d plen=%d total=%llu",
+        if (!fc.any && fc.rej == -2 && demux_other(s, payload, plen)) fc.any = 1; if (!fc.any && fc.rej == -3) s->poll_now = 1; if (!fc.any && fc.rej == -4) { s->poll_now = 1; dnstt_enet_flush_queued(s->ks, 1); fc.any = 1; } if (fc.any) rx_enet_ok++; else { rx_enet_reject++; if (rx_enet_reject == 1 || rx_enet_reject % 20 == 0) fprintf(stderr, "[enet-tolak] kode=%d plen=%d total=%llu",
 fc.rej, plen, (unsigned long long)rx_enet_reject); fputc(10, stderr); }
         if (fc.any) {
             /* Jawaban valid pertama: EDNS yang dipakai terbukti jalan,
