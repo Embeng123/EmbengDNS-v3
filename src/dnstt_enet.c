@@ -1244,7 +1244,7 @@ static size_t write_chunk(dnstt_enet_session *s) {
      * reliable sequence + ACK per chunk dan tidak bisa digabung
      * ke packet berikut. Chunk yang benar = tepat 2 fragmen. */
     size_t chunk = (size_t)payload * 2 - HDR_LEN;
-    if (chunk > 48) chunk = 48;
+    if (chunk > 24) chunk = 24;
     if (chunk > 1024) chunk = 1024;
     return chunk;
 }
