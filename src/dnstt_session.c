@@ -403,7 +403,7 @@ static void session_update_batch_budget(dnstt_session *s) {
         s->domain, dnstt_mode_is_legacy_text(s->mode) ? 3 : 0);
     size_t mtu_units = s->mtu > 0 ? (size_t)s->mtu + 1 : 1;
     size_t budget = qname_units < mtu_units ? qname_units : mtu_units;
-    if (budget == 0) budget = 1;
+    if (budget == 0) budget = 1; if (budget > 80) budget = 80;
     dnstt_enet_set_batch_output(s->ks, enet_batch_output, budget);
 }
 
