@@ -884,8 +884,8 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
                 int conn = s->connected;
                 int same = s->srv_hello_ready &&
                     memcmp(s->srv_hello, body, DNSTT_PSK_HELLO_LEN) == 0;
-                if (0 && !conn && !same && blen == DNSTT_PSK_HELLO_LEN) { /* salt pertama menang seumur sesi */
-                    memcpy(s->srv_hello, body, DNSTT_PSK_HELLO_LEN);
+                if (!same && blen == DNSTT_PSK_HELLO_LEN) { if (conn) { pthread_mutex_unlock(&s->mu); return 0; } /
+                    if (!s->conn || memcmp(body, s->last_salt, DNSTT_PSK_HELLO_LEN) == 0) memcpy(s->srv_hello, body, DNSTT_PSK_HELLO_LEN); /* salt sesi aktif tidak dirotasi hello basi */
                     s->srv_hello_ready = 1;
                     s->hs_state = 1;
                     pthread_cond_broadcast(&s->cond);
@@ -908,7 +908,7 @@ static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len)
             }
             if (blen == DNSTT_PSK_HELLO_LEN) {
                 pthread_mutex_lock(&s->mu);
-                memcpy(s->srv_hello, body, DNSTT_PSK_HELLO_LEN);
+                if (!s->conn || memcmp(body, s->last_salt, DNSTT_PSK_HELLO_LEN) == 0) memcpy(s->srv_hello, body, DNSTT_PSK_HELLO_LEN); /* salt sesi aktif tidak dirotasi hello basi */
                 s->srv_hello_ready = 1;
                 pthread_cond_broadcast(&s->cond);
                 pthread_mutex_unlock(&s->mu);
