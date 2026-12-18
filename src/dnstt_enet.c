@@ -928,9 +928,9 @@ static void reset_streams_preconnect(dnstt_enet_session *s) {
             pthread_mutex_unlock(&s->mu);
             if (st == 2 && s->last_salt_s_valid && blen >= 16 && memcmp(s->last_salt_s, body, 16) == 0) return 0;
             pthread_mutex_lock(&s->psk_mu);
-            int have_psk = s->psk != NULL;
+            /* Salt pertama menang sesudah connected: greeting/CONNECT membuktikan kunci aktif benar, reply salt beda pasti basi. Rekey di sini dulu membunuh sesi dan data turun jadi kode=-3. */ if (conn && st == 2 && s->last_salt_s_valid && blen >= 16 && memcmp(s->last_salt_s, body, 16) != 0) { fprintf(stderr, "[salt] client abaikan rekey conv=%08x salt_c=%08x salt_s_lama=%08x salt_s_baru=%08x", s->conv, salt_hash16(s->hello), salt_hash16(s->last_salt_s), salt_hash16(body)); fputc(10, stderr); pthread_mutex_unlock(&s->psk_mu); return 0; } int have_psk = s->psk != NULL;
             int fin = have_psk
-                ? dnstt_psk_pkt_client_finish(s->psk, body, blen) : -1; fprintf(stderr, "[verify] fin=%d conn=%d", fin, conn); fputc(10, stderr);
+                ? dnstt_psk_pkt_client_finish(s->psk, body, blen) : -1; fprintf(stderr, "[salt] client finish fin=%d conn=%d conv=%08x salt_c=%08x salt_s=%08x", fin, conn, s->conv, salt_hash16(s->hello), salt_hash16(body)); fputc(10, stderr);
             pthread_mutex_unlock(&s->psk_mu);
             if (fin == 0) {
                 int salt_changed = !s->last_salt_s_valid ||
