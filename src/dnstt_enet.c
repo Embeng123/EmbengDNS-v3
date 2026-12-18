@@ -863,7 +863,7 @@ static void reset_streams_preconnect(dnstt_enet_session *s) {
     pthread_cond_broadcast(&s->cond);
     pthread_mutex_unlock(&s->mu);
 }
-static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
+/* Hash salt untuk log diagnostik (salt plaintext di hello; hash cukup mencocokkan client vs server). */ static uint32_t salt_hash16(const uint8_t *p) { uint32_t h = 2166136261u; for (int i = 0; i < 16; i++) { h ^= p[i]; h *= 16777619u; } return h; } static int enet_input_one(dnstt_enet_session *s, const uint8_t *pkt, size_t len) {
     if (len < 7) return -1;
     uint32_t conv = (uint32_t)pkt[0] | ((uint32_t)pkt[1] << 8) |
                     ((uint32_t)pkt[2] << 16) | ((uint32_t)pkt[3] << 24);
@@ -1054,7 +1054,7 @@ int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
                 s->psk = pkt;
                 pthread_mutex_unlock(&s->psk_mu);
                 key_notified = 0; /* kunci datagram ikut berubah */
-                memcpy(s->hello, reply, sizeof reply);
+                memcpy(s->hello, reply, sizeof reply);            embeng_log("[salt] server hello conv=%08x salt_c=%08x salt_s=%08x", s->conv, salt_hash16(hello), salt_hash16(reply));
                 pthread_mutex_lock(&s->mu);
                 s->hs_state = 2;
                 pthread_cond_broadcast(&s->cond);
