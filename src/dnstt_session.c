@@ -1887,7 +1887,7 @@ static void session_update_response_budget(dnstt_session *s) {
          s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR ||
          s->mode == DNSTT_MODE_CNAME) && edns > 1024)
         edns = 1024; /* samakan cap server, BDP tidak overestimate 3,5x */
-    int cap = dnstt_server_mode_capacity(s->mode, edns); if ((s->mode == DNSTT_MODE_A || s->mode == DNSTT_MODE_AAAA || s->mode == DNSTT_MODE_NAPTR || s->mode == DNSTT_MODE_MX || s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR || s->mode == DNSTT_MODE_CNAME) && cap > 72) cap = 72;
+    int cap = dnstt_server_mode_capacity(s->mode, edns); if ((s->mode == DNSTT_MODE_A || s->mode == DNSTT_MODE_AAAA || s->mode == DNSTT_MODE_NAPTR || s->mode == DNSTT_MODE_MX || s->mode == DNSTT_MODE_SRV || s->mode == DNSTT_MODE_PTR || s->mode == DNSTT_MODE_CNAME) && cap > 80) cap = 80;
     if (cap > 0) dnstt_enet_set_response_budget(s->ks, cap);
 }
 void dnstt_session_set_mode(dnstt_session *s, dnstt_mode mode) {

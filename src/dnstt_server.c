@@ -240,7 +240,7 @@ static int response_limit(dnstt_mode mode, int edns) {
     return limit;
 }
 
-static int mode_small_downstream(dnstt_mode mode) {   return mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||          mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||          mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||          mode == DNSTT_MODE_CNAME; } /* Lapangan #157: respons ENet besar mode kecil (plen 405/567) hilang/tag  * gagal, respons <=240 lolos (handshake/greeting/CONNECT). Cap ENet  * downstream hanya mode kecil; mode besar tetap adaptif. Datagram tidak  * dicap di sini, fragmennya tetap adaptif per mode. */ static int downstream_enet_budget(dnstt_mode mode, int edns) {   int b = mode_capacity_cached(mode, response_limit(mode, edns));   if (mode_small_downstream(mode) && b > 72) b = 72;   return b; } static int session_mode_mtu(int max_udp, dnstt_mode mode,
+static int mode_small_downstream(dnstt_mode mode) {   return mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||          mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||          mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||          mode == DNSTT_MODE_CNAME; } /* Lapangan #157: respons ENet besar mode kecil (plen 405/567) hilang/tag  * gagal, respons <=240 lolos (handshake/greeting/CONNECT). Cap ENet  * downstream hanya mode kecil; mode besar tetap adaptif. Datagram tidak  * dicap di sini, fragmennya tetap adaptif per mode. */ static int downstream_enet_budget(dnstt_mode mode, int edns) {   int b = mode_capacity_cached(mode, response_limit(mode, edns));   if (mode_small_downstream(mode) && b > 80) b = 80;   return b; } static int session_mode_mtu(int max_udp, dnstt_mode mode,
                             int requester_payload) {
     int mtu = dnstt_server_mode_mtu(mode, max_udp, requester_payload);
     if (mode != DNSTT_MODE_TXT && mode != DNSTT_MODE_ATXT) {
@@ -1860,7 +1860,7 @@ static void send_record(dnstt_server *sv, record *rec) {
                 if (!s2->hs_done) hs_done = 0;
             }
         pthread_mutex_unlock(&sv->tab_mu);
-        if (any && budget > 72) budget = 72; (void)hs_done;
+        int budget_hard = budget; if (any && budget > 80) budget = 80; (void)hs_done;
     }
     int framed = dnstt_mode_framed(mode);
     uint8_t *payload = malloc(8192);
@@ -1934,7 +1934,7 @@ static void send_record(dnstt_server *sv, record *rec) {
                 continue;
             }
             size_t cost = framed ? pkt_len + 2 : pkt_len;
-            if ((int)(used + cost) > budget) {
+            if (used == 0 && (int)cost > budget && (int)cost <= budget_hard && (int)cost <= 90) budget = (int)cost; /* guard paket pertama: kirim sendiri, jangan stash/drop berulang */ if ((int)(used + cost) > budget) {
                 /* Tidak muat di sisa budget. Bila fragmen ini lebih
                  * besar dari budget PENUH respons ini (EDNS turun /
                  * clamp) dan sudah >2 dtk di stash, buang + hitung
@@ -2035,8 +2035,8 @@ static void send_record(dnstt_server *sv, record *rec) {
          * adalah urutan yang benar; duplikat ter-ACK ditolak
          * ENet penerima. */
         size_t cost = framed ? pkt_len + 2 : pkt_len;
-        if ((int)(used + cost) > budget) {
-            if ((int)cost > budget && pkt_ms &&
+        if (used == 0 && (int)cost > budget && (int)cost <= budget_hard && (int)cost <= 90) budget = (int)cost; /* guard paket pertama: kirim sendiri, jangan stash/drop berulang */ if ((int)(used + cost) > budget) {
+            if ((int)cost > budget &&
                 (uint32_t)(dnstt_now_ms() - pkt_ms) > 2000) {
                 /* Lebih besar dari budget penuh (EDNS turun) dan
                  * sudah lama menunggu: buang supaya tidak
