@@ -1054,7 +1054,7 @@ int dnstt_enet_handshake_cb(dnstt_enet_session *s, const uint8_t psk[32],
                 s->psk = pkt;
                 pthread_mutex_unlock(&s->psk_mu);
                 key_notified = 0; /* kunci datagram ikut berubah */
-                memcpy(s->hello, reply, sizeof reply);            embeng_log("[salt] server hello conv=%08x salt_c=%08x salt_s=%08x", s->conv, salt_hash16(hello), salt_hash16(reply));
+                memcpy(s->hello, reply, sizeof reply);            fprintf(stderr, "[salt] server hello conv=%08x salt_c=%08x salt_s=%08x", s->conv, salt_hash16(hello), salt_hash16(reply)); fputc(10, stderr);
                 pthread_mutex_lock(&s->mu);
                 s->hs_state = 2;
                 pthread_cond_broadcast(&s->cond);
