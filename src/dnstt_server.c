@@ -1829,7 +1829,7 @@ static void send_record(dnstt_server *sv, record *rec) {
      * cuma 1 segmen. Bila resolver/client hanya mengiklankan 1400
      * (fallback), anggaran otomatis turun ke 1400. */
     int limit = response_limit(mode, rec->qi.requester_payload);
-    int budget = mode_budget_qname(mode, limit, &rec->qi);
+    int budget = mode_budget_qname(mode, limit, &rec->qi); int budget_hard = budget;
     /* Record basi: query sudah lama kedaluwarsa di resolver/client;
      * mengemas H/VERIFY ke respons ini membuangnya (ID tak cocok /
      * resolver sudah menyerah) dan mengunci backlog. Lewati tanpa
@@ -1860,7 +1860,7 @@ static void send_record(dnstt_server *sv, record *rec) {
                 if (!s2->hs_done) hs_done = 0;
             }
         pthread_mutex_unlock(&sv->tab_mu);
-        int budget_hard = budget; if (any && budget > 80) budget = 80; (void)hs_done;
+        budget_hard = budget; if (any && budget > 80) budget = 80; (void)hs_done;
     }
     int framed = dnstt_mode_framed(mode);
     uint8_t *payload = malloc(8192);
