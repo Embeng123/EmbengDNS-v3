@@ -1392,7 +1392,7 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
     else if (mode == DNSTT_MODE_MX) ancount = plen == 0 ? 1 : (int)((plen + 155) / 156);
     else if (mode == DNSTT_MODE_SRV) ancount = plen == 0 ? 1 : (int)((plen + 159) / 160);
     else if (mode == DNSTT_MODE_PTR) ancount = plen == 0 ? 1 : (int)((plen + 154) / 155);
-    else if (mode == DNSTT_MODE_NAPTR) ancount = plen == 0 ? 1 : (int)((plen + 315) / 316);
+    else if (mode == DNSTT_MODE_NAPTR) ancount = plen == 0 ? 1 : (int)((plen + 156) / 157);
     else if (mode == DNSTT_MODE_CAA_B32 || mode == DNSTT_MODE_URI_B32)
         ancount = plen == 0 ? 1 : (int)((plen + TEXT_CHUNK_BYTES - 1) / TEXT_CHUNK_BYTES);
     else if (is_generic) {
@@ -1512,10 +1512,10 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
          * data/RR (2 preference + 503 char base32), tetap di
          * atas AAAA. Decoder dual-accept bentuk lama mentah dan
          * bentuk FLAGS="P" (payload di SERVICES, REGEXP kosong). */
-        int recs = plen == 0 ? 1 : (int)((plen + 315) / 316);
+        int recs = plen == 0 ? 1 : (int)((plen + 156) / 157);
         for (int n = 0; n < recs; n++) {
             uint8_t rdata[560]; size_t r = 0;
-            size_t st = (size_t)n * 316;
+            size_t st = (size_t)n * 157;
             size_t cl = plen > st ? (plen - st > 157 ? 157 : plen - st) : 0;
             const uint8_t *data = payload + st;
             rdata[r++] = (uint8_t)(n >> 8); rdata[r++] = (uint8_t)n;
