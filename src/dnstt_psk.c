@@ -299,7 +299,7 @@ int dnstt_psk_pkt_client_finish(dnstt_psk_pkt *st, const uint8_t *reply, size_t 
      * diterima server baru, jadi turunkan ulang + reset counter/
      * replay. Tanpa ini client terjebak selamanya mengirim paket
      * 'E' berkunci lama ke sesi yang menunggu hello. */
-    if (st->ready && st->have_salt_s &&
+    /* Verifikasi proof SEBELUM menyentuh kunci aktif: reply basi/asing (salt_c beda) tidak boleh menghancurkan sesi jalan (dulu cs dibuang dulu, proof gagal -> ready=0 -> data kode=-3). */ { uint8_t salt0[2 * PSK_SALT_LEN], ks0[32]; memcpy(salt0, st->salt_c, PSK_SALT_LEN); memcpy(salt0 + PSK_SALT_LEN, reply, PSK_SALT_LEN); int ok0 = -1; if (hkdf(st->psk, 32, salt0, sizeof salt0, "embeng-psk-v1 s2c", ks0) == 0) { ok0 = proof_check(ks0, "embeng-psk-v1", reply + PSK_SALT_LEN); memset(ks0, 0, sizeof ks0); } if (ok0 != 0) { pthread_mutex_unlock(&st->mu); return -1; } }     if (st->ready && st->have_salt_s &&
         memcmp(st->salt_s, reply, PSK_SALT_LEN) == 0) {
         pthread_mutex_unlock(&st->mu);
         return 0;
