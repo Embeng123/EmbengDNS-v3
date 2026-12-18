@@ -1843,7 +1843,7 @@ static void send_record(dnstt_server *sv, record *rec) {
      * hilang di jalur seluler, karena respons penuh yang hilang
      * menjaga backlog tetap penuh = kunci mati sampai deadline
      * 65 dtk (regresi 2026-12-15). Sesudah hs_done budget penuh. */
-    if (!rec->is_dgram &&
+    if (/* cap total respons 80, datagram juga: multi-record besar ditolak CRC */ 1 &&
         (mode == DNSTT_MODE_A || mode == DNSTT_MODE_AAAA ||
          mode == DNSTT_MODE_NAPTR || mode == DNSTT_MODE_MX ||
          mode == DNSTT_MODE_SRV || mode == DNSTT_MODE_PTR ||
@@ -1860,7 +1860,7 @@ static void send_record(dnstt_server *sv, record *rec) {
                 if (!s2->hs_done) hs_done = 0;
             }
         pthread_mutex_unlock(&sv->tab_mu);
-        budget_hard = budget; if (any && budget > 80) budget = 80; (void)hs_done;
+        budget_hard = budget; (void)any; if (budget > 80) budget = 80; (void)hs_done;
     }
     int framed = dnstt_mode_framed(mode);
     uint8_t *payload = malloc(8192);
