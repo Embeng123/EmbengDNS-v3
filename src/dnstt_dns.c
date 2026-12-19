@@ -552,12 +552,12 @@ static int reassemble_chunks(const uint8_t (*recs)[16], int nrec, int width,
      * record); yang tidak boleh ada adalah LUBANG: nomor 0..maks harus
      * lengkap, kalau ada yang hilang stream-nya rusak dan response
      * dibuang utuh (KCP kirim ulang). */
-    int seen[ADDR_CHUNK_MAX] = {0};
+    uint8_t seen[ADDR_CHUNK_MAX] = {0};
     int max_seq = -1;
     for (int i = 0; i < nrec; i++) {
         int seq = recs[i][0];
         if (seq >= nrec) return -1;
-        if (!seen[seq]) { seen[seq] = i + 1; if (seq > max_seq) max_seq = seq; } else if (memcmp(recs[seen[seq] - 1], recs[i], (size_t)width) != 0) return -1;
+        if (!seen[seq]) { seen[seq] = 1; if (seq > max_seq) max_seq = seq; }
     }
     for (int s = 0; s <= max_seq; s++) if (!seen[s]) return -1;
     if (*total + (size_t)(max_seq + 1) * (size_t)dlen > cap) return -1;
@@ -805,43 +805,6 @@ static int extract_svcb_rr(const uint8_t *wire, size_t len, size_t rd, size_t rd
     return found ? 0 : -1;
 }
 
-static uint16_t downstream_crc16(const uint8_t *p, size_t n) {
-    uint16_t crc = 0xFFFF;
-    for (size_t i = 0; i < n; i++) {
-        crc ^= (uint16_t)p[i] << 8;
-        for (int b = 0; b < 8; b++)
-            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
-    }
-    return crc;
-}
-static uint32_t downstream_hash(const uint8_t *p, size_t n) {
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
-    return h;
-}
-/* Trailer CRC downstream (magic 3B + CRC16): byte berubah di resolver/
- * encoding terdeteksi dan dibuang sebelum dekripsi PSK, bukan kode=-3.
- * Payload lama tanpa magic tetap diterima. -2 = CRC gagal. */
-static int downstream_crc_strip(uint8_t *out, size_t total) {
-    if (total < 5) return (int)total;
-    size_t lo = total > 21 ? total - 16 : 5;
-    for (size_t end = total;; end--) {
-        if (out[end - 5] == 0xED && out[end - 4] == 0xC3 && out[end - 3] == 0x5A) {
-            int pad = 1;
-            for (size_t i = end; i < total; i++) if (out[i]) pad = 0;
-            if (pad) {
-                uint16_t want = (uint16_t)((out[end - 2] << 8) | out[end - 1]);
-                if (downstream_crc16(out, end - 5) != want) {
-                    fprintf(stderr, "[crc] tolak plen=%zu hash=%08x\n", end - 5, downstream_hash(out, end - 5));
-                    return -2;
-                }
-                return (int)(end - 5);
-            }
-        }
-        if (end == lo) break;
-    }
-    return (int)total;
-}
 static int label_eq_ci(const uint8_t *a, const uint8_t *b, size_t n);
 int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain,
                              dnstt_mode mode, uint8_t *out, size_t out_cap) {
@@ -936,16 +899,16 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
                     strs[si] = wire + q; slens[si] = sl;
                     q += sl;
                 }
-                if (slens[0] == 1 && (strs[0][0] == 'U' || strs[0][0] == 'u') &&
-                    slens[2] >= 5 &&
-                    (memcmp(strs[2], "!^.*$!", 6) == 0 || memcmp(strs[2], "!^$!", 4) == 0) &&
+                if (slens[0] == 1 && strs[0][0] == 'U' &&
+                    slens[2] >= 7 &&
+                    memcmp(strs[2], "!^.*$!", 6) == 0 &&
                     strs[2][slens[2] - 1] == '!') {
                     mr->naptr_new = 1;
-                    if (slens[1] >= 3 && memcmp(strs[1], "E2U", 3) == 0) slens[1] = 0; else memcpy(mr->naptr_data, strs[1], slens[1]);
+                    memcpy(mr->naptr_data, strs[1], slens[1]);
                     mr->naptr_len = slens[1];
-                    size_t roff = memcmp(strs[2], "!^$!", 4) == 0 ? 4 : 6; memcpy(mr->naptr_data + mr->naptr_len, strs[2] + roff,
-                           slens[2] - roff - 1);
-                    mr->naptr_len += slens[2] - roff - 1;
+                    memcpy(mr->naptr_data + mr->naptr_len, strs[2] + 6,
+                           slens[2] - 7);
+                    mr->naptr_len += slens[2] - 7;
                 } else if (slens[0] == 1 && strs[0][0] == 'P' &&
                            slens[2] == 0) {
                     mr->naptr_new = 1;
@@ -1027,8 +990,7 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
     }
     if (chunked) {
         if (nchunk == 0) return 0;
-        if (width == 16 && nchunk <= 16) { int pref = nchunk > 0; for (int i = 0; i < nchunk; i++) if (chunks[i][0] < 0x20 || chunks[i][0] > 0x2F) pref = 0; if (pref) for (int i = 0; i < nchunk; i++) chunks[i][0] -= 0x20; }
-    if (reassemble_chunks(chunks, nchunk, width, out, out_cap, &total) < 0) return -1;
+        if (reassemble_chunks(chunks, nchunk, width, out, out_cap, &total) < 0) return -1;
     }
     if (mode == DNSTT_MODE_MX || mode == DNSTT_MODE_SRV ||
         mode == DNSTT_MODE_PTR || mode == DNSTT_MODE_NAPTR) {
@@ -1040,7 +1002,7 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
             for (int i = 0; i < n_mx; i++)
                 if (append_name_data(mx_recs[i].labels, domain, out, out_cap, &total) < 0)
                     return -1;
-            return downstream_crc_strip(out, total);
+            return (int)total;
         }
         /* Bentuk ringan: urutkan menurut preference/priority,
          * duplikat dibuang, lubang = rusak. SRV: weight+port
@@ -1073,7 +1035,7 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
         for (int seq = 0; seq <= max_seq; seq++) {
             struct mx_rec *mr = NULL;
             for (int i = 0; i < n_mx; i++)
-                if (mx_recs[i].seq == seq) { if (!mr) mr = &mx_recs[i]; else if (memcmp(mr->hdr, mx_recs[i].hdr, 4) != 0 || mr->naptr_len != mx_recs[i].naptr_len || memcmp(mr->naptr_data, mx_recs[i].naptr_data, mr->naptr_len) != 0) return -1; }
+                if (mx_recs[i].seq == seq) { mr = &mx_recs[i]; break; }
             if (!mr) return -1;
             int empty_name = mr->labels[0] == 0;
             if (mode == DNSTT_MODE_NAPTR) {
@@ -1119,7 +1081,7 @@ int dnstt_extract_downstream(const uint8_t *wire, size_t len, const char *domain
             if (append_b32_text(enc, e, out, out_cap, &total) < 0) return -1;
         }
     }
-    return downstream_crc_strip(out, total);
+    return (int)total;
 }
 
 int dnstt_decode_downstream_mode(const uint8_t *payload, size_t len, dnstt_mode mode,
@@ -1365,15 +1327,6 @@ static int build_data_name(const char *enc, size_t enc_len, const dnstt_query_in
 int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
                                 const uint8_t *payload, size_t plen,
                                 uint8_t *out, size_t out_cap) {
-    uint8_t crc_buf[8200];
-    if (plen > 0) {
-        if (plen + 5 > sizeof crc_buf) return -1;
-        memcpy(crc_buf, payload, plen);
-        crc_buf[plen] = 0xED; crc_buf[plen + 1] = 0xC3; crc_buf[plen + 2] = 0x5A;
-        uint16_t crc = downstream_crc16(payload, plen);
-        crc_buf[plen + 3] = (uint8_t)(crc >> 8); crc_buf[plen + 4] = (uint8_t)crc;
-        payload = crc_buf; plen += 5;
-    }
     uint16_t qtype = dnstt_mode_qtype(mode);
     /* atxt: pertanyaan AAAA dijawab record TXT (16) — body tetap format TXT */
     if (mode == DNSTT_MODE_ATXT) qtype = 16;
@@ -1392,7 +1345,7 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
     else if (mode == DNSTT_MODE_MX) ancount = plen == 0 ? 1 : (int)((plen + 155) / 156);
     else if (mode == DNSTT_MODE_SRV) ancount = plen == 0 ? 1 : (int)((plen + 159) / 160);
     else if (mode == DNSTT_MODE_PTR) ancount = plen == 0 ? 1 : (int)((plen + 154) / 155);
-    else if (mode == DNSTT_MODE_NAPTR) ancount = plen == 0 ? 1 : (int)((plen + 156) / 157);
+    else if (mode == DNSTT_MODE_NAPTR) ancount = plen == 0 ? 1 : (int)((plen + 315) / 316);
     else if (mode == DNSTT_MODE_CAA_B32 || mode == DNSTT_MODE_URI_B32)
         ancount = plen == 0 ? 1 : (int)((plen + TEXT_CHUNK_BYTES - 1) / TEXT_CHUNK_BYTES);
     else if (is_generic) {
@@ -1432,7 +1385,7 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
             if (seq >= 256) return -1;   /* nomor potong 1 byte: maks 256 */
             uint8_t ip[16] = {0};
             size_t c = plen - i > step ? step : plen - i;
-            ip[0] = (uint8_t)(mode == DNSTT_MODE_AAAA && plen <= 240 ? 0x20 + seq : seq);
+            ip[0] = (uint8_t)seq;
             memcpy(ip + 1, payload + i, c);
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, ip, step + 1) < 0) return -1;
         }
@@ -1512,11 +1465,11 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
          * data/RR (2 preference + 503 char base32), tetap di
          * atas AAAA. Decoder dual-accept bentuk lama mentah dan
          * bentuk FLAGS="P" (payload di SERVICES, REGEXP kosong). */
-        int recs = plen == 0 ? 1 : (int)((plen + 156) / 157);
+        int recs = plen == 0 ? 1 : (int)((plen + 315) / 316);
         for (int n = 0; n < recs; n++) {
             uint8_t rdata[560]; size_t r = 0;
-            size_t st = (size_t)n * 157;
-            size_t cl = plen > st ? (plen - st > 157 ? 157 : plen - st) : 0;
+            size_t st = (size_t)n * 316;
+            size_t cl = plen > st ? (plen - st > 316 ? 316 : plen - st) : 0;
             const uint8_t *data = payload + st;
             rdata[r++] = (uint8_t)(n >> 8); rdata[r++] = (uint8_t)n;
             rdata[r++] = cl > 0 ? data[0] : 0;
@@ -1526,14 +1479,14 @@ int dnstt_server_build_response(const dnstt_query_info *qi, dnstt_mode mode,
                                             sizeof enc2) : 0;
             if (el < 0) return -1;
             size_t svc = (size_t)el > 255 ? 255 : (size_t)el;
-            rdata[r++] = 1; rdata[r++] = 'u';       /* FLAGS */
-            rdata[r++] = 7; memcpy(rdata + r, "E2U+msg", 7); r += 7;              /* SERVICES */
-            /* payload di regexp */
-            size_t rest = (size_t)el;
-            rdata[r++] = (uint8_t)(rest + 5); memcpy(rdata + r, "!^$!", 4); r += 4;       /* REGEXP */
-            /* rest sekali */
-            /* rest sekali */
-            memcpy(rdata + r, enc2, rest); r += rest; rdata[r++] = '!';
+            rdata[r++] = 1; rdata[r++] = 'U';       /* FLAGS */
+            rdata[r++] = (uint8_t)svc;              /* SERVICES */
+            memcpy(rdata + r, enc2, svc); r += svc;
+            size_t rest = (size_t)el - svc;
+            rdata[r++] = (uint8_t)(rest + 7);       /* REGEXP */
+            memcpy(rdata + r, "!^.*$!", 6); r += 6;
+            memcpy(rdata + r, enc2 + svc, rest); r += rest;
+            rdata[r++] = '!';
             rdata[r++] = 0; /* replacement root */
             if (write_rr(out, out_cap, &o, qtype, qi->qclass, rdata, r) < 0) return -1;
         }
@@ -1835,5 +1788,5 @@ int dnstt_extract_txt_payload(const uint8_t *wire, size_t len, const char *domai
         if (o + l > end || total + l > out_cap) return -1;
         memcpy(out + total, wire + o, l); total += l; o += l;
     }
-    return downstream_crc_strip(out, total);
+    return (int)total;
 }
